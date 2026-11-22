@@ -58,6 +58,9 @@ pub fn build_probe_doc() -> ProbeDoc {
     if has_mft {
         features.push("mft");
     }
+    if cfg!(feature = "panel") {
+        features.push("panel");
+    }
     if cfg!(feature = "ipc") {
         features.push("ipc");
     }
@@ -69,7 +72,7 @@ pub fn build_probe_doc() -> ProbeDoc {
         features,
         compiled: CompiledFeatures {
             mft: has_mft,
-            panel: false,
+            panel: cfg!(feature = "panel"),
             ipc: cfg!(feature = "ipc"),
         },
         budgets: Budgets {

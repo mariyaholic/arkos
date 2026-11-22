@@ -20,6 +20,91 @@ impl Drop for TemporaryConfig {
     }
 }
 
+/// Color face for the desktop panel (Uika canon: Doloris dark, Sumimi light).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PanelTheme {
+    #[default]
+    Dark,
+    Light,
+}
+
+impl PanelTheme {
+    pub fn parse(val: &str) -> Result<Self> {
+        match val.to_ascii_lowercase().as_str() {
+            "dark" | "doloris" => Ok(Self::Dark),
+            "light" | "sumimi" => Ok(Self::Light),
+            _ => Err(Error::Cli(format!("invalid panel_theme {val:?}"))),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Dark => "dark",
+            Self::Light => "light",
+        }
+    }
+}
+
+impl std::fmt::Display for PanelTheme {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Window size presets persisted in `arkos.toml` for the desktop panel.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WindowPreset {
+    Compact,
+    #[default]
+    Standard,
+    Wide,
+    Maximized,
+}
+
+impl WindowPreset {
+    /// Minimum allowed desktop window size in logical pixels.
+    pub const MIN_SIZE: (f32, f32) = (560.0, 400.0);
+
+    pub fn parse(val: &str) -> Result<Self> {
+        match val.to_ascii_lowercase().as_str() {
+            "compact" => Ok(Self::Compact),
+            "standard" => Ok(Self::Standard),
+            "wide" => Ok(Self::Wide),
+            "maximized" => Ok(Self::Maximized),
+            _ => Err(Error::Cli(format!("invalid window_preset {val:?}"))),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Compact => "compact",
+            Self::Standard => "standard",
+            Self::Wide => "wide",
+            Self::Maximized => "maximized",
+        }
+    }
+
+    /// Logical inner size `(width, height)` for non-maximized presets (and restore size for Maximized).
+    pub fn dimensions(self) -> (f32, f32) {
+        match self {
+            Self::Compact => (680.0, 480.0),
+            Self::Standard => (860.0, 580.0),
+            Self::Wide => (1180.0, 760.0),
+            Self::Maximized => (860.0, 580.0),
+        }
+    }
+
+    pub fn starts_maximized(self) -> bool {
+        matches!(self, Self::Maximized)
+    }
+}
+
+impl std::fmt::Display for WindowPreset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Runtime configuration loaded from `arkos.toml` or defaults.
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -31,6 +116,8 @@ pub struct Config {
     pub detail_over_bytes: u64,
     pub excludes: Vec<String>,
     pub update_check: UpdateCheckMode,
+    pub panel_theme: PanelTheme,
+    pub window_preset: WindowPreset,
 }
 
 impl Default for Config {
@@ -44,6 +131,8 @@ impl Default for Config {
             detail_over_bytes: 1_048_576,
             excludes: Vec::new(),
             update_check: UpdateCheckMode::Manual,
+            panel_theme: PanelTheme::Dark,
+            window_preset: WindowPreset::Standard,
         }
     }
 }
@@ -212,12 +301,119 @@ impl Config {
                     let unquoted = strip_quotes(val)?;
                     cfg.update_check = UpdateCheckMode::parse(unquoted)?;
                 }
+                "panel_theme" => {
+                    let unquoted = strip_quotes(val)?;
+                    cfg.panel_theme = PanelTheme::parse(unquoted)?;
+                }
+                "window_preset" => {
+                    let unquoted = strip_quotes(val)?;
+                    cfg.window_preset = WindowPreset::parse(unquoted)?;
+                }
                 other => {
                     return Err(Error::Cli(format!("unknown config key: {other}")));
                 }
             }
         }
         Ok(cfg)
+    }
+
+    /// Update or insert `panel_theme` and `window_preset` in `arkos.toml` atomically.
+    pub fn set_panel_preferences(
+        path: &Path,
+        theme: PanelTheme,
+        preset: WindowPreset,
+    ) -> Result<()> {
+        let existing = match fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(source) => {
+                return Err(Error::Io {
+                    context: "read config",
+                    source,
+                })
+            }
+        };
+        let mut lines: Vec<String> = Vec::new();
+        let mut replaced_theme = false;
+        let mut replaced_preset = false;
+        let theme_line = format!("panel_theme = \"{theme}\"");
+        let preset_line = format!("window_preset = \"{preset}\"");
+        for raw in existing.lines() {
+            let trimmed = raw.split('#').next().unwrap_or("").trim();
+            if let Some((key, _)) = trimmed.split_once('=') {
+                match key.trim() {
+                    "panel_theme" => {
+                        if !replaced_theme {
+                            lines.push(theme_line.clone());
+                            replaced_theme = true;
+                        }
+                        continue;
+                    }
+                    "window_preset" => {
+                        if !replaced_preset {
+                            lines.push(preset_line.clone());
+                            replaced_preset = true;
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            lines.push(raw.to_owned());
+        }
+        if !replaced_theme {
+            lines.push(theme_line);
+        }
+        if !replaced_preset {
+            lines.push(preset_line);
+        }
+        let mut content = lines.join("\n");
+        content.push('\n');
+        Self::parse(&content)?;
+
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent).map_err(|source| Error::Io {
+            context: "create config directory",
+            source,
+        })?;
+        let (mut temporary, mut file) = loop {
+            let seq = TEMP_SEQUENCE.fetch_add(1, Relaxed);
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let tmp_path = parent.join(format!(
+                ".arkos.toml.tmp.{}.{now}.{seq}",
+                std::process::id()
+            ));
+            match fs::File::create_new(&tmp_path) {
+                Ok(file) => break (TemporaryConfig(Some(tmp_path)), file),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(source) => {
+                    return Err(Error::Io {
+                        context: "create temp config",
+                        source,
+                    })
+                }
+            }
+        };
+        file.write_all(content.as_bytes())
+            .and_then(|()| file.sync_all())
+            .map_err(|source| Error::Io {
+                context: "write temp config",
+                source,
+            })?;
+        drop(file);
+        let tmp_path = temporary.0.as_ref().expect("temporary config path");
+        fs::rename(tmp_path, path).map_err(|source| Error::Io {
+            context: "replace config",
+            source,
+        })?;
+        temporary.0 = None;
+        Ok(())
     }
 }
 
