@@ -2,8 +2,23 @@
 
 use crate::exit::{Error, Result};
 use crate::update::UpdateCheckMode;
-use std::io::Write;
-use std::path::Path;
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+struct TemporaryConfig(Option<PathBuf>);
+
+impl Drop for TemporaryConfig {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0 {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
 
 /// Runtime configuration loaded from `arkos.toml` or defaults.
 #[derive(Debug, Clone)]
@@ -36,9 +51,9 @@ impl Default for Config {
 impl Config {
     /// Load configuration from `path`, returning defaults when absent.
     pub fn load(path: &Path) -> Result<Self> {
-        let text = match std::fs::read_to_string(path) {
+        let text = match fs::read_to_string(path) {
             Ok(s) => s,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(source) => {
                 return Err(Error::Io {
                     context: "read config",
@@ -51,9 +66,9 @@ impl Config {
 
     /// Update or insert `update_check = "<mode>"` in `arkos.toml` atomically.
     pub fn set_update_check_policy(path: &Path, mode: UpdateCheckMode) -> Result<()> {
-        let existing = match std::fs::read_to_string(path) {
+        let existing = match fs::read_to_string(path) {
             Ok(s) => s,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
             Err(source) => {
                 return Err(Error::Io {
                     context: "read config",
@@ -89,38 +104,44 @@ impl Config {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        std::fs::create_dir_all(parent).map_err(|source| Error::Io {
+        fs::create_dir_all(parent).map_err(|source| Error::Io {
             context: "create config directory",
             source,
         })?;
-        let tmp_name = format!(
-            ".arkos.toml.tmp.{}.{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        );
-        let tmp_path = parent.join(tmp_name);
-        {
-            let mut file = std::fs::File::create_new(&tmp_path).map_err(|source| Error::Io {
-                context: "create temp config",
-                source,
-            })?;
-            file.write_all(content.as_bytes())
-                .and_then(|()| file.sync_all())
-                .map_err(|source| Error::Io {
-                    context: "write temp config",
-                    source,
-                })?;
-        }
-        if let Err(source) = std::fs::rename(&tmp_path, path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(Error::Io {
-                context: "replace config",
-                source,
-            });
-        }
+        let (mut temporary, mut file) = loop {
+            let tmp_path = parent.join(format!(
+                ".arkos.toml.tmp.{}.{}.{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos(),
+                TEMP_SEQUENCE.fetch_add(1, Relaxed)
+            ));
+            match fs::File::create_new(&tmp_path) {
+                Ok(file) => break (TemporaryConfig(Some(tmp_path)), file),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(source) => {
+                    return Err(Error::Io {
+                        context: "create temp config",
+                        source,
+                    });
+                }
+            }
+        };
+        let written = file
+            .write_all(content.as_bytes())
+            .and_then(|()| file.sync_all());
+        drop(file);
+        written.map_err(|source| Error::Io {
+            context: "write temp config",
+            source,
+        })?;
+        fs::rename(temporary.0.as_ref().unwrap(), path).map_err(|source| Error::Io {
+            context: "replace config",
+            source,
+        })?;
+        temporary.0 = None;
         Ok(())
     }
 

@@ -16,13 +16,14 @@ use crate::stats::query_stats;
 use crate::top::{query_top_filtered, TopBy};
 use crate::tree::write_tree_file;
 use crate::update::{
-    available_update, install_update, run_manual_check, SemVer, UpdateCheckMode,
+    available_update, install_update, run_manual_check_with_prerelease, SemVer, UpdateCheckMode,
     UpdateCheckOutcome, UpdateInstallPhase, UpdateState,
 };
 use crate::volumes::volume_key;
 use clap::{Parser, Subcommand};
 use rusqlite::params;
 use serde::Serialize;
+use std::io::{self, Write};
 use std::path::PathBuf;
 
 #[derive(Debug, Parser)]
@@ -181,7 +182,7 @@ enum Command {
         #[arg(long)]
         install: bool,
         /// Show cached update state and policy without touching the network.
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["check", "install"])]
         status: bool,
         /// Save update check policy in `arkos.toml` (`off`, `manual`, `daily`, `weekly`).
         #[arg(long)]
@@ -374,23 +375,32 @@ fn try_run() -> Result<Exit> {
             out,
             json,
         } => {
-            if let Some(ref p) = out {
-                if p.exists() {
-                    return Err(Error::Refused(format!(
-                        "output file already exists: {}",
-                        p.display()
-                    )));
-                }
-            }
             let conn = require_ledger(&paths, &config)?;
             let report = diff_snapshots(&conn, a, b, min_size, top)?;
             let text =
                 serde_json::to_string_pretty(&report).map_err(|e| Error::Cli(e.to_string()))?;
             if let Some(p) = out {
-                std::fs::write(p, &text).map_err(|source| Error::Io {
-                    context: "write diff output",
-                    source,
+                if let Some(parent) = p.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(parent).map_err(|source| Error::Io {
+                        context: "create diff output directory",
+                        source,
+                    })?;
+                }
+                let mut file = std::fs::File::create_new(&p).map_err(|source| {
+                    if source.kind() == io::ErrorKind::AlreadyExists {
+                        Error::Refused(format!("output file already exists: {}", p.display()))
+                    } else {
+                        Error::Io {
+                            context: "create diff output",
+                            source,
+                        }
+                    }
                 })?;
+                file.write_all(text.as_bytes())
+                    .map_err(|source| Error::Io {
+                        context: "write diff output",
+                        source,
+                    })?;
             } else if json {
                 println!("{text}");
             } else {
@@ -702,20 +712,18 @@ fn try_run() -> Result<Exit> {
                 active_policy = mode;
             }
 
-            if allow_prerelease || no_prerelease {
-                let mut state = UpdateState::load(&state_path)?;
-                state.allow_prerelease = allow_prerelease;
-                state.save(&state_path)?;
-            }
-
+            let prerelease_preference =
+                (allow_prerelease || no_prerelease).then_some(allow_prerelease);
             let current = SemVer::parse(env!("CARGO_PKG_VERSION"))?;
 
             if status
-                || (!check
-                    && !install
-                    && (set_policy.is_some() || allow_prerelease || no_prerelease))
+                || (!check && !install && (set_policy.is_some() || prerelease_preference.is_some()))
             {
-                let state = UpdateState::load(&state_path)?;
+                let mut state = UpdateState::load(&state_path)?;
+                if let Some(allow) = prerelease_preference {
+                    state.allow_prerelease = allow;
+                    state.save(&state_path)?;
+                }
                 let avail = available_update(&current, &state);
                 if json {
                     println!(
@@ -733,7 +741,11 @@ fn try_run() -> Result<Exit> {
                     if let Some(avail) = avail {
                         println!("available={} ({})", avail.version, avail.release_url);
                     } else if let Some(ref latest) = state.latest_release {
-                        println!("latest={} (up to date)", latest.version);
+                        if !state.allow_prerelease && latest.version.prerelease.is_some() {
+                            println!("latest={} (prerelease disabled)", latest.version);
+                        } else {
+                            println!("latest={} (up to date)", latest.version);
+                        }
                     } else {
                         println!("latest=unknown");
                     }
@@ -744,7 +756,11 @@ fn try_run() -> Result<Exit> {
                 return Ok(Exit::Ok);
             }
 
-            let outcome = run_manual_check(&state_path, active_policy)?;
+            let outcome = run_manual_check_with_prerelease(
+                &state_path,
+                active_policy,
+                prerelease_preference,
+            )?;
             if install {
                 match outcome {
                     UpdateCheckOutcome::UpToDate => {
@@ -762,7 +778,7 @@ fn try_run() -> Result<Exit> {
                         return Ok(Exit::Ok);
                     }
                     UpdateCheckOutcome::UpdateAvailable(avail) => {
-                        install_update(&avail.version, |phase| {
+                        let result = install_update(&avail.version, |phase| {
                             if !json {
                                 match phase {
                                     UpdateInstallPhase::Downloading => {
@@ -774,13 +790,17 @@ fn try_run() -> Result<Exit> {
                                     UpdateInstallPhase::Installing => {
                                         eprintln!("launching installer...");
                                     }
-                                    UpdateInstallPhase::Error(ref msg) => {
-                                        eprintln!("update error: {msg}");
-                                    }
-                                    UpdateInstallPhase::Idle => {}
+                                    UpdateInstallPhase::Error(_) | UpdateInstallPhase::Idle => {}
                                 }
                             }
-                        })?;
+                        });
+                        if let Err(error) = result {
+                            let _ = UpdateState::load(&state_path).and_then(|mut state| {
+                                state.last_error = Some(error.to_string());
+                                state.save(&state_path)
+                            });
+                            return Err(error);
+                        }
                         if json {
                             println!(
                                 "{}",

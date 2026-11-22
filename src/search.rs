@@ -36,6 +36,9 @@ pub fn search_snapshot(
     snapshot_id: i64,
     opts: &SearchOptions,
 ) -> Result<Vec<SearchHit>> {
+    if opts.dirs && opts.ext.is_some() {
+        return Err(Error::Cli("--ext cannot be combined with --dirs".into()));
+    }
     let max_size = opts.max_size.unwrap_or(i64::MAX);
     if opts.min_size < 0 {
         return Err(Error::Cli("minimum size must be nonnegative".into()));

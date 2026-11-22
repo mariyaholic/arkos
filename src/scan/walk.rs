@@ -7,7 +7,7 @@ use crate::scan::paths::{
     is_path_glob, matches_any_exclude, normalize_display_path, normalize_ext, to_os_open_path,
 };
 use rusqlite::{params, Connection};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::fs::{self, Metadata};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -98,7 +98,7 @@ struct WorkQueue {
 }
 
 struct QueueState {
-    queued: VecDeque<WorkItem>,
+    queued: Vec<WorkItem>,
     active: usize,
     cancelled: bool,
 }
@@ -115,7 +115,7 @@ impl WorkQueue {
     fn new(root: WorkItem) -> Self {
         Self {
             state: Mutex::new(QueueState {
-                queued: VecDeque::from([root]),
+                queued: vec![root],
                 active: 0,
                 cancelled: false,
             }),
@@ -144,7 +144,7 @@ impl WorkQueue {
             if state.cancelled {
                 return None;
             }
-            if let Some(item) = state.queued.pop_front() {
+            if let Some(item) = state.queued.pop() {
                 state.active += 1;
                 return Some((item, ActiveWork(self)));
             }
@@ -539,6 +539,31 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::time::Duration;
+
+    #[test]
+    fn work_queue_takes_descendants_before_older_siblings() {
+        let item = |token, parent_token, depth| WorkItem {
+            token,
+            parent_token,
+            path: PathBuf::new(),
+            name: String::new(),
+            depth,
+        };
+        let queue = WorkQueue::new(item(1, None, 0));
+        let (root, _root_active) = queue.pop().unwrap();
+        queue.push_children(vec![
+            item(2, Some(root.token), 1),
+            item(3, Some(root.token), 1),
+        ]);
+
+        let (child, _child_active) = queue.pop().unwrap();
+        queue.push_children(vec![item(4, Some(child.token), 2)]);
+
+        let (grandchild, _grandchild_active) = queue.pop().unwrap();
+        assert_eq!(grandchild.parent_token, Some(child.token));
+        assert_eq!(grandchild.depth, 2);
+        assert_eq!(queue.pop().unwrap().0.depth, 1);
+    }
 
     #[test]
     fn worker_unwind_releases_active_work() {

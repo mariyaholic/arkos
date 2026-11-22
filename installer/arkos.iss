@@ -47,6 +47,7 @@ const
   MachineEnvironmentKey = 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment';
   PathOwnerKey = 'Software\mariyaholic\Arkos';
   PathOwnerValue = 'AddedPath';
+  TaskKillProcessNotFound = 128;
 
 var
   Upgrading: Boolean;
@@ -63,16 +64,22 @@ end;
 
 function MaySetDailyPolicy: Boolean;
 begin
-  { Preserve user policy during unattended upgrades. }
-  Result := not (WizardSilent and Upgrading);
+  Result := not Upgrading;
 end;
 
 procedure StopRunningArkos;
 var
-  ExitCode: Integer;
+  Attempt, ExitCode: Integer;
+  TaskKill: String;
 begin
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM arkos.exe /F', '',
-    SW_HIDE, ewWaitUntilTerminated, ExitCode);
+  TaskKill := ExpandConstant('{sys}\taskkill.exe');
+  for Attempt := 1 to 6 do begin
+    if Exec(TaskKill, '/IM arkos.exe', '', SW_HIDE, ewWaitUntilTerminated, ExitCode) and
+      (ExitCode = TaskKillProcessNotFound) then
+      Exit;
+    Sleep(250);
+  end;
+  Exec(TaskKill, '/IM arkos.exe /F', '', SW_HIDE, ewWaitUntilTerminated, ExitCode);
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -199,8 +206,8 @@ end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
-  DataDir: String;
-  Purge: Boolean;
+  DataDir, Prompt: String;
+  Purge, PurgeLedger: Boolean;
 begin
   if CurUninstallStep = usUninstall then begin
     StopRunningArkos;
@@ -211,12 +218,30 @@ begin
     DataDir := ExpandConstant('{localappdata}\mariyaholic\shimatsu');
     if not DirExists(DataDir) then
       Exit;
+    PurgeLedger := ExpandConstant('{param:PURGE|0}') = '1';
     if UninstallSilent then
-      Purge := ExpandConstant('{param:PURGE|0}') = '1'
-    else
-      Purge := MsgBox('Delete saved Arkos snapshots, settings, and logs from ' + DataDir + '?',
+      Purge := PurgeLedger
+    else begin
+      Prompt := 'Remove Arkos settings, logs, update state, and locks from ' + DataDir + '?' +
+        #13#10#13#10 + 'This removes arkos.toml, logs, update-state.json, and locks.' + #13#10;
+      if PurgeLedger then
+        Prompt := Prompt + '/PURGE=1 also deletes shimatsu.sqlite, the snapshot ledger shared with DupliCut.'
+      else
+        Prompt := Prompt + 'The shared shimatsu.sqlite snapshot ledger is preserved unless you pass /PURGE=1.';
+      Purge := MsgBox(Prompt,
         mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
-    if Purge and not DelTree(DataDir, True, True, True) then
-      Log('Could not remove all Arkos user data from ' + DataDir + '.');
+    end;
+    if not Purge then
+      Exit;
+    if FileExists(DataDir + '\arkos.toml') and not DeleteFile(DataDir + '\arkos.toml') then
+      Log('Could not remove Arkos settings.');
+    if FileExists(DataDir + '\update-state.json') and not DeleteFile(DataDir + '\update-state.json') then
+      Log('Could not remove Arkos update state.');
+    if DirExists(DataDir + '\logs') and not DelTree(DataDir + '\logs', True, True, True) then
+      Log('Could not remove Arkos logs.');
+    if DirExists(DataDir + '\locks') and not DelTree(DataDir + '\locks', True, True, True) then
+      Log('Could not remove Arkos locks.');
+    if PurgeLedger and FileExists(DataDir + '\shimatsu.sqlite') and not DeleteFile(DataDir + '\shimatsu.sqlite') then
+      Log('Could not remove the shared Shimatsu ledger.');
   end;
 end;

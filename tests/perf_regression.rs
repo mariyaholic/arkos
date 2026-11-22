@@ -2,8 +2,10 @@ mod support;
 
 use arkos::config::Config;
 use arkos::diff::{diff_snapshots, ChangeKind::*};
+use arkos::exit::Exit;
 use arkos::logging::Logger;
 use arkos::scan::{run_scan, ScanMode};
+use std::cmp::Reverse;
 use std::fs;
 use std::sync::mpsc;
 use std::thread;
@@ -151,6 +153,75 @@ fn diff_matches_files_even_when_directory_totals_are_equal() {
     assert_eq!(ranked.dirs.len(), 6);
     assert_eq!(ranked.dirs[5].path, path("shape"));
     assert_eq!(ranked.files.len(), 4);
+}
+
+#[test]
+fn diff_top_k_matches_full_sort_at_every_cutoff() {
+    let mut env = Env::new("diff-top-k");
+    let tree = env.root.join("tree");
+    let write = |path, size| write_sparse(&at(&tree, path), size).unwrap();
+    for (path, size) in [("shape", 12), ("z-loss.bin", 12), ("shrink/small.bin", 8)] {
+        write(path, size);
+    }
+    let a = env.scan(&tree).snapshot_id;
+
+    fs::remove_file(at(&tree, "shape")).unwrap();
+    fs::remove_file(at(&tree, "z-loss.bin")).unwrap();
+    for (path, size) in [
+        ("shape/child.bin", 12),
+        ("a-gain.bin", 12),
+        ("middle/big.bin", 24),
+        ("shrink/small.bin", 6),
+    ] {
+        write(path, size);
+    }
+    let b = env.scan(&tree).snapshot_id;
+
+    let full = diff_snapshots(&env.conn, a, b, 0, usize::MAX).unwrap();
+    assert_eq!((full.dirs.len(), full.files.len()), (4, 6));
+    let mut ranked = full
+        .dirs
+        .iter()
+        .map(|d| (d.path.as_str(), d.delta_bytes, false))
+        .chain(
+            full.files
+                .iter()
+                .map(|f| (f.path.as_str(), f.delta_bytes, true)),
+        )
+        .collect::<Vec<_>>();
+    ranked.sort_by_key(|&(path, delta, is_file)| (Reverse(delta.unsigned_abs()), path, is_file));
+
+    for top in 0..=ranked.len() {
+        let report = diff_snapshots(&env.conn, a, b, 0, top).unwrap();
+        let (dirs, files): (Vec<_>, Vec<_>) = ranked[..top]
+            .iter()
+            .copied()
+            .partition(|&(_, _, is_file)| !is_file);
+        assert_eq!(
+            report
+                .dirs
+                .iter()
+                .map(|d| (d.path.as_str(), d.delta_bytes, false))
+                .collect::<Vec<_>>(),
+            dirs,
+            "top = {top}"
+        );
+        assert_eq!(
+            report
+                .files
+                .iter()
+                .map(|f| (f.path.as_str(), f.delta_bytes, true))
+                .collect::<Vec<_>>(),
+            files,
+            "top = {top}"
+        );
+    }
+    assert_eq!(
+        diff_snapshots(&env.conn, a, i64::MAX, 0, 0)
+            .unwrap_err()
+            .exit(),
+        Exit::Input
+    );
 }
 
 #[test]

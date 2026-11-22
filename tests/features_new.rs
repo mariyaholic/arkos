@@ -192,6 +192,59 @@ fn csv_file_refuses_existing_paths() {
 }
 
 #[test]
+fn csv_and_search_reject_extension_filters_for_directories() {
+    let env = fixture();
+    let conn = db::open_read(&env.paths.db, 1000).unwrap().unwrap();
+    let export = ExportOptions {
+        dirs: true,
+        ext: Some("txt".into()),
+        ..export_options()
+    };
+    let output = env.root.join("invalid.csv");
+    let mut out = Vec::new();
+    assert_eq!(
+        write_csv(&conn, SNAPSHOT, &export, &mut out)
+            .unwrap_err()
+            .exit(),
+        Exit::Cli
+    );
+    assert!(out.is_empty());
+    assert_eq!(
+        export_csv_file(&conn, SNAPSHOT, &export, &output)
+            .unwrap_err()
+            .exit(),
+        Exit::Cli
+    );
+    assert!(!output.exists());
+
+    let search = SearchOptions {
+        dirs: true,
+        ext: Some("txt".into()),
+        ..search_options("reports")
+    };
+    assert_eq!(
+        search_snapshot(&conn, SNAPSHOT, &search)
+            .unwrap_err()
+            .exit(),
+        Exit::Cli
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn treemap_refuses_a_dangling_output_symlink() {
+    let env = fixture();
+    let target = env.root.join("missing.html");
+    let output = env.root.join("tree.html");
+    std::os::unix::fs::symlink(&target, &output).unwrap();
+
+    let error = arkos::tree::write_tree_file(&env.conn, SNAPSHOT, &output, 2).unwrap_err();
+    assert_eq!(error.exit(), Exit::Refused);
+    assert_eq!(fs::read_link(&output).unwrap(), target);
+    assert!(!target.exists());
+}
+
+#[test]
 fn queries_require_a_complete_snapshot() {
     let env = fixture();
     let conn = db::open_read(&env.paths.db, 1000).unwrap().unwrap();

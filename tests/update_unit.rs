@@ -1,9 +1,9 @@
 use arkos::exit::Error;
 use arkos::update::{
     available_update, checksums_download_url, installer_asset_name, installer_download_url,
-    is_allowed_download_host, latest_release_url, parse_sha256sums, portable_asset_name,
-    should_auto_check, verify_sha256, AvailableUpdate, SemVer, Sha256, UpdateCheckMode,
-    UpdateState,
+    is_allowed_download_host, latest_release_url, parse_releases_atom, parse_sha256sums,
+    portable_asset_name, resolve_redirect_location, should_auto_check, verify_sha256,
+    AvailableUpdate, SemVer, Sha256, UpdateCheckMode, UpdateState,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -150,6 +150,62 @@ fn prerelease_offers_require_explicit_opt_in_and_newer_version() {
 }
 
 #[test]
+fn releases_atom_picks_the_highest_version_even_when_it_is_a_prerelease() {
+    let feed = r#"
+        <feed xmlns="http://www.w3.org/2005/Atom">
+            <link rel="self" href="https://github.com/mariyaholic/arkos/releases.atom"/>
+            <entry>
+                <link rel="alternate" type="text/html" href="https://github.com/mariyaholic/arkos/releases/tag/v2.4.0-rc.2"/>
+            </entry>
+            <entry>
+                <link href='https://github.com/mariyaholic/arkos/releases/tag/v2.4.0-rc.10'
+                      type='text/html' rel='alternate' />
+            </entry>
+            <entry>
+                <link rel="alternate" href="https://github.com/mariyaholic/arkos/releases/tag/v2.3.9"/>
+            </entry>
+        </feed>"#;
+    let (latest, url) = parse_releases_atom(feed).unwrap();
+    assert_eq!(latest, version("2.4.0-rc.10"));
+    assert_eq!(url, release("2.4.0-rc.10").release_url);
+}
+
+#[test]
+fn releases_atom_prefers_a_stable_release_over_its_prerelease() {
+    let feed = r#"
+        <feed>
+            <entry><link href="https://github.com/mariyaholic/arkos/releases/tag/v2.4.0"/></entry>
+            <entry><link href="https://github.com/mariyaholic/arkos/releases/tag/v2.4.0-rc.10"/></entry>
+        </feed>"#;
+    let (latest, url) = parse_releases_atom(feed).unwrap();
+    assert_eq!(latest, version("2.4.0"));
+    assert_eq!(url, release("2.4.0").release_url);
+}
+
+#[test]
+fn releases_atom_skips_malformed_links_and_other_repositories() {
+    let malformed = r#"
+        <!-- <link href="https://github.com/mariyaholic/arkos/releases/tag/v99.0.0"/> -->
+        <![CDATA[<link href="https://github.com/mariyaholic/arkos/releases/tag/v99.0.0"/>]]>
+        <entry><link href=https://github.com/mariyaholic/arkos/releases/tag/v99.0.0 /></entry>
+        <entry><link href="https://github.com/mariyaholic/arkos/releases/tag/v99.0.0 /></entry>
+        <entry><link href="https://github.com/mariyaholic/arkos/releases/tag/v99.0.0-rc.01"/></entry>
+        <entry><link href="https://github.com/mariyaholic/other/releases/tag/v99.0.0"/></entry>
+        <entry><link href="https://example.com/mariyaholic/arkos/releases/tag/v99.0.0"/></entry>
+        <entry><link data-href="https://github.com/mariyaholic/arkos/releases/tag/v99.0.0"/></entry>
+    "#;
+    assert!(matches!(
+        parse_releases_atom(&format!("<feed>{malformed}</feed>")),
+        Err(Error::Input(_))
+    ));
+    let feed = format!(
+        r#"<feed>{malformed}<entry><link href = "{}"/></entry></feed>"#,
+        release("2.4.0").release_url
+    );
+    assert_eq!(parse_releases_atom(&feed).unwrap().0, version("2.4.0"));
+}
+
+#[test]
 fn update_modes_round_trip_through_strings_and_json() {
     use UpdateCheckMode::{Daily, Manual, Off, Weekly};
     assert_eq!(UpdateCheckMode::default(), Manual);
@@ -205,6 +261,39 @@ fn automatic_checks_follow_intervals_and_error_deadlines() {
         state.last_checked_epoch = None;
         assert!(!should_auto_check(mode, &state, retry - 1));
         assert!(should_auto_check(mode, &state, retry));
+    }
+}
+
+#[test]
+fn automatic_checks_ignore_retry_deadlines_beyond_the_backoff() {
+    let now = 100 * HOUR;
+    for (mode, backoff) in [
+        (UpdateCheckMode::Daily, 6 * HOUR),
+        (UpdateCheckMode::Weekly, 24 * HOUR),
+    ] {
+        let mut state = UpdateState {
+            retry_after_epoch: Some(now + backoff),
+            ..UpdateState::default()
+        };
+        assert!(!should_auto_check(mode, &state, now));
+        assert!(should_auto_check(mode, &state, now - 1));
+
+        state.last_checked_epoch = Some(now - HOUR);
+        assert!(!should_auto_check(mode, &state, now - 1));
+    }
+}
+
+#[test]
+fn automatic_checks_treat_large_backward_clock_jumps_as_due() {
+    let last = HOUR;
+    let state = UpdateState {
+        last_checked_epoch: Some(last),
+        retry_after_epoch: Some(u64::MAX),
+        ..UpdateState::default()
+    };
+    for mode in [UpdateCheckMode::Daily, UpdateCheckMode::Weekly] {
+        assert!(!should_auto_check(mode, &state, last - 5 * 60));
+        assert!(should_auto_check(mode, &state, last - 5 * 60 - 1));
     }
 }
 
@@ -381,6 +470,65 @@ fn download_allowlist_checks_the_entire_authority_and_rejects_ambiguous_urls() {
         " https://github.com/",
     ] {
         assert!(!is_allowed_download_host(url), "accepted {url:?}");
+    }
+}
+
+#[test]
+fn redirects_resolve_root_relative_locations_against_the_current_origin() {
+    assert_eq!(
+        resolve_redirect_location(
+            latest_release_url(),
+            "/mariyaholic/arkos/releases/tag/v2.4.0"
+        )
+        .unwrap(),
+        release("2.4.0").release_url
+    );
+    assert_eq!(
+        resolve_redirect_location(
+            "https://objects.githubusercontent.com:443/old/path?old=1",
+            "/new/path?signature=a%2Bb%2Fc"
+        )
+        .unwrap(),
+        "https://objects.githubusercontent.com:443/new/path?signature=a%2Bb%2Fc"
+    );
+}
+
+#[test]
+fn redirects_accept_allowed_absolute_and_scheme_relative_hosts() {
+    for location in [
+        "https://release-assets.githubusercontent.com/asset",
+        "//release-assets.githubusercontent.com/asset",
+    ] {
+        assert_eq!(
+            resolve_redirect_location(latest_release_url(), location).unwrap(),
+            "https://release-assets.githubusercontent.com/asset"
+        );
+    }
+}
+
+#[test]
+fn redirects_refuse_untrusted_hosts_downgrades_and_unsafe_paths() {
+    for location in [
+        "https://example.com/asset",
+        "//github.com.example.com/asset",
+        "http://github.com/asset",
+        "http://release-assets.githubusercontent.com/asset",
+        "///github.com/asset",
+        "/assets/../secret",
+        "/assets/%2e%2E/secret",
+        "/assets/..%2fsecret",
+        "/assets/%252e%252e/secret",
+        "/assets/..%5csecret",
+        "/assets/with\nnewline",
+        "/assets?value=%0d%0a",
+    ] {
+        assert!(
+            matches!(
+                resolve_redirect_location(latest_release_url(), location),
+                Err(Error::Refused(_))
+            ),
+            "accepted {location:?}"
+        );
     }
 }
 

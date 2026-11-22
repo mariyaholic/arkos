@@ -6,7 +6,7 @@ use crate::fmt::join_display;
 use rusqlite::{params, Connection, Row, Rows};
 use serde::Serialize;
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{BinaryHeap, HashMap};
 
 /// Change classification for a directory or file between two snapshots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -118,6 +118,32 @@ impl Change {
     }
 }
 
+impl Ord for Change {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .delta()
+            .unsigned_abs()
+            .cmp(&self.delta().unsigned_abs())
+            .then_with(|| self.path().cmp(other.path()))
+            // A file can replace a directory at the same path between snapshots.
+            .then_with(|| matches!(self, Change::File(_)).cmp(&matches!(other, Change::File(_))))
+    }
+}
+
+impl PartialOrd for Change {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Change {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for Change {}
+
 /// Compute the top `top` changes between `snap_a` and `snap_b`.
 ///
 /// Directories and files share one ranking by absolute delta (ties by path). `min_size` filters
@@ -142,8 +168,28 @@ fn diff_snapshots_inner(
     top: usize,
 ) -> Result<DiffReport> {
     let volume = validate_diff_pair(conn, snap_a, snap_b)?;
+    let mut report = DiffReport {
+        snapshot_a: snap_a,
+        snapshot_b: snap_b,
+        volume,
+        dirs: Vec::new(),
+        files: Vec::new(),
+    };
+    if top == 0 {
+        return Ok(report);
+    }
 
-    let mut changes = Vec::new();
+    let mut changes = BinaryHeap::new();
+    let mut record = |change| {
+        if changes.len() < top {
+            changes.push(change);
+        } else {
+            let mut worst = changes.peek_mut().expect("the heap is full");
+            if change < *worst {
+                *worst = change;
+            }
+        }
+    };
     let before = dir_rows(conn, snap_a)?;
     let mut after: HashMap<_, _> = dir_rows(conn, snap_b)?.into_iter().collect();
     let mut files_a = conn.prepare(FILES_BY_DIR_SQL).map_err(map_db_err)?;
@@ -151,9 +197,9 @@ fn diff_snapshots_inner(
 
     for (path, a) in before {
         let b = after.remove(&path);
-        record_dir_change(&mut changes, &path, Some(a), b, min_size);
+        record_dir_change(&mut record, &path, Some(a), b, min_size);
         diff_dir_files(
-            &mut changes,
+            &mut record,
             &path,
             files_a.query(params![snap_a, a.id]).map_err(map_db_err)?,
             files_b
@@ -163,9 +209,9 @@ fn diff_snapshots_inner(
         )?;
     }
     for (path, b) in after {
-        record_dir_change(&mut changes, &path, None, Some(b), min_size);
+        record_dir_change(&mut record, &path, None, Some(b), min_size);
         diff_dir_files(
-            &mut changes,
+            &mut record,
             &path,
             files_a
                 .query(params![snap_a, None::<i64>])
@@ -175,32 +221,14 @@ fn diff_snapshots_inner(
         )?;
     }
 
-    changes.sort_by(|x, y| {
-        y.delta()
-            .abs()
-            .cmp(&x.delta().abs())
-            .then_with(|| x.path().cmp(y.path()))
-            // A file can replace a directory at the same path between snapshots.
-            .then_with(|| matches!(x, Change::File(_)).cmp(&matches!(y, Change::File(_))))
-    });
-    changes.truncate(top);
-
-    let mut dirs = Vec::new();
-    let mut files = Vec::new();
-    for change in changes {
+    for change in changes.into_sorted_vec() {
         match change {
-            Change::Dir(d) => dirs.push(d),
-            Change::File(f) => files.push(f),
+            Change::Dir(d) => report.dirs.push(d),
+            Change::File(f) => report.files.push(f),
         }
     }
 
-    Ok(DiffReport {
-        snapshot_a: snap_a,
-        snapshot_b: snap_b,
-        volume,
-        dirs,
-        files,
-    })
+    Ok(report)
 }
 
 #[derive(Clone, Copy)]
@@ -240,7 +268,7 @@ fn size_change(before: i64, after: i64) -> Option<(ChangeKind, i64, i64)> {
 }
 
 fn record_dir_change(
-    changes: &mut Vec<Change>,
+    record: &mut impl FnMut(Change),
     path: &str,
     a: Option<DirTotals>,
     b: Option<DirTotals>,
@@ -260,7 +288,7 @@ fn record_dir_change(
             ChangeKind::Removed => -a_files,
             _ => b_files - a_files,
         };
-        changes.push(Change::Dir(DirDiff {
+        record(Change::Dir(DirDiff {
             path: path.to_owned(),
             kind,
             before_bytes,
@@ -287,7 +315,7 @@ fn file_row<'a>(row: &'a Row<'_>) -> Result<(&'a str, i64)> {
 }
 
 fn diff_dir_files(
-    changes: &mut Vec<Change>,
+    record: &mut impl FnMut(Change),
     path: &str,
     mut a: Rows<'_>,
     mut b: Rows<'_>,
@@ -312,7 +340,7 @@ fn diff_dir_files(
         if let Some((kind, before_size, after_size)) = size_change(a_size, b_size) {
             let delta_bytes = after_size - before_size;
             if delta_bytes.abs() >= min_size {
-                changes.push(Change::File(FileDiff {
+                record(Change::File(FileDiff {
                     path: join_display(path, name),
                     kind,
                     before_size,

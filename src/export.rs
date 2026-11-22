@@ -18,6 +18,15 @@ pub struct ExportOptions {
     pub limit: Option<usize>,
 }
 
+impl ExportOptions {
+    fn validate(&self) -> Result<()> {
+        if self.dirs && self.ext.is_some() {
+            return Err(Error::Cli("--ext cannot be combined with --dirs".into()));
+        }
+        Ok(())
+    }
+}
+
 /// Write the header and matching rows from a completed snapshot, returning the data row count.
 pub fn write_csv<W: Write>(
     conn: &Connection,
@@ -25,6 +34,7 @@ pub fn write_csv<W: Write>(
     opts: &ExportOptions,
     out: W,
 ) -> Result<u64> {
+    opts.validate()?;
     read_tx(conn, || {
         require_complete_snapshot(conn, snapshot_id)?;
         write_csv_rows(conn, snapshot_id, opts, out)
@@ -38,6 +48,7 @@ pub fn export_csv_file(
     opts: &ExportOptions,
     out_path: &Path,
 ) -> Result<u64> {
+    opts.validate()?;
     read_tx(conn, || {
         require_complete_snapshot(conn, snapshot_id)?;
         let out = File::create_new(out_path).map_err(|source| {

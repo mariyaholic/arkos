@@ -11,6 +11,8 @@ use crate::fmt::{join_display, SIZE_NOTE};
 use crate::treemap::{self, DirRow};
 use rusqlite::{params, Connection};
 use std::fmt::Write;
+use std::fs::{self, File};
+use std::io::{self, Write as _};
 use std::path::Path;
 
 /// Canon tokens inlined into every report, so the file opens offline with no external sheet.
@@ -299,23 +301,35 @@ pub fn write_tree_file(
     out_path: &Path,
     max_depth: i32,
 ) -> Result<()> {
-    if out_path.exists() {
-        return Err(Error::Refused(format!(
-            "output file already exists: {}",
-            out_path.display()
-        )));
-    }
     let html = render_tree_html(conn, snapshot_id, max_depth)?;
     if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).map_err(|source| Error::Io {
+        fs::create_dir_all(parent).map_err(|source| Error::Io {
             context: "create tree output directory",
             source,
         })?;
     }
-    std::fs::write(out_path, html).map_err(|source| Error::Io {
-        context: "write treemap html",
-        source,
-    })
+    let mut file = File::create_new(out_path).map_err(|source| {
+        if source.kind() == io::ErrorKind::AlreadyExists {
+            Error::Refused(format!(
+                "output file already exists: {}",
+                out_path.display()
+            ))
+        } else {
+            Error::Io {
+                context: "create treemap html",
+                source,
+            }
+        }
+    })?;
+    if let Err(source) = file.write_all(html.as_bytes()) {
+        drop(file);
+        let _ = fs::remove_file(out_path);
+        return Err(Error::Io {
+            context: "write treemap html",
+            source,
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]

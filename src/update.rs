@@ -13,8 +13,10 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const RELEASES_URL: &str = "https://github.com/mariyaholic/arkos/releases";
+const RELEASE_TAG_PATH: &str = "/mariyaholic/arkos/releases/tag/";
 const CHECKSUMS_FILE: &str = "SHA256SUMS.txt";
 const HOUR: u64 = 60 * 60;
+const CLOCK_SKEW_TOLERANCE: u64 = 5 * 60;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// Semantic version precedence. Build metadata is validated and discarded.
@@ -313,12 +315,16 @@ pub fn should_auto_check(mode: UpdateCheckMode, state: &UpdateState, now_epoch: 
         UpdateCheckMode::Daily => 24 * HOUR,
         UpdateCheckMode::Weekly => 7 * 24 * HOUR,
     };
-    if let Some(retry_after) = state.retry_after_epoch {
+    if let Some(retry_after) = state
+        .retry_after_epoch
+        .filter(|&retry| retry <= now_epoch.saturating_add(mode.error_backoff()))
+    {
         return now_epoch >= retry_after;
     }
-    state
-        .last_checked_epoch
-        .is_none_or(|last| now_epoch.saturating_sub(last) >= interval)
+    state.last_checked_epoch.is_none_or(|last| {
+        last > now_epoch.saturating_add(CLOCK_SKEW_TOLERANCE)
+            || now_epoch.saturating_sub(last) >= interval
+    })
 }
 
 pub fn available_update(current: &SemVer, state: &UpdateState) -> Option<AvailableUpdate> {
@@ -337,10 +343,20 @@ pub fn run_manual_check(
     state_path: impl AsRef<Path>,
     mode: UpdateCheckMode,
 ) -> Result<UpdateCheckOutcome> {
-    let state_path = state_path.as_ref();
+    run_manual_check_with_prerelease(state_path.as_ref(), mode, None)
+}
+
+pub(crate) fn run_manual_check_with_prerelease(
+    state_path: &Path,
+    mode: UpdateCheckMode,
+    allow_prerelease: Option<bool>,
+) -> Result<UpdateCheckOutcome> {
     let mut state = UpdateState::load(state_path)?;
+    if let Some(allow) = allow_prerelease {
+        state.allow_prerelease = allow;
+    }
     let current = SemVer::parse(env!("CARGO_PKG_VERSION"))?;
-    let checked = check_latest_release();
+    let checked = check_latest_release_with_prerelease(state.allow_prerelease);
     let now = since_epoch().as_secs();
     match checked {
         Ok((version, release_url)) => {
@@ -393,6 +409,24 @@ pub fn is_allowed_download_host(url: &str) -> bool {
     download_url_parts(url).is_some()
 }
 
+/// Resolve an HTTPS redirect and enforce the download allowlist.
+pub fn resolve_redirect_location(base_url: &str, location: &str) -> Result<String> {
+    let invalid = || Error::Refused("update redirect is outside the HTTPS allowlist".into());
+    let (_, resource) = download_url_parts(base_url).ok_or_else(invalid)?;
+    let url = if location.starts_with("//") {
+        format!("https:{location}")
+    } else if location.starts_with('/') {
+        let origin = &base_url[..base_url.len() - resource.len()];
+        format!("{origin}{location}")
+    } else {
+        location.to_owned()
+    };
+    if !is_allowed_download_host(&url) {
+        return Err(invalid());
+    }
+    Ok(url)
+}
+
 fn download_url_parts(url: &str) -> Option<(&str, &str)> {
     if url.contains(|c: char| c == '\\' || c.is_whitespace() || c.is_control()) {
         return None;
@@ -400,14 +434,114 @@ fn download_url_parts(url: &str) -> Option<(&str, &str)> {
     let rest = url.strip_prefix("https://")?;
     let (authority, resource) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
     let host = authority.strip_suffix(":443").unwrap_or(authority);
-    [
+    let allowed = [
         "github.com",
         "objects.githubusercontent.com",
         "release-assets.githubusercontent.com",
     ]
     .iter()
-    .any(|allowed| host.eq_ignore_ascii_case(allowed))
-    .then_some((host, resource))
+    .any(|allowed| host.eq_ignore_ascii_case(allowed));
+    (allowed && safe_download_resource(resource)).then_some((host, resource))
+}
+
+fn safe_download_resource(resource: &str) -> bool {
+    let path = resource
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    // Reject encoded separators and percent signs that can hide traversal after decoding.
+    if ["%2f", "%5c", "%25"].iter().any(|part| path.contains(part))
+        || path
+            .split('/')
+            .any(|segment| matches!(segment, "." | ".." | "%2e" | "%2e." | ".%2e" | "%2e%2e"))
+    {
+        return false;
+    }
+    !resource.match_indices('%').any(|(offset, _)| {
+        resource
+            .get(offset + 1..offset + 3)
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+            .is_some_and(|byte| byte.is_ascii_control())
+    })
+}
+
+fn release_tag(url: &str) -> Option<&str> {
+    let (host, path) = download_url_parts(url)?;
+    if !host.eq_ignore_ascii_case("github.com") {
+        return None;
+    }
+    path.strip_prefix(RELEASE_TAG_PATH)
+}
+
+/// Pick the highest semantic version linked from the Arkos releases Atom feed.
+pub fn parse_releases_atom(mut feed: &str) -> Result<(SemVer, String)> {
+    let mut latest: Option<(SemVer, &str)> = None;
+    while let Some((_, markup)) = feed.split_once('<') {
+        feed = markup;
+        // Text in comments and CDATA can contain markup that resembles a release link.
+        if let Some(end) = [("!--", "-->"), ("![CDATA[", "]]>"), ("?", "?>")]
+            .into_iter()
+            .find_map(|(start, end)| markup.starts_with(start).then_some(end))
+        {
+            let Some((_, rest)) = markup.split_once(end) else {
+                break;
+            };
+            feed = rest;
+            continue;
+        }
+        let Some(attributes) = markup
+            .strip_prefix("link")
+            .filter(|text| text.starts_with(char::is_whitespace))
+        else {
+            continue;
+        };
+        let Some(end) = attributes.find(['<', '>']) else {
+            break;
+        };
+        if attributes.as_bytes()[end] == b'<' {
+            continue;
+        }
+        feed = &attributes[end + 1..];
+        let Some(url) = atom_link_href(&attributes[..end]) else {
+            continue;
+        };
+        let Some(version) = release_tag(url).and_then(|tag| SemVer::parse(tag).ok()) else {
+            continue;
+        };
+        if latest
+            .as_ref()
+            .is_none_or(|(highest, _)| version > *highest)
+        {
+            latest = Some((version, url));
+        }
+    }
+    latest
+        .map(|(version, url)| (version, url.to_owned()))
+        .ok_or_else(|| Error::Input("no semantic versions in the Arkos releases feed".into()))
+}
+
+fn atom_link_href(mut attributes: &str) -> Option<&str> {
+    let mut href = None;
+    attributes = attributes.trim_start();
+    while !attributes.is_empty() && attributes != "/" {
+        let (name, value) = attributes.split_once('=')?;
+        let name = name.trim_end();
+        if name.is_empty() || name.contains(char::is_whitespace) {
+            return None;
+        }
+        let value = value.trim_start();
+        let quote = value.chars().next().filter(|&c| c == '"' || c == '\'')?;
+        let (value, rest) = value[1..].split_once(quote)?;
+        if name == "href" && href.replace(value).is_some() {
+            return None;
+        }
+        if !rest.is_empty() && rest != "/" && !rest.starts_with(char::is_whitespace) {
+            return None;
+        }
+        attributes = rest.trim_start();
+    }
+    href
 }
 
 /// Streaming SHA-256 as specified in FIPS 180-4.
@@ -573,8 +707,12 @@ pub fn verify_sha256(mut reader: impl Read, expected: &str) -> Result<bool> {
     }
 }
 
-#[cfg(not(windows))]
 pub fn check_latest_release() -> Result<(SemVer, String)> {
+    check_latest_release_with_prerelease(false)
+}
+
+#[cfg(not(windows))]
+pub fn check_latest_release_with_prerelease(_allow_prerelease: bool) -> Result<(SemVer, String)> {
     Err(Error::Unsupported(
         "update check/install is only available on Windows".into(),
     ))
@@ -588,7 +726,7 @@ pub fn install_update(_version: &SemVer, _on_phase: impl FnMut(UpdateInstallPhas
 }
 
 #[cfg(windows)]
-pub use windows::{check_latest_release, install_update};
+pub use windows::{check_latest_release_with_prerelease, install_update};
 
 #[cfg(windows)]
 mod windows {
@@ -612,6 +750,7 @@ mod windows {
     const MAX_INSTALLER_BYTES: usize = 64 * 1024 * 1024;
     const MAX_CHECKSUMS_BYTES: usize = 1024 * 1024;
     const MAX_REDIRECTS: usize = 5;
+    const RELEASES_ATOM_URL: &str = "https://github.com/mariyaholic/arkos/releases.atom";
 
     struct HttpHandle(*mut c_void);
 
@@ -811,15 +950,9 @@ mod windows {
             )));
         }
 
-        let location = response.location()?;
-        let url = if location.starts_with('/') {
-            format!("https://github.com{location}")
-        } else {
-            location
-        };
-        let tag = download_url_parts(&url)
-            .filter(|(host, _)| host.eq_ignore_ascii_case("github.com"))
-            .and_then(|(_, path)| path.strip_prefix("/mariyaholic/arkos/releases/tag/v"))
+        let url = resolve_redirect_location(latest_release_url(), &response.location()?)?;
+        let tag = release_tag(&url)
+            .and_then(|tag| tag.strip_prefix('v'))
             .ok_or_else(|| Error::Input("unexpected latest Arkos release Location".into()))?;
         let version = SemVer::parse(tag)?;
         if version.to_string() != tag {
@@ -828,8 +961,20 @@ mod windows {
         Ok((version, url))
     }
 
-    pub fn check_latest_release() -> Result<(SemVer, String)> {
-        head_latest_release()
+    pub fn check_latest_release_with_prerelease(
+        allow_prerelease: bool,
+    ) -> Result<(SemVer, String)> {
+        if !allow_prerelease {
+            return head_latest_release();
+        }
+        let mut feed = Vec::new();
+        download(RELEASES_ATOM_URL, MAX_CHECKSUMS_BYTES, |chunk| {
+            feed.extend_from_slice(chunk);
+            Ok(())
+        })?;
+        let feed = std::str::from_utf8(&feed)
+            .map_err(|_| Error::Input("Arkos releases feed is not valid UTF-8".into()))?;
+        parse_releases_atom(feed)
     }
 
     fn download(
@@ -846,10 +991,7 @@ mod windows {
             let response = Response::send(&session, "GET", &url)?;
             let status = response.status()?;
             if is_redirect(status) {
-                let target = response.location()?;
-                if !is_allowed_download_host(&target) {
-                    return Err(Error::Refused("invalid update redirect host".into()));
-                }
+                let target = resolve_redirect_location(&url, &response.location()?)?;
                 if redirects == MAX_REDIRECTS {
                     return Err(Error::Refused("too many update redirects".into()));
                 }

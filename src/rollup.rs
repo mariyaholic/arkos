@@ -13,9 +13,10 @@ pub const ROLLUP_SELECT_SQL: &str =
 
 /// Propagate child directory totals bottom-up to parents in a single index-ordered pass.
 pub fn rollup_snapshot(conn: &mut Connection, snapshot_id: i64) -> Result<()> {
-    let rows: Vec<(i64, Option<i64>, i64, i64)> = {
+    let mut added = HashMap::<i64, (i64, i64)>::new();
+    {
         let mut stmt = conn.prepare(ROLLUP_SELECT_SQL).map_err(map_db_err)?;
-        let mapped = stmt
+        let rows = stmt
             .query_map([snapshot_id], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
@@ -25,21 +26,14 @@ pub fn rollup_snapshot(conn: &mut Connection, snapshot_id: i64) -> Result<()> {
                 ))
             })
             .map_err(map_db_err)?;
-        let mut out = Vec::new();
-        for item in mapped {
-            out.push(item.map_err(map_db_err)?);
-        }
-        out
-    };
-
-    // Accumulate child-to-parent deltas cleanly from deepest nodes upward.
-    let mut added = HashMap::<i64, (i64, i64)>::with_capacity(rows.len() / 2);
-    for (id, parent_id, self_bytes, self_files) in rows {
-        let (sub_b, sub_f) = added.get(&id).copied().unwrap_or((0, 0));
-        if let Some(pid) = parent_id {
-            let entry = added.entry(pid).or_insert((0, 0));
-            entry.0 += self_bytes + sub_b;
-            entry.1 += self_files + sub_f;
+        for row in rows {
+            let (id, parent_id, self_bytes, self_files) = row.map_err(map_db_err)?;
+            if let Some(pid) = parent_id {
+                let (sub_b, sub_f) = added.get(&id).copied().unwrap_or((0, 0));
+                let entry = added.entry(pid).or_insert((0, 0));
+                entry.0 += self_bytes + sub_b;
+                entry.1 += self_files + sub_f;
+            }
         }
     }
 

@@ -42,7 +42,7 @@ function Invoke-Arkos([string[]] $Arguments) {
     $lines -join "`n"
 }
 
-function Test-InstalledArkos {
+function Test-InstalledArkos([string] $UpdatePolicy) {
     $version = Invoke-Arkos -Arguments @('--version')
     if ($version -cne "arkos $ExpectedVersion") {
         throw "Expected arkos $ExpectedVersion, received '$version'."
@@ -56,6 +56,9 @@ function Test-InstalledArkos {
     $update = ConvertFrom-Json -InputObject (Invoke-Arkos -Arguments @('update', '--status', '--json'))
     if ($update -isnot [PSCustomObject]) {
         throw 'Installed Arkos did not return an update status object.'
+    }
+    if ($UpdatePolicy -and $update.policy -cne $UpdatePolicy) {
+        throw "Expected update policy '$UpdatePolicy', received '$($update.policy)'."
     }
 
     if (-not (Test-Path -LiteralPath $uninstallKey)) {
@@ -91,9 +94,10 @@ try {
     Invoke-Inno -Path $InstallerPath -Arguments $firstInstall
     Test-InstalledArkos
 
-    $upgrade = $quietArgs + @('/CURRENTUSER', "/LOG=`"$root\upgrade.log`"")
+    Set-Content -LiteralPath (Join-Path $testHome 'arkos.toml') -Value 'update_check = "off"' -Encoding Ascii
+    $upgrade = $quietArgs + @('/CURRENTUSER', '/TASKS=addtopath,dailyupdate', "/LOG=`"$root\upgrade.log`"")
     Invoke-Inno -Path $InstallerPath -Arguments $upgrade
-    Test-InstalledArkos
+    Test-InstalledArkos -UpdatePolicy 'off'
 
     $uninstaller = @(Find-Uninstaller)
     if ($uninstaller.Count -ne 1) {
