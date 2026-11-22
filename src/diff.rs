@@ -3,8 +3,10 @@
 use crate::db::map_db_err;
 use crate::exit::{Error, Result};
 use crate::fmt::join_display;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, Row, Rows};
 use serde::Serialize;
+use std::cmp::Ordering;
+use std::collections::HashMap;
 
 /// Change classification for a directory or file between two snapshots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -141,112 +143,36 @@ fn diff_snapshots_inner(
 ) -> Result<DiffReport> {
     let volume = validate_diff_pair(conn, snap_a, snap_b)?;
 
-    let mut dir_stmt = conn
-        .prepare(
-            "SELECT a.path, a.bytes, a.files, COALESCE(b.bytes, -1), COALESCE(b.files, 0)
-             FROM arkos_dirs a
-             LEFT JOIN arkos_dirs b ON b.snapshot_id = ?2 AND b.path = a.path
-             WHERE a.snapshot_id = ?1
-             UNION ALL
-             SELECT b.path, -1, 0, b.bytes, b.files
-             FROM arkos_dirs b
-             WHERE b.snapshot_id = ?2
-               AND NOT EXISTS (
-                 SELECT 1 FROM arkos_dirs a WHERE a.snapshot_id = ?1 AND a.path = b.path
-               )",
-        )
-        .map_err(map_db_err)?;
+    let mut changes = Vec::new();
+    let before = dir_rows(conn, snap_a)?;
+    let mut after: HashMap<_, _> = dir_rows(conn, snap_b)?.into_iter().collect();
+    let mut files_a = conn.prepare(FILES_BY_DIR_SQL).map_err(map_db_err)?;
+    let mut files_b = conn.prepare(FILES_BY_DIR_SQL).map_err(map_db_err)?;
 
-    let mut changes: Vec<Change> = Vec::new();
-    let dir_rows = dir_stmt
-        .query_map(params![snap_a, snap_b], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, i64>(4)?,
-            ))
-        })
-        .map_err(map_db_err)?;
-
-    for row in dir_rows {
-        let (path, a_bytes, a_files, b_bytes, b_files) = row.map_err(map_db_err)?;
-        let (kind, before_bytes, after_bytes, delta_files) = match (a_bytes, b_bytes) {
-            (-1, nb) => (ChangeKind::Added, 0, nb, b_files),
-            (ob, -1) => (ChangeKind::Removed, ob, 0, -a_files),
-            (ob, nb) if nb > ob => (ChangeKind::Grown, ob, nb, b_files - a_files),
-            (ob, nb) if nb < ob => (ChangeKind::Shrunk, ob, nb, b_files - a_files),
-            _ => continue,
-        };
-        let delta_bytes = after_bytes - before_bytes;
-        if delta_bytes.abs() >= min_size {
-            changes.push(Change::Dir(DirDiff {
-                path,
-                kind,
-                before_bytes,
-                after_bytes,
-                delta_bytes,
-                delta_files,
-            }));
-        }
+    for (path, a) in before {
+        let b = after.remove(&path);
+        record_dir_change(&mut changes, &path, Some(a), b, min_size);
+        diff_dir_files(
+            &mut changes,
+            &path,
+            files_a.query(params![snap_a, a.id]).map_err(map_db_err)?,
+            files_b
+                .query(params![snap_b, b.map(|d| d.id)])
+                .map_err(map_db_err)?,
+            min_size,
+        )?;
     }
-
-    // File-level diff joined through directory path.
-    let mut file_stmt = conn
-        .prepare(
-            "SELECT da.path, fa.name, fa.size,
-                    COALESCE((
-                      SELECT fb.size FROM arkos_files fb
-                      JOIN arkos_dirs db ON db.id = fb.dir_id
-                      WHERE fb.snapshot_id = ?2 AND db.snapshot_id = ?2 AND db.path = da.path AND fb.name = fa.name
-                    ), -1)
-             FROM arkos_files fa
-             JOIN arkos_dirs da ON da.id = fa.dir_id
-             WHERE fa.snapshot_id = ?1
-             UNION ALL
-             SELECT db.path, fb.name, -1, fb.size
-             FROM arkos_files fb
-             JOIN arkos_dirs db ON db.id = fb.dir_id
-             WHERE fb.snapshot_id = ?2
-               AND NOT EXISTS (
-                 SELECT 1 FROM arkos_files fa
-                 JOIN arkos_dirs da ON da.id = fa.dir_id
-                 WHERE fa.snapshot_id = ?1 AND da.snapshot_id = ?1 AND da.path = db.path AND fa.name = fb.name
-               )",
-        )
-        .map_err(map_db_err)?;
-
-    let file_rows = file_stmt
-        .query_map(params![snap_a, snap_b], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, i64>(3)?,
-            ))
-        })
-        .map_err(map_db_err)?;
-
-    for row in file_rows {
-        let (dir_path, name, a_size, b_size) = row.map_err(map_db_err)?;
-        let (kind, before_size, after_size) = match (a_size, b_size) {
-            (-1, ns) => (ChangeKind::Added, 0, ns),
-            (os, -1) => (ChangeKind::Removed, os, 0),
-            (os, ns) if ns > os => (ChangeKind::Grown, os, ns),
-            (os, ns) if ns < os => (ChangeKind::Shrunk, os, ns),
-            _ => continue,
-        };
-        let delta_bytes = after_size - before_size;
-        if delta_bytes.abs() >= min_size {
-            changes.push(Change::File(FileDiff {
-                path: join_display(&dir_path, &name),
-                kind,
-                before_size,
-                after_size,
-                delta_bytes,
-            }));
-        }
+    for (path, b) in after {
+        record_dir_change(&mut changes, &path, None, Some(b), min_size);
+        diff_dir_files(
+            &mut changes,
+            &path,
+            files_a
+                .query(params![snap_a, None::<i64>])
+                .map_err(map_db_err)?,
+            files_b.query(params![snap_b, b.id]).map_err(map_db_err)?,
+            min_size,
+        )?;
     }
 
     changes.sort_by(|x, y| {
@@ -254,6 +180,8 @@ fn diff_snapshots_inner(
             .abs()
             .cmp(&x.delta().abs())
             .then_with(|| x.path().cmp(y.path()))
+            // A file can replace a directory at the same path between snapshots.
+            .then_with(|| matches!(x, Change::File(_)).cmp(&matches!(y, Change::File(_))))
     });
     changes.truncate(top);
 
@@ -273,4 +201,131 @@ fn diff_snapshots_inner(
         dirs,
         files,
     })
+}
+
+#[derive(Clone, Copy)]
+struct DirTotals {
+    id: i64,
+    bytes: i64,
+    files: i64,
+}
+
+fn dir_rows(conn: &Connection, snapshot: i64) -> Result<Vec<(String, DirTotals)>> {
+    let mut stmt = conn
+        .prepare("SELECT id, path, bytes, files FROM arkos_dirs WHERE snapshot_id = ?1")
+        .map_err(map_db_err)?;
+    let rows = stmt
+        .query_map([snapshot], |r| {
+            Ok((
+                r.get(1)?,
+                DirTotals {
+                    id: r.get(0)?,
+                    bytes: r.get(2)?,
+                    files: r.get(3)?,
+                },
+            ))
+        })
+        .map_err(map_db_err)?;
+    rows.collect::<rusqlite::Result<_>>().map_err(map_db_err)
+}
+
+fn size_change(before: i64, after: i64) -> Option<(ChangeKind, i64, i64)> {
+    match (before, after) {
+        (-1, new) => Some((ChangeKind::Added, 0, new)),
+        (old, -1) => Some((ChangeKind::Removed, old, 0)),
+        (old, new) if new > old => Some((ChangeKind::Grown, old, new)),
+        (old, new) if new < old => Some((ChangeKind::Shrunk, old, new)),
+        _ => None,
+    }
+}
+
+fn record_dir_change(
+    changes: &mut Vec<Change>,
+    path: &str,
+    a: Option<DirTotals>,
+    b: Option<DirTotals>,
+    min_size: i64,
+) {
+    let Some((kind, before_bytes, after_bytes)) =
+        size_change(a.map_or(-1, |d| d.bytes), b.map_or(-1, |d| d.bytes))
+    else {
+        return;
+    };
+    let delta_bytes = after_bytes - before_bytes;
+    if delta_bytes.abs() >= min_size {
+        let a_files = a.map_or(0, |d| d.files);
+        let b_files = b.map_or(0, |d| d.files);
+        let delta_files = match kind {
+            ChangeKind::Added => b_files,
+            ChangeKind::Removed => -a_files,
+            _ => b_files - a_files,
+        };
+        changes.push(Change::Dir(DirDiff {
+            path: path.to_owned(),
+            kind,
+            before_bytes,
+            after_bytes,
+            delta_bytes,
+            delta_files,
+        }));
+    }
+}
+
+const FILES_BY_DIR_SQL: &str =
+    "SELECT name, size FROM arkos_files WHERE snapshot_id = ?1 AND dir_id = ?2 ORDER BY name";
+
+fn file_row<'a>(row: &'a Row<'_>) -> Result<(&'a str, i64)> {
+    let name = row.get_ref(0).map_err(map_db_err)?;
+    let name = name.as_str().map_err(|error| {
+        map_db_err(rusqlite::Error::FromSqlConversionFailure(
+            0,
+            name.data_type(),
+            Box::new(error),
+        ))
+    })?;
+    Ok((name, row.get(1).map_err(map_db_err)?))
+}
+
+fn diff_dir_files(
+    changes: &mut Vec<Change>,
+    path: &str,
+    mut a: Rows<'_>,
+    mut b: Rows<'_>,
+    min_size: i64,
+) -> Result<()> {
+    // Both cursors walk primary-key ranges. Names are borrowed from SQLite until each cursor moves.
+    let mut a_row = a.next().map_err(map_db_err)?;
+    let mut b_row = b.next().map_err(map_db_err)?;
+    loop {
+        let before = a_row.map(file_row).transpose()?;
+        let after = b_row.map(file_row).transpose()?;
+        let (name, a_size, b_size, order) = match (before, after) {
+            (Some((a_name, a_size)), Some((b_name, b_size))) => match a_name.cmp(b_name) {
+                Ordering::Less => (a_name, a_size, -1, Ordering::Less),
+                Ordering::Equal => (a_name, a_size, b_size, Ordering::Equal),
+                Ordering::Greater => (b_name, -1, b_size, Ordering::Greater),
+            },
+            (Some((name, size)), None) => (name, size, -1, Ordering::Less),
+            (None, Some((name, size))) => (name, -1, size, Ordering::Greater),
+            (None, None) => return Ok(()),
+        };
+        if let Some((kind, before_size, after_size)) = size_change(a_size, b_size) {
+            let delta_bytes = after_size - before_size;
+            if delta_bytes.abs() >= min_size {
+                changes.push(Change::File(FileDiff {
+                    path: join_display(path, name),
+                    kind,
+                    before_size,
+                    after_size,
+                    delta_bytes,
+                }));
+            }
+        }
+        if order != Ordering::Greater {
+            a_row = a.next().map_err(map_db_err)?;
+        }
+        if order != Ordering::Less {
+            b_row = b.next().map_err(map_db_err)?;
+        }
+    }
 }

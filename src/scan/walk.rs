@@ -4,17 +4,18 @@ use crate::db::map_db_err;
 use crate::exit::{Error, Result};
 use crate::progress::Reporter;
 use crate::scan::paths::{
-    matches_any_exclude, normalize_display_path, normalize_ext, to_os_open_path,
+    is_path_glob, matches_any_exclude, normalize_display_path, normalize_ext, to_os_open_path,
 };
 use rusqlite::{params, Connection};
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, Metadata};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Condvar, Mutex};
 use std::time::UNIX_EPOCH;
 
-const WORKER_COUNT: usize = 3;
+const WORKER_COUNT: usize = 4;
+const WRITER_QUEUE_CAPACITY: usize = 128;
 /// Rows per transaction before a commit.
 pub(crate) const BATCH_COMMIT_ENTRIES: usize = 50_000;
 /// Longest a transaction stays open, so a slow tree still commits and shows progress.
@@ -87,72 +88,90 @@ struct FileEntry {
 
 #[derive(Debug)]
 enum WriterMsg {
-    DirBatch {
-        token: u64,
-        parent_token: Option<u64>,
-        path: String,
-        name: String,
-        depth: i32,
-        mtime: Option<i64>,
-        files: Vec<FileEntry>,
-    },
+    DirBatch(DirBatch),
     Error(Error),
 }
 
 struct WorkQueue {
-    queue: Mutex<VecDeque<WorkItem>>,
-    active: AtomicUsize,
-    done: AtomicBool,
+    state: Mutex<QueueState>,
     cv: Condvar,
+}
+
+struct QueueState {
+    queued: VecDeque<WorkItem>,
+    active: usize,
+    cancelled: bool,
+}
+
+struct ActiveWork<'a>(&'a WorkQueue);
+
+impl Drop for ActiveWork<'_> {
+    fn drop(&mut self) {
+        self.0.finish_one();
+    }
 }
 
 impl WorkQueue {
     fn new(root: WorkItem) -> Self {
-        let mut q = VecDeque::new();
-        q.push_back(root);
         Self {
-            queue: Mutex::new(q),
-            active: AtomicUsize::new(0),
-            done: AtomicBool::new(false),
+            state: Mutex::new(QueueState {
+                queued: VecDeque::from([root]),
+                active: 0,
+                cancelled: false,
+            }),
             cv: Condvar::new(),
         }
     }
 
-    fn push(&self, item: WorkItem) {
-        let mut guard = self.queue.lock().expect("work queue lock");
-        guard.push_back(item);
-        self.cv.notify_one();
+    fn push_children(&self, children: Vec<WorkItem>) {
+        if children.is_empty() {
+            return;
+        }
+        let mut state = self.state.lock().expect("work queue lock");
+        if !state.cancelled {
+            if children.len() == 1 {
+                self.cv.notify_one();
+            } else {
+                self.cv.notify_all();
+            }
+            state.queued.extend(children);
+        }
     }
 
-    fn pop(&self) -> Option<WorkItem> {
-        let mut guard = self.queue.lock().expect("work queue lock");
+    fn pop(&self) -> Option<(WorkItem, ActiveWork<'_>)> {
+        let mut state = self.state.lock().expect("work queue lock");
         loop {
-            if let Some(item) = guard.pop_front() {
-                self.active.fetch_add(1, Ordering::AcqRel);
-                return Some(item);
-            }
-            if self.done.load(Ordering::Acquire) || self.active.load(Ordering::Acquire) == 0 {
-                self.done.store(true, Ordering::Release);
-                self.cv.notify_all();
+            if state.cancelled {
                 return None;
             }
-            guard = self.cv.wait(guard).expect("work queue wait");
+            if let Some(item) = state.queued.pop_front() {
+                state.active += 1;
+                return Some((item, ActiveWork(self)));
+            }
+            if state.active == 0 {
+                return None;
+            }
+            state = self.cv.wait(state).expect("work queue wait");
         }
     }
 
     fn finish_one(&self) {
-        let prev = self.active.fetch_sub(1, Ordering::AcqRel);
-        if prev == 1 {
-            let guard = self.queue.lock().expect("work queue lock");
-            if guard.is_empty() {
-                self.done.store(true, Ordering::Release);
-                self.cv.notify_all();
-            }
+        let mut state = self.state.lock().expect("work queue lock");
+        state.active -= 1;
+        if state.active == 0 && state.queued.is_empty() {
+            self.cv.notify_all();
         }
+    }
+
+    fn cancel(&self) {
+        let mut state = self.state.lock().expect("work queue lock");
+        state.cancelled = true;
+        state.queued.clear();
+        self.cv.notify_all();
     }
 }
 
-/// Walk `root` using 3 bounded worker threads and stream entries into `conn` under `snapshot_id`.
+/// Walk `root` with bounded workers and stream entries into `conn` under `snapshot_id`.
 pub fn walk_into_snapshot(
     conn: &mut Connection,
     snapshot_id: i64,
@@ -160,87 +179,83 @@ pub fn walk_into_snapshot(
     filter: ScanFilter<'_>,
     progress: &mut Reporter,
 ) -> Result<WalkStats> {
-    let root_meta = fs::symlink_metadata(to_os_open_path(root)).map_err(|source| Error::Io {
+    fs::symlink_metadata(to_os_open_path(root)).map_err(|source| Error::Io {
         context: "stat scan root",
         source,
     })?;
-    let root_display = normalize_display_path(root);
     let root_name = root
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| root_display.clone());
-    let _ = root_meta;
+        .unwrap_or_else(|| normalize_display_path(root));
 
-    let queue = Arc::new(WorkQueue::new(WorkItem {
+    let queue = WorkQueue::new(WorkItem {
         token: 1,
         parent_token: None,
         path: root.to_path_buf(),
         name: root_name,
         depth: 0,
-    }));
-    let next_token = Arc::new(AtomicU64::new(2));
-    let denied = Arc::new(AtomicU64::new(0));
-    let skipped = Arc::new(AtomicU64::new(0));
-    let placeholders = Arc::new(AtomicU64::new(0));
-    let non_unicode = Arc::new(Mutex::new((0u64, Vec::<String>::new())));
-    let (tx, rx) = mpsc::sync_channel::<WriterMsg>(64);
+    });
+    let next_token = AtomicU64::new(2);
+    let denied = AtomicU64::new(0);
+    let skipped = AtomicU64::new(0);
+    let placeholders = AtomicU64::new(0);
+    let non_unicode = Mutex::new((0u64, Vec::<String>::new()));
+    let has_path_globs = filter.globs.iter().any(|p| is_path_glob(p));
+    let (tx, rx) = mpsc::sync_channel(WRITER_QUEUE_CAPACITY);
 
-    let mut stats = WalkStats::default();
-    let mut writer_err: Option<Error> = None;
-
-    std::thread::scope(|scope| {
+    let (dirs, files, bytes) = std::thread::scope(|scope| {
         for _ in 0..WORKER_COUNT {
-            let q = Arc::clone(&queue);
-            let nt = Arc::clone(&next_token);
-            let den = Arc::clone(&denied);
-            let skp = Arc::clone(&skipped);
-            let ph = Arc::clone(&placeholders);
-            let nu = Arc::clone(&non_unicode);
+            let q = &queue;
+            let nt = &next_token;
+            let den = &denied;
+            let skp = &skipped;
+            let ph = &placeholders;
+            let nu = &non_unicode;
             let wtx = tx.clone();
             scope.spawn(move || {
-                while let Some(item) = q.pop() {
-                    process_dir(&item, filter, &q, &nt, &den, &skp, &ph, &nu, &wtx);
-                    q.finish_one();
+                let worker = std::panic::catch_unwind(|| {
+                    while let Some((item, _active)) = q.pop() {
+                        process_dir(item, filter, has_path_globs, q, nt, den, skp, ph, nu, &wtx);
+                    }
+                });
+                if worker.is_err() {
+                    q.cancel();
+                    let _ = wtx.send(WriterMsg::Error(Error::Io {
+                        context: "walk directory worker",
+                        source: std::io::Error::other("worker panicked"),
+                    }));
                 }
             });
         }
         drop(tx);
 
-        match consume_and_insert(conn, snapshot_id, rx, progress) {
-            Ok((dirs, files, bytes)) => {
-                stats.dirs = dirs;
-                stats.files = files;
-                stats.bytes = bytes;
-            }
-            Err(e) => {
-                queue.done.store(true, Ordering::Release);
-                queue.cv.notify_all();
-                writer_err = Some(e);
-            }
+        let result = consume_and_insert(conn, snapshot_id, rx, progress);
+        if result.is_err() {
+            queue.cancel();
         }
-    });
+        result
+    })?;
 
-    if let Some(err) = writer_err {
-        return Err(err);
-    }
-
-    stats.denied = denied.load(Ordering::Acquire);
-    stats.skipped = skipped.load(Ordering::Acquire);
-    stats.placeholders = placeholders.load(Ordering::Acquire);
-    {
-        let guard = non_unicode.lock().expect("non-unicode list");
-        stats.non_unicode_total = guard.0;
-        stats.non_unicode = guard.1.clone();
-    }
-    stats.non_unicode.sort();
-    Ok(stats)
+    let (non_unicode_total, mut non_unicode) = non_unicode.into_inner().expect("non-unicode list");
+    non_unicode.sort();
+    Ok(WalkStats {
+        dirs,
+        files,
+        bytes,
+        denied: denied.into_inner(),
+        skipped: skipped.into_inner(),
+        placeholders: placeholders.into_inner(),
+        non_unicode,
+        non_unicode_total,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
 fn process_dir(
-    item: &WorkItem,
+    item: WorkItem,
     filter: ScanFilter<'_>,
+    has_path_globs: bool,
     queue: &WorkQueue,
     next_token: &AtomicU64,
     denied: &AtomicU64,
@@ -250,9 +265,18 @@ fn process_dir(
     tx: &mpsc::SyncSender<WriterMsg>,
 ) {
     let open_path = to_os_open_path(&item.path);
-    let mtime = fs::symlink_metadata(&open_path)
-        .ok()
-        .and_then(|m| modified_epoch(&m));
+    let mut batch = DirBatch {
+        token: item.token,
+        parent_token: item.parent_token,
+        path: normalize_display_path(&item.path),
+        name: item.name,
+        depth: item.depth,
+        mtime: fs::symlink_metadata(&open_path)
+            .ok()
+            .and_then(|m| modified_epoch(&m)),
+        files: Vec::new(),
+        children: 0,
+    };
     let read_dir = match fs::read_dir(&open_path) {
         Ok(rd) => rd,
         Err(e)
@@ -263,15 +287,7 @@ fn process_dir(
         {
             denied.fetch_add(1, Ordering::Relaxed);
             // Still record the directory node itself so hierarchy stays valid if parent exists.
-            let _ = tx.send(WriterMsg::DirBatch {
-                token: item.token,
-                parent_token: item.parent_token,
-                path: normalize_display_path(&item.path),
-                name: item.name.clone(),
-                depth: item.depth,
-                mtime,
-                files: Vec::new(),
-            });
+            let _ = tx.send(WriterMsg::DirBatch(batch));
             return;
         }
         Err(source) => {
@@ -283,7 +299,7 @@ fn process_dir(
         }
     };
 
-    let mut files = Vec::new();
+    let mut children = Vec::new();
     for entry_res in read_dir {
         let entry = match entry_res {
             Ok(e) => e,
@@ -303,7 +319,7 @@ fn process_dir(
                 if names.1.len() < MAX_LOGGED_NAMES {
                     names.1.push(format!(
                         "{}{}{}",
-                        normalize_display_path(&item.path),
+                        batch.path,
                         std::path::MAIN_SEPARATOR,
                         raw.to_string_lossy()
                     ));
@@ -311,27 +327,28 @@ fn process_dir(
                 continue;
             }
         };
-        let child_path = item.path.join(&entry_name);
-        let child_display = normalize_display_path(&child_path);
-
-        if filter.excludes_exact(&child_path)
-            || matches_any_exclude(&entry_name, &child_display, filter.globs)
+        let child_path =
+            (has_path_globs || !filter.exact_dirs.is_empty()).then(|| item.path.join(&entry_name));
+        if child_path
+            .as_deref()
+            .is_some_and(|p| filter.excludes_exact(p))
         {
             skipped.fetch_add(1, Ordering::Relaxed);
             continue;
         }
+        let child_display = if has_path_globs {
+            normalize_display_path(child_path.as_deref().expect("path glob needs child path"))
+        } else {
+            String::new()
+        };
+        if matches_any_exclude(&entry_name, &child_display, filter.globs) {
+            skipped.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
 
-        let meta = match fs::symlink_metadata(to_os_open_path(&child_path)) {
+        // Windows supplies the attributes in the directory listing. Unix reads link metadata.
+        let meta = match entry.metadata() {
             Ok(m) => m,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
-                ) =>
-            {
-                denied.fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
             Err(_) => {
                 denied.fetch_add(1, Ordering::Relaxed);
                 continue;
@@ -346,7 +363,7 @@ fn process_dir(
         }
         if !placeholder && is_reparse_or_symlink(&meta) {
             // Policy (§5.3): record reparse points as size-0 entries with ext=NULL, never follow.
-            files.push(FileEntry {
+            batch.files.push(FileEntry {
                 name: entry_name,
                 size: 0,
                 mtime: modified_epoch(&meta).unwrap_or(0),
@@ -357,16 +374,16 @@ fn process_dir(
 
         if meta.is_dir() {
             let token = next_token.fetch_add(1, Ordering::Relaxed);
-            queue.push(WorkItem {
+            children.push(WorkItem {
                 token,
                 parent_token: Some(item.token),
-                path: child_path,
+                path: child_path.unwrap_or_else(|| item.path.join(&entry_name)),
                 name: entry_name,
                 depth: item.depth + 1,
             });
         } else {
             let ext = normalize_ext(&entry_name);
-            files.push(FileEntry {
+            batch.files.push(FileEntry {
                 name: entry_name,
                 size: meta.len() as i64,
                 mtime: modified_epoch(&meta).unwrap_or(0),
@@ -375,15 +392,11 @@ fn process_dir(
         }
     }
 
-    let _ = tx.send(WriterMsg::DirBatch {
-        token: item.token,
-        parent_token: item.parent_token,
-        path: normalize_display_path(&item.path),
-        name: item.name.clone(),
-        depth: item.depth,
-        mtime,
-        files,
-    });
+    // The writer receives a parent before any of its children can send a batch.
+    batch.children = children.len();
+    if tx.send(WriterMsg::DirBatch(batch)).is_ok() {
+        queue.push_children(children);
+    }
 }
 
 fn consume_and_insert(
@@ -395,117 +408,88 @@ fn consume_and_insert(
     let mut dirs = 0u64;
     let mut files = 0u64;
     let mut bytes = 0u64;
-    let mut token_to_id: HashMap<u64, i64> = HashMap::new();
-    let mut pending: HashMap<u64, Vec<PendingDir>> = HashMap::new();
+    let mut token_to_id = HashMap::<u64, (i64, usize)>::with_capacity(WRITER_QUEUE_CAPACITY);
 
-    let mut tx = conn.transaction().map_err(map_db_err)?;
-    let mut ops_in_tx = 0usize;
-    let mut tx_since = std::time::Instant::now();
+    loop {
+        let tx = conn.transaction().map_err(map_db_err)?;
+        let tx_since = std::time::Instant::now();
+        let mut ops_in_tx = 0;
+        let finished = {
+            let mut insert_dir = tx
+                .prepare_cached(
+                    "INSERT INTO arkos_dirs(snapshot_id, parent_id, path, name, depth, mtime, bytes, files)
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                )
+                .map_err(map_db_err)?;
+            let mut insert_file = tx
+                .prepare_cached(
+                    "INSERT INTO arkos_files(snapshot_id, dir_id, name, size, mtime, ext)
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+                )
+                .map_err(map_db_err)?;
 
-    for msg in rx {
-        let dir = match msg {
-            WriterMsg::Error(e) => return Err(e),
-            WriterMsg::DirBatch {
-                token,
-                parent_token,
-                path,
-                name,
-                depth,
-                mtime,
-                files: f_list,
-            } => PendingDir {
-                token,
-                parent_token,
-                path,
-                name,
-                depth,
-                mtime,
-                files: f_list,
-            },
-        };
-
-        let ready = match dir.parent_token {
-            None => true,
-            Some(pt) => token_to_id.contains_key(&pt),
-        };
-        if !ready {
-            if let Some(pt) = dir.parent_token {
-                pending.entry(pt).or_default().push(dir);
-            }
-            continue;
-        }
-
-        let mut stack = vec![dir];
-        while let Some(node) = stack.pop() {
-            let parent_id = node
-                .parent_token
-                .and_then(|pt| token_to_id.get(&pt).copied());
-            let mut dir_bytes = 0i64;
-            let mut dir_files = 0i64;
-            for f in &node.files {
-                dir_bytes += f.size;
-                dir_files += 1;
-            }
-
-            tx.prepare_cached(
-                "INSERT INTO arkos_dirs(snapshot_id, parent_id, path, name, depth, mtime, bytes, files)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            )
-            .and_then(|mut stmt| {
-                stmt.execute(params![
-                    snapshot_id,
-                    parent_id,
-                    node.path,
-                    node.name,
-                    node.depth,
-                    node.mtime,
-                    dir_bytes,
-                    dir_files
-                ])
-            })
-            .map_err(map_db_err)?;
-            let dir_id = tx.last_insert_rowid();
-            token_to_id.insert(node.token, dir_id);
-            dirs += 1;
-            ops_in_tx += 1;
-
-            if !node.files.is_empty() {
-                let mut stmt = tx
-                    .prepare_cached(
-                        "INSERT INTO arkos_files(snapshot_id, dir_id, name, size, mtime, ext)
-                         VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
-                    )
+            loop {
+                let Ok(msg) = rx.recv() else {
+                    break true;
+                };
+                let batch = match msg {
+                    WriterMsg::DirBatch(batch) => batch,
+                    WriterMsg::Error(e) => return Err(e),
+                };
+                let parent_id = batch.parent_token.map(|token| {
+                    let (id, remaining) = token_to_id
+                        .get_mut(&token)
+                        .expect("parent batch precedes its children");
+                    let id = *id;
+                    *remaining -= 1;
+                    if *remaining == 0 {
+                        token_to_id.remove(&token);
+                    }
+                    id
+                });
+                let dir_bytes: i64 = batch.files.iter().map(|f| f.size).sum();
+                let dir_files = batch.files.len();
+                insert_dir
+                    .execute(params![
+                        snapshot_id,
+                        parent_id,
+                        batch.path,
+                        batch.name,
+                        batch.depth,
+                        batch.mtime,
+                        dir_bytes,
+                        dir_files as i64
+                    ])
                     .map_err(map_db_err)?;
-                for f in &node.files {
-                    stmt.execute(params![snapshot_id, dir_id, f.name, f.size, f.mtime, f.ext])
+                let dir_id = tx.last_insert_rowid();
+                if batch.children > 0 {
+                    token_to_id.insert(batch.token, (dir_id, batch.children));
+                }
+                for f in batch.files {
+                    insert_file
+                        .execute(params![snapshot_id, dir_id, f.name, f.size, f.mtime, f.ext])
                         .map_err(map_db_err)?;
-                    files += 1;
-                    bytes += f.size as u64;
-                    ops_in_tx += 1;
+                }
+                dirs += 1;
+                files += dir_files as u64;
+                bytes += dir_bytes as u64;
+                ops_in_tx += 1 + dir_files;
+                progress.tick(files, dirs, bytes);
+
+                if commit_due(ops_in_tx, tx_since) {
+                    break false;
                 }
             }
-            progress.tick(files, dirs, bytes);
-
-            if let Some(children) = pending.remove(&node.token) {
-                for ch in children.into_iter().rev() {
-                    stack.push(ch);
-                }
-            }
-
-            if commit_due(ops_in_tx, tx_since) {
-                tx.commit().map_err(map_db_err)?;
-                tx = conn.transaction().map_err(map_db_err)?;
-                ops_in_tx = 0;
-                tx_since = std::time::Instant::now();
-            }
+        };
+        tx.commit().map_err(map_db_err)?;
+        if finished {
+            return Ok((dirs, files, bytes));
         }
     }
-
-    tx.commit().map_err(map_db_err)?;
-    Ok((dirs, files, bytes))
 }
 
-struct PendingDir {
+#[derive(Debug)]
+struct DirBatch {
     token: u64,
     parent_token: Option<u64>,
     path: String,
@@ -513,6 +497,7 @@ struct PendingDir {
     depth: i32,
     mtime: Option<i64>,
     files: Vec<FileEntry>,
+    children: usize,
 }
 
 fn modified_epoch(meta: &Metadata) -> Option<i64> {
@@ -547,4 +532,34 @@ fn has_reparse_attr(meta: &Metadata) -> bool {
 #[cfg(not(windows))]
 fn has_reparse_attr(_meta: &Metadata) -> bool {
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[test]
+    fn worker_unwind_releases_active_work() {
+        let queue = Arc::new(WorkQueue::new(WorkItem {
+            token: 1,
+            parent_token: None,
+            path: PathBuf::new(),
+            name: String::new(),
+            depth: 0,
+        }));
+        let (_item, active) = queue.pop().unwrap();
+        let (done, finished) = mpsc::channel();
+        let waiting_queue = Arc::clone(&queue);
+        let waiter = std::thread::spawn(move || done.send(waiting_queue.pop().is_none()).unwrap());
+
+        let panicked = std::panic::catch_unwind(move || {
+            let _active = active;
+            panic!("injected worker panic");
+        });
+        assert!(panicked.is_err());
+        assert!(finished.recv_timeout(Duration::from_secs(5)).unwrap());
+        waiter.join().unwrap();
+    }
 }

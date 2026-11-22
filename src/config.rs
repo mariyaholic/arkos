@@ -1,6 +1,8 @@
 //! Restricted TOML subset configuration loader for `arkos.toml`.
 
 use crate::exit::{Error, Result};
+use crate::update::UpdateCheckMode;
+use std::io::Write;
 use std::path::Path;
 
 /// Runtime configuration loaded from `arkos.toml` or defaults.
@@ -13,6 +15,7 @@ pub struct Config {
     pub busy_timeout_ms: u64,
     pub detail_over_bytes: u64,
     pub excludes: Vec<String>,
+    pub update_check: UpdateCheckMode,
 }
 
 impl Default for Config {
@@ -25,6 +28,7 @@ impl Default for Config {
             busy_timeout_ms: 5_000,
             detail_over_bytes: 1_048_576,
             excludes: Vec::new(),
+            update_check: UpdateCheckMode::Manual,
         }
     }
 }
@@ -43,6 +47,81 @@ impl Config {
             }
         };
         Self::parse(&text)
+    }
+
+    /// Update or insert `update_check = "<mode>"` in `arkos.toml` atomically.
+    pub fn set_update_check_policy(path: &Path, mode: UpdateCheckMode) -> Result<()> {
+        let existing = match std::fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(source) => {
+                return Err(Error::Io {
+                    context: "read config",
+                    source,
+                })
+            }
+        };
+        let mut lines: Vec<String> = Vec::new();
+        let mut replaced = false;
+        let replacement = format!("update_check = \"{mode}\"");
+        for raw in existing.lines() {
+            let trimmed = raw.split('#').next().unwrap_or("").trim();
+            if let Some((key, _)) = trimmed.split_once('=') {
+                if key.trim() == "update_check" {
+                    if !replaced {
+                        lines.push(replacement.clone());
+                        replaced = true;
+                    }
+                    continue;
+                }
+            }
+            lines.push(raw.to_owned());
+        }
+        if !replaced {
+            lines.push(replacement);
+        }
+        let mut content = lines.join("\n");
+        content.push('\n');
+        // Validate the resulting config before writing.
+        Self::parse(&content)?;
+
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent).map_err(|source| Error::Io {
+            context: "create config directory",
+            source,
+        })?;
+        let tmp_name = format!(
+            ".arkos.toml.tmp.{}.{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let tmp_path = parent.join(tmp_name);
+        {
+            let mut file = std::fs::File::create_new(&tmp_path).map_err(|source| Error::Io {
+                context: "create temp config",
+                source,
+            })?;
+            file.write_all(content.as_bytes())
+                .and_then(|()| file.sync_all())
+                .map_err(|source| Error::Io {
+                    context: "write temp config",
+                    source,
+                })?;
+        }
+        if let Err(source) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(Error::Io {
+                context: "replace config",
+                source,
+            });
+        }
+        Ok(())
     }
 
     /// Parse a simple key=value TOML subset.
@@ -108,12 +187,30 @@ impl Config {
                 "excludes" => {
                     cfg.excludes = parse_string_array(val)?;
                 }
+                "update_check" => {
+                    let unquoted = strip_quotes(val)?;
+                    cfg.update_check = UpdateCheckMode::parse(unquoted)?;
+                }
                 other => {
                     return Err(Error::Cli(format!("unknown config key: {other}")));
                 }
             }
         }
         Ok(cfg)
+    }
+}
+
+fn strip_quotes(val: &str) -> Result<&str> {
+    let trimmed = val.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        Ok(&trimmed[1..trimmed.len() - 1])
+    } else if !trimmed.contains('"') && !trimmed.contains('\'') {
+        Ok(trimmed)
+    } else {
+        Err(Error::Cli(format!("invalid string literal: {val}")))
     }
 }
 

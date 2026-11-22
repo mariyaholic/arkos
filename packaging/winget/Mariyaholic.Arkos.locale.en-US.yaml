@@ -1,0 +1,18 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+PackageIdentifier: Mariyaholic.Arkos
+PackageVersion: '{{VERSION}}'
+PackageLocale: en-US
+Publisher: Mariyaholic
+PublisherUrl: https://github.com/mariyaholic
+PackageName: Arkos
+PackageUrl: https://github.com/mariyaholic/arkos
+License: MIT
+LicenseUrl: https://github.com/mariyaholic/arkos/blob/main/LICENSE
+ShortDescription: Scan disk usage, compare volume snapshots, and export an HTML treemap.
+Tags:
+  - disk-usage
+  - filesystem
+  - snapshot
+  - treemap
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0
