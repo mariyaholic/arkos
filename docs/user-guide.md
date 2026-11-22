@@ -1,14 +1,23 @@
 # Arkos user guide
 
-Arkos scans a volume or folder into a local SQLite ledger, rolls folder sizes up, compares
-snapshots and writes a static HTML treemap. It only reads your files and makes no network calls.
+Arkos reads file metadata from a Windows volume or folder, records a snapshot in a local SQLite
+ledger, and totals file sizes by folder. You can query and compare snapshots, export CSV, and
+write a static HTML treemap. Scanning and reporting make zero network calls. Only `arkos update`
+contacts GitHub Releases, when you ask it to check or install an update.
 
 ## Install
 
-Build from source with `cargo build --release`, or take `arkos.exe` and `arkos.exe.sha256` from a
-release. Check the download with `certutil -hashfile arkos.exe SHA256` and compare it to the
-checksum file. Set `ARKOS_HOME` to keep the ledger somewhere else; run `arkos paths` to see where
-it lives now.
+Download and run `arkos-<version>-windows-x64-setup.exe` from
+[GitHub Releases](https://github.com/mariyaholic/arkos/releases). For portable use, extract
+`arkos-<version>-windows-x64.zip` and run `.\arkos.exe` from the extracted folder. You can also
+download the standalone `arkos.exe` or build it from source with `cargo build --release`.
+
+To verify a download, run PowerShell's `Get-FileHash -Algorithm SHA256` on the file and compare
+the result with the entry for that filename in `SHA256SUMS.txt` from the same release.
+
+On Windows, the ledger lives at `%LOCALAPPDATA%\mariyaholic\shimatsu\shimatsu.sqlite` by default.
+Set `ARKOS_HOME` to an absolute folder path to store it elsewhere. Run `arkos paths` to see the
+resolved paths.
 
 ## Commands
 
@@ -17,20 +26,42 @@ it lives now.
 | `scan` | `arkos scan --volume C: --label before-update` |
 | `list` | `arkos list --volume C: --limit 5` |
 | `top` | `arkos top --snapshot 3 --dirs --limit 10` |
+| `top --ext` | `arkos top --snapshot 3 --ext mp4 --limit 10` |
+| `search` | `arkos search --snapshot 3 '*.pdf'` |
+| `stats` | `arkos stats --snapshot 3 --top-ext 10` |
+| `export` | `arkos export --snapshot 3 --out files.csv` |
 | `diff` | `arkos diff 2 3 --top 20 --min-size 1048576` |
 | `tree` | `arkos tree --snapshot 3 --out report.html --depth 4` |
 | `prune` | `arkos prune --keep 4 --dry-run` then `arkos prune --keep 4 --yes` |
 | `status` | `arkos status --probe` |
 | `db` | `arkos db info` |
+| `update` | `arkos update --status` |
 
 Text output uses human sizes (`1.4 GiB`). Add `--json` where a command offers it for raw byte
 counts. `scan` draws a progress line on stderr when stderr is a terminal. `--volume` takes a drive
 letter or an existing folder, and `--path` limits a scan to a subfolder of the volume.
 
-`diff --top N` returns one list of the N largest changes, folders and files together, ranked by
-absolute change. `prune` keeps the newest N complete snapshots for each volume and root, so a
-scan of one folder never pushes out a full-volume snapshot. Without `--yes` or `--dry-run` it shows
-the plan and exits 2.
+`search` matches names and paths by substring or by a glob with `*` and `?`. Use `top --ext` to
+filter file results by extension, or pass `--ext '(none)'` to find files without an extension.
+`stats` groups files by extension and age. `export` writes CSV to standard output when you omit
+`--out`. Pass `--dirs` to export folders.
+
+`diff --top N` selects the N largest changes across folders and files by absolute size change.
+`prune` keeps the newest N complete snapshots for each volume and root. Full-volume and folder
+scans have separate retention limits. Use `--dry-run` to preview deletions and `--yes` to apply
+them. A plain `prune` prints the plan and exits 2.
+
+## Updates
+
+On Windows, run `arkos update` to check for a newer release, or `arkos update --install` to check
+and install it. Arkos verifies the installer against the SHA-256 in `SHA256SUMS.txt` before
+launching setup silently.
+
+The `update_check` policy defaults to `manual`. Run `arkos update --set-policy <policy>` with
+`off`, `manual`, `daily`, or `weekly` to save the policy. Arkos checks for updates only when you
+request a check or install. Run `arkos update --status` to read the policy and cached result
+offline. Run `arkos update --allow-prerelease` or `arkos update --no-prerelease` to save your
+release preference. Add `--check` to check immediately.
 
 ## Exit codes
 
