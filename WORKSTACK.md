@@ -17,5 +17,14 @@
   - Verify: the four checks above plus the Windows clippy target
   - Blockers: walk still under the 150k files/s floor; Windows-only code (identity check, placeholders, long-path test, compare-mft.ps1) is type-checked and unrun
 
+- **Arkos H2 features, performance, and Windows installer** (branch `feat/features-perf-installer`)
+  - From→To: gemini.impl → owner (Maria)
+  - Done: added read-only `export` (RFC 4180 CSV), `search`, `stats`, and `top --ext`; optimized `walk` (DFS `WorkQueue`, `DirEntry::metadata`, single prepared statements), `diff` (linear join + bounded `BinaryHeap`, 707 ms to 196 ms on 100k files), and `rollup` (streaming pass, 50k batch); added Windows Inno Setup installer (`installer/arkos.iss`), winget templates, upgrade smoke test (`scripts/check-installed-upgrade.ps1`), upgraded `release.yml`, and WinHTTP + SHA-256 `arkos update`; fixed all 11 Implicit State-Machine Auditor findings and 5 post-fix re-verifier checks
+  - Next: run Windows Actions CI and `scripts/check-installed-upgrade.ps1` on a Windows runner; tag a release to verify Inno Setup and winget packaging end to end
+  - Files: `src/export.rs`, `src/search.rs`, `src/stats.rs`, `src/top.rs`, `src/diff.rs`, `src/rollup.rs`, `src/scan/walk.rs`, `src/scan/paths.rs`, `src/tree.rs`, `src/update.rs`, `src/config.rs`, `src/cli.rs`, `installer/arkos.iss`, `packaging/winget/`, `scripts/check-installed-upgrade.ps1`, `.github/workflows/release.yml`, `tests/`
+  - Verify: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo clippy --target x86_64-pc-windows-gnu --all-targets -- -D warnings`, `cargo test --all-targets`, `cargo test --no-default-features --all-targets`, `cargo build --release --target x86_64-pc-windows-gnu`
+  - Blockers: live Windows Inno Setup execution and WinHTTP network tests require a Windows runner
+
 ## Verification
 - 2026-11-18, Windows build under Wine 11 (MinGW, `CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER=wine`): 91 of 92 tests pass, including `state_machines.rs` and `long_paths_windows.rs`. `case_only_rename_shows_as_one_removed_and_one_added` fails because Wine on a case-sensitive host does not apply a case-only rename (`ren Foo foo` leaves `Foo`); real NTFS is expected to pass. Wine has no NTFS volume, so `mft_windows.rs` stays unrun.
+- 2026-11-22, Linux x86_64 + MinGW cross-build (`x86_64-pc-windows-gnu`): all 141 tests pass under default and `--no-default-features`, zero Clippy warnings on Linux and Windows GNU, Windows release binary links at 2.2 MB (`<= 8 MB` gate), `scripts/measure.sh` (100k files / 12k dirs) records `diff` at 196 ms and peak working set at 24.5 MB (`<= 60 MB` gate).

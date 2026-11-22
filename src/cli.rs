@@ -4,18 +4,26 @@ use crate::config::Config;
 use crate::db::{self, map_db_err};
 use crate::diff::diff_snapshots;
 use crate::exit::{Error, Exit, Result};
+use crate::export::{export_csv_file, write_csv, ExportOptions};
 use crate::fmt::{format_delta, format_size};
 use crate::logging::Logger;
 use crate::paths::{PathEnvironment, Paths};
 use crate::probe::{build_probe_doc, running_scans, status_probe_exit_with_locks};
 use crate::progress::Reporter;
 use crate::scan::{run_scan_with_progress, ScanMode};
-use crate::top::{query_top, TopBy};
+use crate::search::{search_snapshot, SearchOptions};
+use crate::stats::query_stats;
+use crate::top::{query_top_filtered, TopBy};
 use crate::tree::write_tree_file;
+use crate::update::{
+    available_update, install_update, run_manual_check_with_prerelease, SemVer, UpdateCheckMode,
+    UpdateCheckOutcome, UpdateInstallPhase, UpdateState,
+};
 use crate::volumes::volume_key;
 use clap::{Parser, Subcommand};
 use rusqlite::params;
 use serde::Serialize;
+use std::io::{self, Write};
 use std::path::PathBuf;
 
 #[derive(Debug, Parser)]
@@ -79,8 +87,54 @@ enum Command {
         by: TopBy,
         #[arg(long)]
         dirs: bool,
+        /// Filter file rows by extension (for example `mp4`, `tar.gz`, or `(none)`).
+        #[arg(long)]
+        ext: Option<String>,
         #[arg(long, default_value_t = 20)]
         limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Export a completed snapshot's files or directories to RFC 4180 CSV.
+    Export {
+        #[arg(long)]
+        snapshot: i64,
+        #[arg(long)]
+        dirs: bool,
+        #[arg(long, default_value_t = 0)]
+        min_size: i64,
+        #[arg(long)]
+        ext: Option<String>,
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Destination CSV file path (writes to stdout when omitted).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Search files or directories in a completed snapshot by glob or substring.
+    Search {
+        #[arg(long)]
+        snapshot: i64,
+        pattern: String,
+        #[arg(long)]
+        dirs: bool,
+        #[arg(long)]
+        ext: Option<String>,
+        #[arg(long, default_value_t = 0)]
+        min_size: i64,
+        #[arg(long)]
+        max_size: Option<i64>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show extension and file age-bucket breakdown for a completed snapshot.
+    Stats {
+        #[arg(long)]
+        snapshot: i64,
+        #[arg(long, default_value_t = 15)]
+        top_ext: usize,
         #[arg(long)]
         json: bool,
     },
@@ -118,6 +172,29 @@ enum Command {
     Db {
         #[command(subcommand)]
         action: DbAction,
+    },
+    /// Check for, configure, or install verified GitHub Release updates.
+    Update {
+        /// Query GitHub Releases for a newer version.
+        #[arg(long)]
+        check: bool,
+        /// Download, verify SHA-256, and run the Windows installer for the latest release.
+        #[arg(long)]
+        install: bool,
+        /// Show cached update state and policy without touching the network.
+        #[arg(long, conflicts_with_all = ["check", "install"])]
+        status: bool,
+        /// Save update check policy in `arkos.toml` (`off`, `manual`, `daily`, `weekly`).
+        #[arg(long)]
+        set_policy: Option<String>,
+        /// Allow prerelease versions when evaluating available updates.
+        #[arg(long, conflicts_with = "no_prerelease")]
+        allow_prerelease: bool,
+        /// Ignore prerelease versions when evaluating available updates.
+        #[arg(long, conflicts_with = "allow_prerelease")]
+        no_prerelease: bool,
+        #[arg(long)]
+        json: bool,
     },
     /// Print resolved filesystem paths.
     Paths {
@@ -311,10 +388,27 @@ fn try_run() -> Result<Exit> {
             let text =
                 serde_json::to_string_pretty(&report).map_err(|e| Error::Cli(e.to_string()))?;
             if let Some(p) = out {
-                std::fs::write(p, &text).map_err(|source| Error::Io {
-                    context: "write diff output",
-                    source,
+                if let Some(parent) = p.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(parent).map_err(|source| Error::Io {
+                        context: "create diff output directory",
+                        source,
+                    })?;
+                }
+                let mut file = std::fs::File::create_new(&p).map_err(|source| {
+                    if source.kind() == io::ErrorKind::AlreadyExists {
+                        Error::Refused(format!("output file already exists: {}", p.display()))
+                    } else {
+                        Error::Io {
+                            context: "create diff output",
+                            source,
+                        }
+                    }
                 })?;
+                file.write_all(text.as_bytes())
+                    .map_err(|source| Error::Io {
+                        context: "write diff output",
+                        source,
+                    })?;
             } else if json {
                 println!("{text}");
             } else {
@@ -345,11 +439,12 @@ fn try_run() -> Result<Exit> {
             snapshot,
             by,
             dirs,
+            ext,
             limit,
             json,
         } => {
             let conn = require_ledger(&paths, &config)?;
-            let items = query_top(&conn, snapshot, dirs, by, limit)?;
+            let items = query_top_filtered(&conn, snapshot, dirs, by, ext.as_deref(), limit)?;
             if json {
                 println!(
                     "{}",
@@ -359,6 +454,110 @@ fn try_run() -> Result<Exit> {
                 for item in items {
                     println!("{:>11}  {}", format_size(item.bytes), item.path);
                 }
+            }
+            Ok(Exit::Ok)
+        }
+        Command::Export {
+            snapshot,
+            dirs,
+            min_size,
+            ext,
+            limit,
+            out,
+        } => {
+            let conn = require_ledger(&paths, &config)?;
+            let opts = ExportOptions {
+                dirs,
+                min_size,
+                ext,
+                limit,
+            };
+            if let Some(out_path) = out {
+                let rows = export_csv_file(&conn, snapshot, &opts, &out_path)?;
+                println!("exported {rows} row(s) to {}", out_path.display());
+            } else {
+                let stdout = std::io::stdout();
+                let mut handle = stdout.lock();
+                write_csv(&conn, snapshot, &opts, &mut handle)?;
+            }
+            Ok(Exit::Ok)
+        }
+        Command::Search {
+            snapshot,
+            pattern,
+            dirs,
+            ext,
+            min_size,
+            max_size,
+            limit,
+            json,
+        } => {
+            let conn = require_ledger(&paths, &config)?;
+            let opts = SearchOptions {
+                pattern,
+                dirs,
+                ext,
+                min_size,
+                max_size,
+                limit,
+            };
+            let hits = search_snapshot(&conn, snapshot, &opts)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&hits).map_err(|e| Error::Cli(e.to_string()))?
+                );
+            } else {
+                for hit in hits {
+                    println!("{:>11}  {}", format_size(hit.bytes), hit.path);
+                }
+            }
+            Ok(Exit::Ok)
+        }
+        Command::Stats {
+            snapshot,
+            top_ext,
+            json,
+        } => {
+            let conn = require_ledger(&paths, &config)?;
+            let stats = query_stats(&conn, snapshot, top_ext)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&stats).map_err(|e| Error::Cli(e.to_string()))?
+                );
+            } else {
+                println!(
+                    "snapshot #{} {} ({}) files={} dirs={} size={}",
+                    stats.snapshot_id,
+                    stats.volume,
+                    stats.root,
+                    stats.total_files,
+                    stats.total_dirs,
+                    format_size(stats.total_bytes),
+                );
+                if !stats.extensions.is_empty() {
+                    println!("extensions:");
+                    for ext in &stats.extensions {
+                        println!(
+                            "  {:<12} {:>11} ({:>5.1}%)  {} files",
+                            ext.ext,
+                            format_size(ext.bytes),
+                            ext.share_pct,
+                            ext.files
+                        );
+                    }
+                }
+                println!("age:");
+                for bucket in &stats.age_buckets {
+                    println!(
+                        "  {:<8} {:>11}  {} files",
+                        bucket.label,
+                        format_size(bucket.bytes),
+                        bucket.files
+                    );
+                }
+                println!("note: {}", crate::fmt::SIZE_NOTE);
             }
             Ok(Exit::Ok)
         }
@@ -503,6 +702,173 @@ fn try_run() -> Result<Exit> {
                 Ok(Exit::Ok)
             }
         },
+        Command::Update {
+            check,
+            install,
+            status,
+            set_policy,
+            allow_prerelease,
+            no_prerelease,
+            json,
+        } => {
+            let state_path = UpdateState::path(&paths.home);
+            let mut active_policy = config.update_check;
+
+            if let Some(ref policy_str) = set_policy {
+                let mode = UpdateCheckMode::parse(policy_str)?;
+                Config::set_update_check_policy(&paths.config, mode)?;
+                active_policy = mode;
+            }
+
+            let prerelease_preference =
+                (allow_prerelease || no_prerelease).then_some(allow_prerelease);
+            let current = SemVer::parse(env!("CARGO_PKG_VERSION"))?;
+
+            if status
+                || (!check && !install && (set_policy.is_some() || prerelease_preference.is_some()))
+            {
+                let mut state = UpdateState::load(&state_path)?;
+                if let Some(allow) = prerelease_preference {
+                    state.allow_prerelease = allow;
+                    state.save(&state_path)?;
+                }
+                let avail = available_update(&current, &state);
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "current_version": current.to_string(),
+                            "policy": active_policy.to_string(),
+                            "state": state,
+                            "available_update": avail,
+                        }))
+                        .map_err(|e| Error::Cli(e.to_string()))?
+                    );
+                } else {
+                    println!("current={} policy={}", current, active_policy);
+                    if let Some(avail) = avail {
+                        println!("available={} ({})", avail.version, avail.release_url);
+                    } else if let Some(ref latest) = state.latest_release {
+                        if !state.allow_prerelease
+                            && latest.version.prerelease.is_some()
+                            && latest.version > current
+                        {
+                            println!("latest={} (prerelease ignored)", latest.version);
+                        } else {
+                            println!("latest={} (up to date)", latest.version);
+                        }
+                    } else {
+                        println!("latest=unknown");
+                    }
+                    if let Some(ref err) = state.last_error {
+                        println!("last_error={err}");
+                    }
+                }
+                return Ok(Exit::Ok);
+            }
+
+            let outcome = run_manual_check_with_prerelease(
+                &state_path,
+                active_policy,
+                prerelease_preference,
+            )?;
+            if install {
+                match outcome {
+                    UpdateCheckOutcome::UpToDate => {
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::json!({
+                                    "current_version": current.to_string(),
+                                    "status": "up_to_date",
+                                })
+                            );
+                        } else {
+                            println!("arkos {current} is already up to date");
+                        }
+                        return Ok(Exit::Ok);
+                    }
+                    UpdateCheckOutcome::UpdateAvailable(avail) => {
+                        let result = install_update(&avail.version, |phase| {
+                            if !json {
+                                match phase {
+                                    UpdateInstallPhase::Downloading => {
+                                        eprintln!("downloading arkos {}...", avail.version);
+                                    }
+                                    UpdateInstallPhase::Verifying => {
+                                        eprintln!("verifying SHA-256 checksum...");
+                                    }
+                                    UpdateInstallPhase::Installing => {
+                                        eprintln!("launching installer...");
+                                    }
+                                    UpdateInstallPhase::Error(_) | UpdateInstallPhase::Idle => {}
+                                }
+                            }
+                        });
+                        if let Err(error) = result {
+                            if let Err(save_err) =
+                                UpdateState::load(&state_path).and_then(|mut state| {
+                                    state.last_error = Some(error.to_string());
+                                    state.save(&state_path)
+                                })
+                            {
+                                eprintln!(
+                                    "arkos: warning: could not save update error state: {save_err}"
+                                );
+                            }
+                            return Err(error);
+                        }
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::json!({
+                                    "current_version": current.to_string(),
+                                    "installing": avail.version.to_string(),
+                                    "release_url": avail.release_url,
+                                })
+                            );
+                        } else {
+                            println!("started installer for arkos {}", avail.version);
+                        }
+                        return Ok(Exit::Ok);
+                    }
+                }
+            }
+
+            match outcome {
+                UpdateCheckOutcome::UpToDate => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "current_version": current.to_string(),
+                                "status": "up_to_date",
+                            })
+                        );
+                    } else {
+                        println!("arkos {current} is up to date");
+                    }
+                }
+                UpdateCheckOutcome::UpdateAvailable(avail) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "current_version": current.to_string(),
+                                "status": "update_available",
+                                "available_update": avail,
+                            })
+                        );
+                    } else {
+                        println!(
+                            "update available: {} -> {} ({})",
+                            current, avail.version, avail.release_url
+                        );
+                    }
+                }
+            }
+            Ok(Exit::Ok)
+        }
         Command::Paths { .. } | Command::Probe => unreachable!(),
     }
 }
