@@ -202,8 +202,10 @@ mod tests {
     fn probe_reports_walk_only_when_built_without_windows_mft() {
         let doc = build_probe_doc();
         assert!(doc.features.contains(&"walk"));
+        assert_eq!(doc.compiled.panel, cfg!(feature = "panel"));
+        assert_eq!(doc.features.contains(&"panel"), cfg!(feature = "panel"));
         if !cfg!(all(windows, feature = "mft")) {
-            assert_eq!(doc.features, vec!["walk"]);
+            assert!(!doc.features.contains(&"mft"));
             assert!(!doc.compiled.mft);
         } else {
             assert!(doc.features.contains(&"mft"));

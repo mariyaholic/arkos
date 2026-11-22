@@ -147,6 +147,24 @@ enum Command {
         #[arg(long, default_value_t = 4)]
         depth: i32,
     },
+    /// Open the desktop panel.
+    Panel {
+        /// Override the saved theme for this session (dark or light).
+        #[arg(long)]
+        theme: Option<String>,
+        /// Override the saved window preset (compact, standard, wide, or maximized).
+        #[arg(long, visible_alias = "size", alias = "window-preset")]
+        preset: Option<String>,
+        /// Select a completed snapshot at startup.
+        #[arg(long)]
+        snapshot: Option<i64>,
+        /// Open the treemap, search, stats, or settings tab.
+        #[arg(long, visible_alias = "view")]
+        tab: Option<String>,
+        /// Save the rendered panel as a PNG and close.
+        #[arg(long, value_name = "PNG")]
+        screenshot: Option<PathBuf>,
+    },
     /// Delete old completed snapshots while keeping the newest N per volume and root.
     Prune {
         #[arg(long)]
@@ -243,6 +261,12 @@ pub fn run() -> Exit {
 
 fn try_run() -> Result<Exit> {
     let cli = Cli::parse();
+    #[cfg(not(feature = "panel"))]
+    if matches!(cli.command, Command::Panel { .. }) {
+        return Err(Error::Unsupported(
+            "the desktop panel requires a build with --features panel".into(),
+        ));
+    }
     if matches!(cli.command, Command::Probe) {
         let doc = build_probe_doc();
         println!(
@@ -255,6 +279,38 @@ fn try_run() -> Result<Exit> {
     let env = PathEnvironment::capture();
     let paths = Paths::resolve(&env)?;
     let config = Config::load(&paths.config)?;
+
+    #[cfg(feature = "panel")]
+    if let Command::Panel {
+        theme,
+        preset,
+        snapshot,
+        tab,
+        screenshot,
+    } = cli.command
+    {
+        use crate::config::{PanelTheme, WindowPreset};
+        use crate::panel::{self, navbar::Tab};
+        use clap::ValueEnum;
+
+        panel::run(
+            paths,
+            config,
+            panel::Options {
+                theme: theme.as_deref().map(PanelTheme::parse).transpose()?,
+                preset: preset.as_deref().map(WindowPreset::parse).transpose()?,
+                snapshot,
+                tab: tab
+                    .as_deref()
+                    .map(|value| Tab::from_str(value, true))
+                    .transpose()
+                    .map_err(Error::Cli)?
+                    .unwrap_or_default(),
+                screenshot,
+            },
+        )?;
+        return Ok(Exit::Ok);
+    }
 
     if let Command::Paths { json } = cli.command {
         if json {
@@ -869,7 +925,7 @@ fn try_run() -> Result<Exit> {
             }
             Ok(Exit::Ok)
         }
-        Command::Paths { .. } | Command::Probe => unreachable!(),
+        Command::Paths { .. } | Command::Probe | Command::Panel { .. } => unreachable!(),
     }
 }
 

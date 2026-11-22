@@ -9,7 +9,7 @@ license = "MIT"
 [features]
 default = ["mft"]
 mft = []
-panel = ["dep:eframe"]
+panel = ["dep:eframe", "dep:tempfile"]
 ipc = []
 
 [dependencies]
@@ -19,6 +19,7 @@ eframe = { version = "0.31", optional = true, default-features = false, features
 rusqlite = { version = "0.37", features = ["bundled", "backup"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tempfile = { version = "3", optional = true }
 thiserror = "2"
 
 [target.'cfg(windows)'.dependencies]
