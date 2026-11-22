@@ -362,7 +362,7 @@ pub(crate) fn run_manual_check_with_prerelease(
     let checked = check_latest_release_with_prerelease(effective_allow);
     let now = since_epoch().as_secs();
     // Reload before saving so concurrent preference updates are preserved.
-    let mut state = UpdateState::load(state_path).unwrap_or(initial);
+    let mut state = UpdateState::load(state_path)?;
     if let Some(allow) = allow_prerelease {
         state.allow_prerelease = allow;
     }
@@ -382,6 +382,12 @@ pub(crate) fn run_manual_check_with_prerelease(
             })
         }
         Err(error) => {
+            if state
+                .last_checked_epoch
+                .is_some_and(|last| last > now.saturating_add(CLOCK_SKEW_TOLERANCE))
+            {
+                state.last_checked_epoch = None;
+            }
             state.retry_after_epoch = Some(now.saturating_add(mode.error_backoff()));
             state.last_error = Some(error.to_string());
             state.save(state_path)?;
