@@ -21,7 +21,9 @@ pub fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("arkos-test-{}-{name}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create temp dir");
-    dir
+    // Canonicalize so Windows 8.3 short names (e.g. RUNNER~1) match the paths stored by scan().
+    let canonical = std::fs::canonicalize(&dir).unwrap_or(dir);
+    PathBuf::from(arkos::scan::paths::normalize_display_path(&canonical))
 }
 
 /// A scratch Arkos home with an open, migrated ledger.
