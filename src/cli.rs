@@ -375,6 +375,14 @@ fn try_run() -> Result<Exit> {
             out,
             json,
         } => {
+            if let Some(ref p) = out {
+                if p.exists() {
+                    return Err(Error::Refused(format!(
+                        "output file already exists: {}",
+                        p.display()
+                    )));
+                }
+            }
             let conn = require_ledger(&paths, &config)?;
             let report = diff_snapshots(&conn, a, b, min_size, top)?;
             let text =
@@ -741,8 +749,11 @@ fn try_run() -> Result<Exit> {
                     if let Some(avail) = avail {
                         println!("available={} ({})", avail.version, avail.release_url);
                     } else if let Some(ref latest) = state.latest_release {
-                        if !state.allow_prerelease && latest.version.prerelease.is_some() {
-                            println!("latest={} (prerelease disabled)", latest.version);
+                        if !state.allow_prerelease
+                            && latest.version.prerelease.is_some()
+                            && latest.version > current
+                        {
+                            println!("latest={} (prerelease ignored)", latest.version);
                         } else {
                             println!("latest={} (up to date)", latest.version);
                         }
@@ -795,10 +806,16 @@ fn try_run() -> Result<Exit> {
                             }
                         });
                         if let Err(error) = result {
-                            let _ = UpdateState::load(&state_path).and_then(|mut state| {
-                                state.last_error = Some(error.to_string());
-                                state.save(&state_path)
-                            });
+                            if let Err(save_err) =
+                                UpdateState::load(&state_path).and_then(|mut state| {
+                                    state.last_error = Some(error.to_string());
+                                    state.save(&state_path)
+                                })
+                            {
+                                eprintln!(
+                                    "arkos: warning: could not save update error state: {save_err}"
+                                );
+                            }
                             return Err(error);
                         }
                         if json {

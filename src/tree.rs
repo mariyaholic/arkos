@@ -301,6 +301,12 @@ pub fn write_tree_file(
     out_path: &Path,
     max_depth: i32,
 ) -> Result<()> {
+    if out_path.exists() {
+        return Err(Error::Refused(format!(
+            "output file already exists: {}",
+            out_path.display()
+        )));
+    }
     let html = render_tree_html(conn, snapshot_id, max_depth)?;
     if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|source| Error::Io {
@@ -321,14 +327,11 @@ pub fn write_tree_file(
             }
         }
     })?;
-    if let Err(source) = file.write_all(html.as_bytes()) {
-        drop(file);
-        let _ = fs::remove_file(out_path);
-        return Err(Error::Io {
+    file.write_all(html.as_bytes())
+        .map_err(|source| Error::Io {
             context: "write treemap html",
             source,
-        });
-    }
+        })?;
     Ok(())
 }
 

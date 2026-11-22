@@ -315,16 +315,21 @@ pub fn should_auto_check(mode: UpdateCheckMode, state: &UpdateState, now_epoch: 
         UpdateCheckMode::Daily => 24 * HOUR,
         UpdateCheckMode::Weekly => 7 * 24 * HOUR,
     };
+    if state
+        .last_checked_epoch
+        .is_some_and(|last| last > now_epoch.saturating_add(CLOCK_SKEW_TOLERANCE))
+    {
+        return true;
+    }
     if let Some(retry_after) = state
         .retry_after_epoch
         .filter(|&retry| retry <= now_epoch.saturating_add(mode.error_backoff()))
     {
         return now_epoch >= retry_after;
     }
-    state.last_checked_epoch.is_none_or(|last| {
-        last > now_epoch.saturating_add(CLOCK_SKEW_TOLERANCE)
-            || now_epoch.saturating_sub(last) >= interval
-    })
+    state
+        .last_checked_epoch
+        .is_none_or(|last| now_epoch.saturating_sub(last) >= interval)
 }
 
 pub fn available_update(current: &SemVer, state: &UpdateState) -> Option<AvailableUpdate> {
@@ -351,13 +356,16 @@ pub(crate) fn run_manual_check_with_prerelease(
     mode: UpdateCheckMode,
     allow_prerelease: Option<bool>,
 ) -> Result<UpdateCheckOutcome> {
-    let mut state = UpdateState::load(state_path)?;
+    let initial = UpdateState::load(state_path)?;
+    let effective_allow = allow_prerelease.unwrap_or(initial.allow_prerelease);
+    let current = SemVer::parse(env!("CARGO_PKG_VERSION"))?;
+    let checked = check_latest_release_with_prerelease(effective_allow);
+    let now = since_epoch().as_secs();
+    // Reload before saving so concurrent preference updates are preserved.
+    let mut state = UpdateState::load(state_path).unwrap_or(initial);
     if let Some(allow) = allow_prerelease {
         state.allow_prerelease = allow;
     }
-    let current = SemVer::parse(env!("CARGO_PKG_VERSION"))?;
-    let checked = check_latest_release_with_prerelease(state.allow_prerelease);
-    let now = since_epoch().as_secs();
     match checked {
         Ok((version, release_url)) => {
             state.last_checked_epoch = Some(now);
