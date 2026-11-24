@@ -222,8 +222,8 @@ begin
     if UninstallSilent then
       Purge := PurgeLedger
     else begin
-      Prompt := 'Remove Arkos settings, logs, update state, and locks from ' + DataDir + '?' +
-        #13#10#13#10 + 'This removes arkos.toml, logs, update-state.json, and locks.' + #13#10;
+      Prompt := 'Remove Arkos settings, logs, update state, and locks from ' + DataDir + '?' + #13#10#13#10 +
+        'This removes arkos.toml, logs, update-state.json, and locks.' + #13#10;
       if PurgeLedger then
         Prompt := Prompt + '/PURGE=1 also deletes shimatsu.sqlite, the snapshot ledger shared with DupliCut.'
       else
