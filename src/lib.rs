@@ -9,6 +9,8 @@ pub mod export;
 pub mod fmt;
 pub mod lock;
 pub mod logging;
+#[cfg(feature = "panel")]
+pub mod panel;
 pub mod paths;
 pub mod probe;
 pub mod progress;

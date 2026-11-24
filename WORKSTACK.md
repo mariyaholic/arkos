@@ -25,6 +25,15 @@
   - Verify: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo clippy --target x86_64-pc-windows-gnu --all-targets -- -D warnings`, `cargo test --all-targets`, `cargo test --no-default-features --all-targets`, `cargo build --release --target x86_64-pc-windows-gnu`
   - Blockers: live Windows Inno Setup execution and WinHTTP network tests require a Windows runner
 
+- **Arkos desktop panel (`--features panel`) and 44 px borderless navbar** (branch `feat/panel-borderless-navbar`)
+  - From→To: gemini.impl → owner (Maria)
+  - Done: added optional `panel = ["dep:eframe"]` feature with 44 px borderless top navbar (`12 px` padding, `20×20` embedded Arkos logo, `15 px` bright `"Arkos"`, `10 px` gap, `>= 32 px` tabs with `12×6` padding & `4 px` radius, drag spacer + double-click maximize/restore, `36×32` `—`/`□`/`×` controls with `F11` and `Ctrl+Q`, Uika Doloris dark & Sumimi light canon tokens, `560×400` min size, free edge resize, persisted `Compact`/`Standard`/`Wide`/`Maximized` presets, Windows `32×32` + `16×16` `WM_SETICON`, read-only Treemap/Search/Stats/Settings views, and 4 verified rendered screenshots)
+  - Next: review and merge PR #8; run interactive Windows test of `--features panel` for live `WM_SETICON` and borderless resize feel
+  - Files: `Cargo.toml`, `assets/arkos-icon.svg`, `src/config.rs`, `src/probe.rs`, `src/lib.rs`, `src/cli.rs`, `src/panel/`, `tests/panel_navbar.rs`, `docs/screenshots/panel-*.png`
+  - Verify: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo clippy --features panel --all-targets -- -D warnings`, `cargo clippy --target x86_64-pc-windows-gnu --all-targets -- -D warnings`, `cargo clippy --target x86_64-pc-windows-gnu --features panel --all-targets -- -D warnings`, `cargo test --all-targets`, `cargo test --features panel --all-targets`, `cargo test --no-default-features --all-targets`
+  - Blockers: none
+
 ## Verification
 - 2026-11-18, Windows build under Wine 11 (MinGW, `CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER=wine`): 91 of 92 tests pass, including `state_machines.rs` and `long_paths_windows.rs`. `case_only_rename_shows_as_one_removed_and_one_added` fails because Wine on a case-sensitive host does not apply a case-only rename (`ren Foo foo` leaves `Foo`); real NTFS is expected to pass. Wine has no NTFS volume, so `mft_windows.rs` stays unrun.
 - 2026-11-22, Linux x86_64 + MinGW cross-build (`x86_64-pc-windows-gnu`): all 141 tests pass under default and `--no-default-features`, zero Clippy warnings on Linux and Windows GNU, Windows release binary links at 2.2 MB (`<= 8 MB` gate), `scripts/measure.sh` (100k files / 12k dirs) records `diff` at 196 ms and peak working set at 24.5 MB (`<= 60 MB` gate).
+- 2026-11-22, `--features panel` verification: 153 tests pass (including `tests/panel_navbar.rs`), zero Clippy warnings on Linux and Windows GNU with and without `--features panel`, and all 4 live `xvfb-run` screenshots (`panel-{dark,light}-{standard,compact}.png`) visually verified.

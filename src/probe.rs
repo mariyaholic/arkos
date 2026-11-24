@@ -58,6 +58,9 @@ pub fn build_probe_doc() -> ProbeDoc {
     if has_mft {
         features.push("mft");
     }
+    if cfg!(feature = "panel") {
+        features.push("panel");
+    }
     if cfg!(feature = "ipc") {
         features.push("ipc");
     }
@@ -69,7 +72,7 @@ pub fn build_probe_doc() -> ProbeDoc {
         features,
         compiled: CompiledFeatures {
             mft: has_mft,
-            panel: false,
+            panel: cfg!(feature = "panel"),
             ipc: cfg!(feature = "ipc"),
         },
         budgets: Budgets {
@@ -199,8 +202,10 @@ mod tests {
     fn probe_reports_walk_only_when_built_without_windows_mft() {
         let doc = build_probe_doc();
         assert!(doc.features.contains(&"walk"));
+        assert_eq!(doc.compiled.panel, cfg!(feature = "panel"));
+        assert_eq!(doc.features.contains(&"panel"), cfg!(feature = "panel"));
         if !cfg!(all(windows, feature = "mft")) {
-            assert_eq!(doc.features, vec!["walk"]);
+            assert!(!doc.features.contains(&"mft"));
             assert!(!doc.compiled.mft);
         } else {
             assert!(doc.features.contains(&"mft"));
