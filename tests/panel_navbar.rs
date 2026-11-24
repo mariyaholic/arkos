@@ -82,7 +82,7 @@ fn navbar_fits_both_themes_and_all_tested_sizes() {
         for (tab, rect) in navbar::Tab::ALL.into_iter().zip(layout.tab_rects) {
             assert_eq!(rect.height(), 32.0);
             assert_eq!(rect.center().y, nav.center().y);
-            let label = ctx.fonts(|fonts| {
+            let label = ctx.fonts_mut(|fonts| {
                 fonts.layout_no_wrap(
                     tab.label().into(),
                     egui::FontId::proportional(14.0),
