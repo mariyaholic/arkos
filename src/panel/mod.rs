@@ -814,7 +814,7 @@ fn resize_edges(ctx: &egui::Context, navbar: &NavbarLayout, state: &NavbarState)
     if !state.can_move_or_resize()
         || ctx.is_using_pointer()
         || ctx.dragged_id().is_some()
-        || ctx.memory(|m| m.any_popup_open())
+        || egui::Popup::is_any_open(ctx)
     {
         return;
     }
@@ -825,7 +825,7 @@ fn resize_edges(ctx: &egui::Context, navbar: &NavbarLayout, state: &NavbarState)
         )
     });
     let Some(pos) = pointer else { return };
-    let screen = ctx.screen_rect();
+    let screen = ctx.viewport_rect();
     if !screen.contains(pos)
         || navbar
             .tab_rects
@@ -923,7 +923,7 @@ impl Capture {
             }
             return;
         }
-        let rect = ctx.screen_rect();
+        let rect = ctx.viewport_rect();
         if self.last_rect != Some(rect) {
             self.settled_frames = 0;
         }
@@ -1073,7 +1073,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let output = dir.path().join("panel.png");
         let capture = Capture::new(output.clone())?;
-        let image = egui::ColorImage::new([2, 2], egui::Color32::WHITE);
+        let image = egui::ColorImage::filled([2, 2], egui::Color32::WHITE);
         fs::write(&output, b"existing")?;
         assert!(matches!(
             save_screenshot(&capture.path, &image),
