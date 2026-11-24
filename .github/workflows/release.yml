@@ -5,46 +5,132 @@ on:
     tags: ['v*']
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   windows:
     runs-on: windows-latest
-    env:
-      HAS_SIGNING_CERT: ${{ secrets.SIGNING_CERT_BASE64 != '' }}
+    timeout-minutes: 60
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
+          components: rustfmt, clippy
           targets: x86_64-pc-windows-msvc
-      - run: cargo build --release --target x86_64-pc-windows-msvc
-      - name: Collect the binary
+      - name: Match the release tag to Cargo.toml
+        id: version
         shell: pwsh
         run: |
-          Copy-Item target/x86_64-pc-windows-msvc/release/arkos.exe arkos.exe
-      # Signing runs only when the repository has a certificate configured. The secret is read
-      # from the repository settings and is never written to this file.
-      - name: Sign
-        if: ${{ env.HAS_SIGNING_CERT == 'true' }}
+          $metadata = cargo metadata --format-version 1 --no-deps --locked
+          if ($LASTEXITCODE -ne 0) { throw 'Could not read Cargo metadata.' }
+          $package = ($metadata | ConvertFrom-Json).packages | Where-Object name -CEQ 'arkos' | Select-Object -First 1
+          $version = $package.version
+          if ($env:GITHUB_REF_NAME -cne "v$version" -or $version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$') {
+            throw "Expected a release tag v$version without build metadata, received '$env:GITHUB_REF_NAME'."
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked --all-targets
+      - run: cargo build --locked --release --target x86_64-pc-windows-msvc
+      - name: Locate Inno Setup 6
+        id: inno
+        shell: pwsh
+        run: |
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (-not (Test-Path -LiteralPath $iscc)) {
+            choco install innosetup --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'Inno Setup 6 installation failed.' }
+          }
+          if (-not (Test-Path -LiteralPath $iscc)) { throw 'ISCC.exe is missing.' }
+          "compiler=$iscc" >> $env:GITHUB_OUTPUT
+      - name: Compile and package the Windows release
         shell: pwsh
         env:
+          VERSION: ${{ steps.version.outputs.version }}
+          ISCC: ${{ steps.inno.outputs.compiler }}
           SIGNING_CERT_BASE64: ${{ secrets.SIGNING_CERT_BASE64 }}
           SIGNING_CERT_PASSWORD: ${{ secrets.SIGNING_CERT_PASSWORD }}
         run: |
-          [IO.File]::WriteAllBytes("cert.pfx", [Convert]::FromBase64String($env:SIGNING_CERT_BASE64))
-          & signtool sign /f cert.pfx /p $env:SIGNING_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 arkos.exe
-          Remove-Item cert.pfx
-      - name: Checksum
+          $name = "arkos-${env:VERSION}-windows-x64"
+          $dist = (New-Item -ItemType Directory -Path target/dist -Force).FullName
+          $binary = Join-Path $dist 'arkos.exe'
+          $setup = Join-Path $dist "$name-setup.exe"
+          $zip = Join-Path $dist "$name.zip"
+          Copy-Item -LiteralPath target/x86_64-pc-windows-msvc/release/arkos.exe -Destination $binary
+
+          function Sign-Binary([string] $Path) {
+            & $signtool sign /f $certificate /p $env:SIGNING_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $Path
+            if ($LASTEXITCODE -ne 0) { throw "Signing $Path failed." }
+          }
+
+          $certificate = $null
+          try {
+            if ($env:SIGNING_CERT_BASE64) {
+              $sdkBin = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+              $signtool = Get-ChildItem -Path (Join-Path $sdkBin '*\x64\signtool.exe') -File |
+                Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+              if (-not $signtool) { throw 'Windows SDK signtool.exe is missing.' }
+              $certificate = Join-Path $env:RUNNER_TEMP "arkos-$([Guid]::NewGuid()).pfx"
+              [IO.File]::WriteAllBytes($certificate, [Convert]::FromBase64String($env:SIGNING_CERT_BASE64))
+              Sign-Binary $binary
+            }
+
+            & $env:ISCC "/DMyAppVersion=$env:VERSION" "/DArkosExePath=$binary" installer/arkos.iss
+            if ($LASTEXITCODE -ne 0) { throw 'Inno Setup compilation failed.' }
+            Move-Item -LiteralPath "target/installer/$name-setup.exe" -Destination $setup
+            if ($certificate) { Sign-Binary $setup }
+          } finally {
+            if ($certificate -and (Test-Path -LiteralPath $certificate)) {
+              Remove-Item -LiteralPath $certificate -Force
+            }
+          }
+
+          Compress-Archive -LiteralPath @($binary, 'LICENSE', 'README.md', 'docs/user-guide.md') -DestinationPath $zip
+          $checksums = foreach ($path in @($setup, $zip, $binary)) {
+            $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $([IO.Path]::GetFileName($path))"
+          }
+          Set-Content -LiteralPath (Join-Path $dist 'SHA256SUMS.txt') -Value $checksums -Encoding ascii
+      - name: Smoke test the installed upgrade
+        timeout-minutes: 10
         shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: ./scripts/check-installed-upgrade.ps1 -InstallerPath "target/dist/arkos-${env:VERSION}-windows-x64-setup.exe" -ExpectedVersion $env:VERSION
+      - name: Render winget manifests
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          $h = (Get-FileHash arkos.exe -Algorithm SHA256).Hash.ToLower()
-          "$h  arkos.exe" | Out-File -Encoding ascii arkos.exe.sha256
+          $installer = "arkos-${env:VERSION}-windows-x64-setup.exe"
+          $url = "https://github.com/mariyaholic/arkos/releases/download/v$env:VERSION/$installer"
+          $hash = (Get-FileHash -LiteralPath "target/dist/$installer" -Algorithm SHA256).Hash
+          $output = (New-Item -ItemType Directory -Path target/winget -Force).FullName
+          foreach ($template in Get-ChildItem -LiteralPath packaging/winget -Filter '*.yaml' -File) {
+            $manifest = Get-Content -LiteralPath $template.FullName -Raw
+            $manifest = $manifest.Replace('{{VERSION}}', $env:VERSION).Replace('{{SHA256}}', $hash).Replace('{{INSTALLER_URL}}', $url)
+            if ($manifest -match '\{\{[A-Z_0-9]+\}\}') {
+              throw "Unfilled placeholder in $($template.Name)."
+            }
+            Set-Content -LiteralPath (Join-Path $output $template.Name) -Value $manifest -Encoding utf8NoBOM -NoNewline
+          }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: winget-${{ steps.version.outputs.version }}
+          path: target/winget/*.yaml
+          if-no-files-found: error
       # A tag with a hyphen (for example v0.2.0-exp.1) is a prerelease and is not marked latest.
       - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           prerelease: ${{ contains(github.ref_name, '-') }}
           make_latest: ${{ !contains(github.ref_name, '-') }}
+          fail_on_unmatched_files: true
           files: |
-            arkos.exe
-            arkos.exe.sha256
+            target/dist/arkos.exe
+            target/dist/arkos-*-windows-x64-setup.exe
+            target/dist/arkos-*-windows-x64.zip
+            target/dist/SHA256SUMS.txt

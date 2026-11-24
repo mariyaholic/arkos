@@ -11,6 +11,8 @@ use crate::fmt::{join_display, SIZE_NOTE};
 use crate::treemap::{self, DirRow};
 use rusqlite::{params, Connection};
 use std::fmt::Write;
+use std::fs::{self, File};
+use std::io::{self, Write as _};
 use std::path::Path;
 
 /// Canon tokens inlined into every report, so the file opens offline with no external sheet.
@@ -306,31 +308,30 @@ pub fn write_tree_file(
 ) -> Result<()> {
     let html = render_tree_html(conn, snapshot_id, max_depth)?;
     if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).map_err(|source| Error::Io {
+        fs::create_dir_all(parent).map_err(|source| Error::Io {
             context: "create tree output directory",
             source,
         })?;
     }
-    write_new_file(out_path, html.as_bytes(), "write treemap html")
-}
-
-/// Create `path` and write `bytes`, refusing to replace an existing file (exit 4). The create is
-/// atomic (`create_new`), so two writers cannot both pass an existence check and then overwrite.
-pub fn write_new_file(path: &Path, bytes: &[u8], context: &'static str) -> Result<()> {
-    use std::io::Write;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|source| {
-            if source.kind() == std::io::ErrorKind::AlreadyExists {
-                Error::Refused(format!("output file already exists: {}", path.display()))
-            } else {
-                Error::Io { context, source }
+    let mut file = File::create_new(out_path).map_err(|source| {
+        if source.kind() == io::ErrorKind::AlreadyExists {
+            Error::Refused(format!(
+                "output file already exists: {}",
+                out_path.display()
+            ))
+        } else {
+            Error::Io {
+                context: "create treemap html",
+                source,
             }
+        }
+    })?;
+    file.write_all(html.as_bytes())
+        .map_err(|source| Error::Io {
+            context: "write treemap html",
+            source,
         })?;
-    file.write_all(bytes)
-        .map_err(|source| Error::Io { context, source })
+    Ok(())
 }
 
 #[cfg(test)]

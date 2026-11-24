@@ -1,6 +1,6 @@
 //! Top files and directories query against a completed snapshot.
 
-use crate::db::map_db_err;
+use crate::db::{map_db_err, read_tx};
 use crate::exit::{Error, Result};
 use crate::fmt::join_display;
 use clap::ValueEnum;
@@ -33,7 +33,27 @@ pub fn query_top(
     by: TopBy,
     limit: usize,
 ) -> Result<Vec<TopItem>> {
-    crate::db::read_tx(conn, || query_top_inner(conn, snapshot_id, dirs, by, limit))
+    read_tx(conn, || {
+        query_top_inner(conn, snapshot_id, dirs, by, None, limit as i64)
+    })
+}
+
+/// Return top entries, optionally limited to one file extension.
+pub fn query_top_filtered(
+    conn: &Connection,
+    snapshot_id: i64,
+    dirs: bool,
+    by: TopBy,
+    ext: Option<&str>,
+    limit: usize,
+) -> Result<Vec<TopItem>> {
+    if dirs && ext.is_some() {
+        return Err(Error::Cli("--ext cannot be combined with --dirs".into()));
+    }
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    read_tx(conn, || {
+        query_top_inner(conn, snapshot_id, dirs, by, ext, limit)
+    })
 }
 
 fn query_top_inner(
@@ -41,25 +61,10 @@ fn query_top_inner(
     snapshot_id: i64,
     dirs: bool,
     by: TopBy,
-    limit: usize,
+    ext: Option<&str>,
+    limit: i64,
 ) -> Result<Vec<TopItem>> {
-    let state: String = conn
-        .query_row(
-            "SELECT state FROM arkos_snapshots WHERE id = ?1",
-            [snapshot_id],
-            |r| r.get(0),
-        )
-        .map_err(|e| match e {
-            rusqlite::Error::QueryReturnedNoRows => {
-                Error::Input(format!("snapshot {snapshot_id} does not exist"))
-            }
-            other => map_db_err(other),
-        })?;
-    if state != "complete" {
-        return Err(Error::Input(format!(
-            "snapshot {snapshot_id} is '{state}', not 'complete'"
-        )));
-    }
+    require_complete_snapshot(conn, snapshot_id)?;
 
     if dirs {
         let order = match by {
@@ -72,7 +77,7 @@ fn query_top_inner(
         );
         let mut stmt = conn.prepare(&sql).map_err(map_db_err)?;
         let rows = stmt
-            .query_map(params![snapshot_id, limit as i64], |r| {
+            .query_map(params![snapshot_id, limit], |r| {
                 Ok(TopItem {
                     path: r.get(0)?,
                     bytes: r.get(1)?,
@@ -92,17 +97,19 @@ fn query_top_inner(
             TopBy::Size | TopBy::Count => "f.size DESC, d.path ASC, f.name ASC",
             TopBy::Mtime => "f.mtime ASC, f.size DESC",
         };
+        let extension_clause = if ext.is_some() { "AND f.ext IS ?2" } else { "" };
         let sql = format!(
             "SELECT d.path, f.name, f.size, f.mtime, f.ext
              FROM arkos_files f
              JOIN arkos_dirs d ON d.id = f.dir_id
-             WHERE f.snapshot_id = ?1
+             WHERE f.snapshot_id = ?1 {extension_clause}
              ORDER BY {order}
-             LIMIT ?2"
+             LIMIT ?3"
         );
         let mut stmt = conn.prepare(&sql).map_err(map_db_err)?;
+        let extension = ext.and_then(normalize_extension_filter);
         let rows = stmt
-            .query_map(params![snapshot_id, limit as i64], |r| {
+            .query_map(params![snapshot_id, extension, limit], |r| {
                 let dir_path: String = r.get(0)?;
                 let name: String = r.get(1)?;
                 Ok(TopItem {
@@ -119,5 +126,34 @@ fn query_top_inner(
             out.push(item.map_err(map_db_err)?);
         }
         Ok(out)
+    }
+}
+
+pub(crate) fn require_complete_snapshot(conn: &Connection, snapshot_id: i64) -> Result<()> {
+    let state: String = conn
+        .query_row(
+            "SELECT state FROM arkos_snapshots WHERE id = ?1",
+            [snapshot_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => {
+                Error::Input(format!("snapshot {snapshot_id} does not exist"))
+            }
+            other => map_db_err(other),
+        })?;
+    if state != "complete" {
+        return Err(Error::Input(format!(
+            "snapshot {snapshot_id} is '{state}', not 'complete'"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn normalize_extension_filter(ext: &str) -> Option<String> {
+    let ext = ext.trim_start_matches('.').to_ascii_lowercase();
+    match ext.as_str() {
+        "" | "(none)" => None,
+        _ => Some(ext),
     }
 }
