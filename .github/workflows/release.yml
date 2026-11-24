@@ -14,9 +14,10 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: stable
           components: rustfmt, clippy
           targets: x86_64-pc-windows-msvc
       - name: Match the release tag to Cargo.toml
@@ -117,12 +118,13 @@ jobs:
             }
             Set-Content -LiteralPath (Join-Path $output $template.Name) -Value $manifest -Encoding utf8NoBOM -NoNewline
           }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: winget-${{ steps.version.outputs.version }}
           path: target/winget/*.yaml
           if-no-files-found: error
-      - uses: softprops/action-gh-release@v2
+      # A tag with a hyphen (for example v0.2.0-exp.1) is a prerelease and is not marked latest.
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           prerelease: ${{ contains(github.ref_name, '-') }}
           make_latest: ${{ !contains(github.ref_name, '-') }}
