@@ -28,7 +28,7 @@
 - **Arkos desktop panel (`--features panel`) and 44 px borderless navbar** (branch `feat/panel-borderless-navbar`)
   - From→To: gemini.impl → owner (Maria)
   - Done: added optional `panel = ["dep:eframe"]` feature with 44 px borderless top navbar (`12 px` padding, `20×20` embedded Arkos logo, `15 px` bright `"Arkos"`, `10 px` gap, `>= 32 px` tabs with `12×6` padding & `4 px` radius, drag spacer + double-click maximize/restore, `36×32` `—`/`□`/`×` controls with `F11` and `Ctrl+Q`, Uika Doloris dark & Sumimi light canon tokens, `560×400` min size, free edge resize, persisted `Compact`/`Standard`/`Wide`/`Maximized` presets, Windows `32×32` + `16×16` `WM_SETICON`, read-only Treemap/Search/Stats/Settings views, and 4 verified rendered screenshots)
-  - Next: review and merge PR #8; run interactive Windows test of `--features panel` for live `WM_SETICON` and borderless resize feel
+  - Next: merged as PR mariyaholic/arkos#8; run interactive Windows test of `--features panel` for live `WM_SETICON` and borderless resize feel
   - Files: `Cargo.toml`, `assets/arkos-icon.svg`, `src/config.rs`, `src/probe.rs`, `src/lib.rs`, `src/cli.rs`, `src/panel/`, `tests/panel_navbar.rs`, `docs/screenshots/panel-*.png`
   - Verify: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo clippy --features panel --all-targets -- -D warnings`, `cargo clippy --target x86_64-pc-windows-gnu --all-targets -- -D warnings`, `cargo clippy --target x86_64-pc-windows-gnu --features panel --all-targets -- -D warnings`, `cargo test --all-targets`, `cargo test --features panel --all-targets`, `cargo test --no-default-features --all-targets`
   - Blockers: none
@@ -36,9 +36,9 @@
 - **Arkos security review** (PR mariyaholic/arkos#3, draft, same branch)
   - From→To: claude.review → owner (Maria)
   - Done: SQLite 3.54.1 (RUSTSEC-2026-0459), workflow secrets scoped and actions pinned, CI token read-only, compare-mft PATH fallback removed, atomic `--out`, bidi controls shown, elevated-run guard (`docs/elevated-writes.md`, option D, refuse)
-  - Next: owner marks the PR ready and merges; elevated hand test of the guard and the MFT reader on a USB stick or VHD
+  - Next: squash-merge after CI on the main merge (`e3db11e`); elevated hand test of the guard and the MFT reader on a USB stick or VHD; quick-xml 0.30 (RUSTSEC-2026-0194, -0195) arrives only with `--features panel` on Linux through eframe's AT-SPI stack and waits on an eframe upgrade
   - Files: `src/elevated.rs`, `src/db/mod.rs`, `src/tree.rs`, `src/lock.rs`, `.github/workflows/`, `scripts/compare-mft.ps1`, `tests/elevated_*.rs`, `tests/support/mod.rs`
-  - Verify: the checks above plus `cargo audit`; CI green on Linux and Windows at `2175ccc`
+  - Verify: the checks above plus `cargo audit`; after merging main (PRs mariyaholic/arkos#7, #8 and the H2 work) 149 tests pass with default and no default features, 161 with `--features panel`, clippy clean on Linux and `x86_64-pc-windows-gnu` with and without `panel`
   - Blockers: none for merge; `a_pinned_folder_cannot_be_renamed_until_released` and the elevated scan test need real elevated NTFS
 
 ## Verification
