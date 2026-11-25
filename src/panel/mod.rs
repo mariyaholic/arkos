@@ -35,6 +35,11 @@ use theme::Palette;
 const TITLE: &str = "Arkos";
 const MAP_DEPTH: i32 = 4;
 const MAP_DIR_LIMIT: usize = 2048;
+/// The treemap's folders: the largest first, at most `?3`, never a file row. Parameters are the
+/// snapshot id, the deepest level shown and the row limit.
+pub const MAP_QUERY: &str = "SELECT id, parent_id, path, name, depth, bytes FROM arkos_dirs
+     WHERE snapshot_id = ?1 AND depth <= ?2 AND bytes > 0
+     ORDER BY bytes DESC, depth ASC, id ASC LIMIT ?3";
 const SEARCH_LIMIT: usize = 200;
 const SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -785,13 +790,7 @@ struct MapData {
 
 fn load_map(conn: &Connection, id: i64) -> Result<Option<MapData>> {
     require_complete_snapshot(conn, id)?;
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, parent_id, path, name, depth, bytes FROM arkos_dirs
-             WHERE snapshot_id = ?1 AND depth <= ?2 AND bytes > 0
-             ORDER BY bytes DESC, depth ASC, id ASC LIMIT ?3",
-        )
-        .map_err(map_db_err)?;
+    let mut stmt = conn.prepare(MAP_QUERY).map_err(map_db_err)?;
     let mut rows = stmt
         .query_map(params![id, MAP_DEPTH, MAP_DIR_LIMIT + 1], |row| {
             Ok(DirRow {

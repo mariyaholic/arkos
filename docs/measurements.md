@@ -98,3 +98,21 @@ walk, diff and rollup work. Not a Windows gate run. The "bare pass" row is a sin
 The scan takes about four times as long as the bare pass, so most of its time is in the SQLite
 writer rather than in listing. The walk is still under the floor; `docs/prompts/walk-speed-research.md`
 is the brief for the research team that takes it from here.
+
+## 2026-11-25, Linux, panel open at 1M files (H2 gate)
+
+`cargo test --release --features panel --test panel_open -- --ignored --nocapture` writes one
+completed snapshot straight into a fresh ledger (1,000,000 files in 50,000 leaf folders, 55,561
+folders, depth 4, rolled up, then `ANALYZE`), then times `Panel::new` plus the first frame of a
+1280 x 800 headless egui context. The time covers the ledger open, the snapshot list and the
+treemap query and layout; it leaves out the GPU upload, which a real window adds.
+
+| Row | Result | Gate |
+|---|---|---|
+| Open on the treemap, depth colours (median of 3) | 25 ms (23, 25, 25) | under 500 ms, kill at the gate |
+| Open on the treemap, age heat (reads every file row once) | 375 ms | none |
+| Open on the Stats tab (extension and age totals, growth alerts) | 340 ms | none |
+
+The treemap reads at most 2,049 folder rows through `arkos_dirs_bytes` and no file rows;
+`the_treemap_query_reads_folders_by_size_index_only` in the same test file pins that plan in the
+normal suite. The Windows hand test repeats the run on NTFS.
