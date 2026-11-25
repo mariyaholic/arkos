@@ -172,7 +172,7 @@ pub fn open_and_migrate_with(
 ) -> Result<Connection> {
     let conn = open_with(path, busy_timeout_ms, true, harden)?;
     migrate(&conn)?;
-    retention::sweep_abandoned_with_locks(&conn, locks_dir, chrono::Utc::now().timestamp())?;
+    retention::sweep_abandoned_with_locks(&conn, locks_dir, crate::fmt::unix_now())?;
     Ok(conn)
 }
 

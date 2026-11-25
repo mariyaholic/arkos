@@ -23,7 +23,7 @@ fn insert_running(conn: &rusqlite::Connection, volume: &str) -> i64 {
     conn.execute(
         "INSERT INTO arkos_snapshots(volume, root, mode, elevated, state, started_at)
          VALUES(?1, 'x', 'walk', 0, 'running', ?2)",
-        params![volume, chrono::Utc::now().timestamp()],
+        params![volume, arkos::fmt::unix_now()],
     )
     .unwrap();
     conn.last_insert_rowid()

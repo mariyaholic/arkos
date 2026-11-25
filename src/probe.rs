@@ -118,7 +118,7 @@ pub fn status_probe_exit_with_locks(
     conn: &Connection,
     locks_dir: &std::path::Path,
 ) -> Result<Exit> {
-    let now = chrono::Utc::now().timestamp();
+    let now = crate::fmt::unix_now();
     let mut stmt = conn
         .prepare("SELECT volume, started_at FROM arkos_snapshots WHERE state = 'running'")
         .map_err(map_db_err)?;
@@ -148,7 +148,7 @@ pub struct RunningScan {
 /// The `running` snapshots whose volume lock is held, with their heartbeat health. A row whose
 /// lock is free belongs to a dead scan, and a stale sidecar is ignored.
 pub fn running_scans(conn: &Connection, locks_dir: &std::path::Path) -> Result<Vec<RunningScan>> {
-    let now = chrono::Utc::now().timestamp();
+    let now = crate::fmt::unix_now();
     let mut stmt = conn
         .prepare("SELECT id, volume FROM arkos_snapshots WHERE state = 'running' ORDER BY id")
         .map_err(map_db_err)?;

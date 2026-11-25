@@ -157,7 +157,7 @@ pub fn run_scan_with_progress(
         conn.execute(
             "UPDATE arkos_snapshots SET state = 'abandoned', finished_at = ?1
              WHERE id = ?2 AND state = 'running'",
-            params![chrono::Utc::now().timestamp(), id],
+            params![crate::fmt::unix_now(), id],
         )
         .map_err(map_db_err)?;
         logger.event(
@@ -171,7 +171,7 @@ pub fn run_scan_with_progress(
 
     let resolved_mode = mode.as_resolved(&target.root)?;
     let elevated = if is_elevated() { 1i64 } else { 0i64 };
-    let started_at = chrono::Utc::now().timestamp();
+    let started_at = crate::fmt::unix_now();
     let root_str = normalize_display_path(&target.root);
 
     conn.execute(
@@ -280,7 +280,7 @@ pub fn run_scan_with_progress(
     }
     let rollup_ms = rollup_t0.elapsed().as_millis() as u64;
 
-    let finished_at = chrono::Utc::now().timestamp();
+    let finished_at = crate::fmt::unix_now();
     let completed = conn.execute(
         "UPDATE arkos_snapshots
          SET state = 'complete', finished_at = ?1, files = ?2, dirs = ?3, bytes = ?4,
@@ -386,7 +386,7 @@ pub fn data_dir_exclusion(root: &Path, home: &Path) -> Option<PathBuf> {
 /// If the cleanup itself fails (for example the disk is full) the snapshot stays `running`, and
 /// the lock-aware sweep marks it `abandoned` on the next open.
 fn fail_snapshot(conn: &mut Connection, snapshot_id: i64, scan_ms: u64) {
-    let now = chrono::Utc::now().timestamp();
+    let now = crate::fmt::unix_now();
     let cleanup = (|| -> rusqlite::Result<()> {
         let tx = conn.transaction()?;
         tx.execute(

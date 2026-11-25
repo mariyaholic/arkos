@@ -26,3 +26,6 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --all-targets
       - run: cargo test --no-default-features --all-targets
+      # The desktop panel is an optional feature; build and test it so a dependency bump is caught.
+      - run: cargo clippy --features panel --all-targets -- -D warnings
+      - run: cargo test --features panel --all-targets
