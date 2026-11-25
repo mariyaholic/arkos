@@ -10,8 +10,14 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
-/// Highest `PRAGMA user_version` known to Arkos M0.
-pub const KNOWN_MAX_VERSION: u32 = 1;
+/// Highest `PRAGMA user_version` Arkos accepts. `user_version` is one counter for the whole
+/// suite ledger and holds the highest migration any member has applied. Spec section 4.2 assigns
+/// 0002 to DupliCut, 0003 to Haki and 0004 to Mamoru; each of those only adds tables under its own
+/// prefix and leaves the `arkos_*` tables alone, so Arkos reads and writes a ledger at any of them.
+pub const KNOWN_MAX_VERSION: u32 = 4;
+
+/// The migration that creates the Arkos layout Arkos writes today.
+pub const ARKOS_MIGRATION: u32 = 1;
 
 const MIGRATION_0001: &str = include_str!("0001.sql");
 
@@ -54,11 +60,7 @@ pub fn open_with(
     let user_version: u32 = conn
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .map_err(map_db_err)?;
-    if user_version > KNOWN_MAX_VERSION {
-        return Err(Error::Refused(format!(
-            "ledger.newer: database user_version {user_version} exceeds supported {KNOWN_MAX_VERSION}"
-        )));
-    }
+    check_version(user_version)?;
 
     if writable {
         let _ = conn.pragma_update(None, "auto_vacuum", "INCREMENTAL");
@@ -196,7 +198,20 @@ pub fn open_read(path: &Path, busy_timeout_ms: u64) -> Result<Option<Connection>
         }
         return Ok(None);
     }
+    // Another suite member created the ledger first: its version is set but Arkos has not scanned.
+    if !arkos_snapshots_exist(&conn)? {
+        return Ok(None);
+    }
     Ok(Some(conn))
+}
+
+fn arkos_snapshots_exist(conn: &Connection) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='arkos_snapshots')",
+        [],
+        |r| r.get(0),
+    )
+    .map_err(map_db_err)
 }
 
 fn arkos_tables_exist(conn: &Connection) -> Result<bool> {
@@ -212,39 +227,35 @@ fn inconsistent() -> Error {
     Error::Refused("ledger.inconsistent: tables present but user_version is 0".into())
 }
 
-/// Apply Arkos schema 0001. A ledger that is already at the known version is left alone without
-/// taking the write lock; otherwise the check and the script run inside `BEGIN IMMEDIATE`.
+/// Apply Arkos schema 0001 when the `arkos_*` tables are missing, and return the ledger's
+/// `user_version`. Another member may have migrated the ledger first (DupliCut's 0002 on a new
+/// file sets the version to 2 with no Arkos tables), so the tables are checked by name and the
+/// version is never lowered. A ledger that already has the tables is left alone without taking
+/// the write lock; otherwise the check and the script run inside `BEGIN IMMEDIATE`.
 pub fn migrate(conn: &Connection) -> Result<u32> {
     let ver: u32 = conn
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .map_err(map_db_err)?;
-    if ver > KNOWN_MAX_VERSION {
-        return Err(Error::Refused(format!(
-            "ledger.newer: database user_version {ver} exceeds supported {KNOWN_MAX_VERSION}"
-        )));
-    }
-    if ver == KNOWN_MAX_VERSION {
-        return Ok(KNOWN_MAX_VERSION);
+    check_version(ver)?;
+    if ver >= ARKOS_MIGRATION && arkos_snapshots_exist(conn)? {
+        return Ok(ver);
     }
     conn.execute_batch("BEGIN IMMEDIATE;").map_err(map_db_err)?;
     let res = (|| -> Result<u32> {
         let ver: u32 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .map_err(map_db_err)?;
-        if ver > KNOWN_MAX_VERSION {
-            return Err(Error::Refused(format!(
-                "ledger.newer: database user_version {ver} exceeds supported {KNOWN_MAX_VERSION}"
-            )));
+        check_version(ver)?;
+        if ver == 0 && arkos_tables_exist(conn)? {
+            return Err(inconsistent());
         }
-        if ver == 0 {
-            if arkos_tables_exist(conn)? {
-                return Err(inconsistent());
-            }
+        if !arkos_snapshots_exist(conn)? {
             conn.execute_batch(MIGRATION_0001).map_err(map_db_err)?;
-            conn.pragma_update(None, "user_version", KNOWN_MAX_VERSION)
-                .map_err(map_db_err)?;
         }
-        Ok(KNOWN_MAX_VERSION)
+        let ver = ver.max(ARKOS_MIGRATION);
+        conn.pragma_update(None, "user_version", ver)
+            .map_err(map_db_err)?;
+        Ok(ver)
     })();
     match res {
         Ok(v) => {
@@ -256,6 +267,15 @@ pub fn migrate(conn: &Connection) -> Result<u32> {
             Err(e)
         }
     }
+}
+
+fn check_version(ver: u32) -> Result<()> {
+    if ver > KNOWN_MAX_VERSION {
+        return Err(Error::Refused(format!(
+            "ledger.newer: database user_version {ver} exceeds supported {KNOWN_MAX_VERSION}"
+        )));
+    }
+    Ok(())
 }
 
 /// Run `f` inside one deferred read transaction, so every statement in it sees one snapshot of

@@ -2,6 +2,7 @@
 
 Decision 2 in [`h1-1.md`](h1-1.md): plan schema 0002 to bring the ledger under the 75 B per file
 gate, ship it with a matching DupliCut change, and merge no 0002 code before DupliCut is ready.
+"0002" names the layout; its migration number is the next free one in the suite table (section 5).
 This file is the plan. It holds no migration code and changes nothing in `src/db/0001.sql`, which
 stays frozen.
 
@@ -197,25 +198,26 @@ files, 1.9 s on the 100k-directory fixture today) needs a measurement before 000
 
 ## 5. The version gate
 
-Arkos refuses a ledger whose `user_version` is above `KNOWN_MAX_VERSION` (exit 4,
-`ledger.newer`). The decision sets `user_version` = 2 for the new layout and `KNOWN_MAX_VERSION` to
-2, so an Arkos from before 0002 refuses a migrated ledger instead of reading a layout it does not
-know. That is the downgrade protection, and it needs no extra code.
+**Decision (owner: Maria, 2026-11-25): Arkos takes the next free migration number.** "Schema
+0002" stays the name of this layout in the docs; the migration that creates it carries the next
+number in the spec section 4.2 table that no member has shipped when it merges. DupliCut holds
+0002, Haki 0003 and Mamoru 0004, so the number is 0005 today, unless Kensa or another member has
+shipped 0005 first. DupliCut keeps its 0002 and Haki keeps its 0003.
 
-**Collision to settle before any code.** Spec section 4.2 assigns migration number 0002 to
-DupliCut (`duplicut_groups`, `duplicut_members`, `duplicut_quarantine`), and `user_version` is
-one counter for the whole file. A ledger that DupliCut has already migrated has `user_version` = 2
-with the 0001 Arkos layout. Arkos would then see version 2 and either refuse it (today) or take it
-for the new layout. Owner decision needed, with two sound options:
-
-- Arkos takes the next free number (0003 in the suite table, or whatever DupliCut has shipped)
-  and the gate reads `user_version >= N`, where N is that number. Haki's 0003 would move.
-- DupliCut renumbers, so Arkos 0002 comes before DupliCut's tables.
+`user_version` is one counter for the whole ledger and holds the highest migration any member has
+applied. Since 2026-11-25 Arkos accepts every version up to 4 (`KNOWN_MAX_VERSION` in
+`src/db/mod.rs`) and finds its own tables by name, because DupliCut's 0002 may run first on a new
+ledger. When this layout ships, `KNOWN_MAX_VERSION` becomes its number N, and an Arkos from before
+it refuses a migrated ledger (`ledger.newer`, exit 4) instead of reading a layout it does not know.
+That is the downgrade protection, and it needs no extra code. Each member has to accept N in the
+same release window, because each of them refuses a version above the highest it knows (spec 4.2,
+rule 2); for DupliCut that is the matching change this plan already requires.
 
 Either way the code should also detect the layout directly and not trust the number alone: the
 new layout is the one where `arkos_exts` exists (`SELECT 1 FROM sqlite_master WHERE name =
-'arkos_exts'`). Arkos opens a ledger when the version is known and the layout marker agrees with the
-version, and refuses it with a message naming both when they disagree.
+'arkos_exts'`). Arkos opens a ledger when the version is known and the layout marker agrees with the version
+(marker present exactly when `user_version >= N`), and refuses it with a message naming both when
+they disagree.
 
 The migration is explicit. `scan`, `prune` and the other verbs do not run it on a ledger that holds
 data at the old layout: they exit 4 with "run `arkos db migrate`" because a migration can take
@@ -270,14 +272,15 @@ ledger. `arkos db migrate` prints the backup path on success.
 snapshots, a failed snapshot and a reparse point migrates, and every `top`, `diff` and `tree`
 result is identical before and after. A forced failure at each numbered step leaves the ledger at
 version 1 and readable. A destination with too little space stops at step 2 or 3 with the ledger
-untouched. A migrated ledger is refused by `KNOWN_MAX_VERSION = 1`. A held volume lock stops the
+untouched. A migrated ledger is refused by an Arkos built with `KNOWN_MAX_VERSION = 4`. A held volume lock stops the
 migration with exit 6.
 
 ## 7. Merge gate
 
 No 0002 code lands until all of these hold:
 
-1. The owner has settled the migration number (section 5).
+1. ~~The owner has settled the migration number (section 5).~~ Settled 2026-11-25: the next free
+   number, 0005 today.
 2. DupliCut has a branch that reads the new layout (section 4) and passes its own tests against a
    ledger migrated by the Arkos migration.
 3. The diff gate is measured on the new layout at 100k files with 12k and with 100k directories,
