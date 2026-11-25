@@ -118,6 +118,11 @@ pub struct Config {
     pub update_check: UpdateCheckMode,
     pub panel_theme: PanelTheme,
     pub window_preset: WindowPreset,
+    /// Growth alerts: a folder alerts when it grew by at least this many bytes between two
+    /// snapshots of the same root...
+    pub alert_min_bytes: i64,
+    /// ...and by at least this percent of its earlier size.
+    pub alert_min_percent: u32,
 }
 
 impl Default for Config {
@@ -133,6 +138,8 @@ impl Default for Config {
             update_check: UpdateCheckMode::Manual,
             panel_theme: PanelTheme::Dark,
             window_preset: WindowPreset::Standard,
+            alert_min_bytes: 1 << 30,
+            alert_min_percent: 20,
         }
     }
 }
@@ -296,6 +303,26 @@ impl Config {
                 }
                 "excludes" => {
                     cfg.excludes = parse_string_array(val)?;
+                }
+                "alert_min_bytes" => {
+                    let n: i64 = val
+                        .parse()
+                        .map_err(|_| Error::Cli("alert_min_bytes must be an integer".into()))?;
+                    if n < 1 {
+                        return Err(Error::Cli("alert_min_bytes must be at least 1".into()));
+                    }
+                    cfg.alert_min_bytes = n;
+                }
+                "alert_min_percent" => {
+                    let n: u32 = val
+                        .parse()
+                        .map_err(|_| Error::Cli("alert_min_percent must be an integer".into()))?;
+                    if n > 10_000 {
+                        return Err(Error::Cli(
+                            "alert_min_percent must be between 0 and 10000".into(),
+                        ));
+                    }
+                    cfg.alert_min_percent = n;
                 }
                 "update_check" => {
                     let unquoted = strip_quotes(val)?;

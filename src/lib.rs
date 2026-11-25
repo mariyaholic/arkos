@@ -1,5 +1,6 @@
 //! Arkos (`mh-shimatsu-001`): volume snapshot scanner, directory rollup, diff, and static treemap.
 
+pub mod alerts;
 pub mod cli;
 pub mod config;
 pub mod db;

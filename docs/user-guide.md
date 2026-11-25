@@ -31,6 +31,7 @@ resolved paths.
 | `stats` | `arkos stats --snapshot 3 --top-ext 10` |
 | `export` | `arkos export --snapshot 3 --out files.csv` |
 | `diff` | `arkos diff 2 3 --top 20 --min-size 1048576` |
+| `alerts` | `arkos alerts` or `arkos alerts --from 2 --to 3 --min-bytes 536870912` |
 | `tree` | `arkos tree --snapshot 3 --out report.html --depth 4` |
 | `prune` | `arkos prune --keep 4 --dry-run` then `arkos prune --keep 4 --yes` |
 | `status` | `arkos status --probe` |
@@ -62,6 +63,28 @@ The `update_check` policy defaults to `manual`. Run `arkos update --set-policy <
 request a check or install. Run `arkos update --status` to read the policy and cached result
 offline. Run `arkos update --allow-prerelease` or `arkos update --no-prerelease` to save your
 release preference. Add `--check` to check immediately.
+
+## Growth alerts
+
+`arkos alerts` compares the two newest completed snapshots of one volume and root (the root of
+the newest scan unless `--volume` and `--root` say otherwise; `--from` and `--to` pick any two)
+and lists the folders that grew by at least `alert_min_bytes` and by at least `alert_min_percent`
+of their earlier size. The defaults are 1 GiB and 20%, set in `arkos.toml`:
+
+```toml
+alert_min_bytes = 1073741824
+alert_min_percent = 20
+```
+
+Folder sizes include everything below them, so one large download grows every folder above it.
+An alert names the deepest folder that explains the growth: a folder is left out when one of its
+subfolders also passes the thresholds and holds at least half of its growth. A folder whose growth
+is spread over many subfolders, none of them large enough alone, is listed itself. A folder that
+did not exist in the earlier snapshot shows `new` instead of a percent.
+
+`arkos scan` prints one `growth:` line after a scan when the new snapshot has alerts against the
+one before it, and the panel's Stats tab lists them under "Growth since #N". Alerts never change
+or delete anything.
 
 ## Exit codes
 

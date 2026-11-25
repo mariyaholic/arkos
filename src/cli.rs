@@ -1,5 +1,6 @@
 //! CLI parser and command dispatcher for `arkos`.
 
+use crate::alerts;
 use crate::config::Config;
 use crate::db::{self, map_db_err};
 use crate::diff::diff_snapshots;
@@ -77,6 +78,31 @@ enum Command {
         top: usize,
         #[arg(long)]
         out: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Folders that grew past the alert thresholds between two snapshots of the same root.
+    ///
+    /// Without --from and --to it compares the two newest completed snapshots of the volume and
+    /// root of the newest scan (or of --volume and --root).
+    Alerts {
+        #[arg(long)]
+        volume: Option<String>,
+        /// The scan root exactly as `arkos list` shows it.
+        #[arg(long)]
+        root: Option<String>,
+        #[arg(long, requires = "to")]
+        from: Option<i64>,
+        #[arg(long, requires = "from")]
+        to: Option<i64>,
+        /// Minimum growth in bytes (default: `alert_min_bytes` in arkos.toml, 1 GiB).
+        #[arg(long)]
+        min_bytes: Option<i64>,
+        /// Minimum growth as a percent of the earlier size (default: `alert_min_percent`, 20).
+        #[arg(long)]
+        min_percent: Option<u32>,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
         #[arg(long)]
         json: bool,
     },
@@ -393,6 +419,9 @@ fn try_run() -> Result<Exit> {
                     println!("warning: {w}");
                 }
                 println!("note: {}", crate::fmt::SIZE_NOTE);
+                if let Some(line) = growth_note(&conn, &config, &report.volume, &report.root) {
+                    println!("{line}");
+                }
             }
             Ok(Exit::Ok)
         }
@@ -484,6 +513,72 @@ fn try_run() -> Result<Exit> {
                         format_delta(f.delta_bytes),
                         f.path
                     );
+                }
+            }
+            Ok(Exit::Ok)
+        }
+        Command::Alerts {
+            volume,
+            root,
+            from,
+            to,
+            min_bytes,
+            min_percent,
+            limit,
+            json,
+        } => {
+            let conn = require_ledger(&paths, &config)?;
+            let volume = volume.as_deref().map(volume_key).transpose()?;
+            let pair = match (from, to) {
+                (Some(a), Some(b)) => Some((a, b)),
+                _ => alerts::latest_pair(&conn, volume.as_deref(), root.as_deref())?,
+            };
+            let Some((a, b)) = pair else {
+                return Err(Error::Input(
+                    "growth alerts need two completed snapshots of the same volume and root".into(),
+                ));
+            };
+            let report = alerts::growth_alerts(
+                &conn,
+                a,
+                b,
+                alerts::AlertOptions {
+                    min_bytes: min_bytes.unwrap_or(config.alert_min_bytes),
+                    min_percent: min_percent.unwrap_or(config.alert_min_percent),
+                    limit,
+                },
+            )?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).map_err(|e| Error::Cli(e.to_string()))?
+                );
+            } else {
+                println!(
+                    "growth #{} -> #{} ({} {}), at least {} and {}%",
+                    report.snapshot_a,
+                    report.snapshot_b,
+                    report.volume,
+                    report.root,
+                    format_size(report.min_bytes),
+                    report.min_percent
+                );
+                if report.alerts.is_empty() {
+                    println!("no folder grew past the thresholds");
+                }
+                for alert in &report.alerts {
+                    let pct = alert
+                        .percent
+                        .map_or_else(|| "new".to_owned(), |p| format!("+{p:.0}%"));
+                    println!(
+                        "{:>11} {:>7}  {}",
+                        format_delta(alert.delta_bytes),
+                        pct,
+                        alert.path
+                    );
+                }
+                if report.more > 0 {
+                    println!("... {} more (raise --limit)", report.more);
                 }
             }
             Ok(Exit::Ok)
@@ -993,4 +1088,33 @@ fn list_snapshots(
         out.push(r.map_err(map_db_err)?);
     }
     Ok(out)
+}
+
+/// One line for `scan`'s text output when the new snapshot shows growth alerts against the one
+/// before it. Any error leaves the line out: the scan itself has already succeeded.
+fn growth_note(
+    conn: &rusqlite::Connection,
+    config: &Config,
+    volume: &str,
+    root: &str,
+) -> Option<String> {
+    let (a, b) = alerts::latest_pair(conn, Some(volume), Some(root)).ok()??;
+    let report = alerts::growth_alerts(
+        conn,
+        a,
+        b,
+        alerts::AlertOptions {
+            min_bytes: config.alert_min_bytes,
+            min_percent: config.alert_min_percent,
+            limit: 1,
+        },
+    )
+    .ok()?;
+    let count = report.alerts.len() + report.more;
+    let top = report.alerts.first()?;
+    Some(format!(
+        "growth: {count} folder(s) grew past the alert thresholds since #{a}, largest {} at {} (arkos alerts)",
+        format_delta(top.delta_bytes),
+        top.path
+    ))
 }

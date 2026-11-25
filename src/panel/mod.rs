@@ -4,10 +4,11 @@ pub mod icon;
 pub mod navbar;
 pub mod theme;
 
+use crate::alerts::{growth_alerts, previous_of, AlertOptions, AlertReport};
 use crate::config::{Config, PanelTheme, WindowPreset};
 use crate::db::{map_db_err, open_read, read_tx};
 use crate::exit::{Error, Result};
-use crate::fmt::{format_size, SIZE_NOTE};
+use crate::fmt::{format_delta, format_size, SIZE_NOTE};
 use crate::paths::Paths;
 use crate::search::{search_snapshot, SearchHit, SearchOptions};
 use crate::stats::{query_stats, SnapshotStats};
@@ -109,7 +110,7 @@ pub struct Panel {
     snapshots: Result<Vec<Snapshot>>,
     selected: Option<i64>,
     map: Option<Result<Option<MapData>>>,
-    stats: Option<Result<SnapshotStats>>,
+    stats: Option<Result<(SnapshotStats, Option<AlertReport>)>>,
     search: Search,
     preference_error: Option<Error>,
     update_state: Result<UpdateState>,
@@ -421,16 +422,68 @@ impl Panel {
     }
 
     fn stats(&mut self, ui: &mut Ui, colors: &Palette, id: i64) {
+        let config = &self.config;
         let stats = self.stats.get_or_insert_with(|| {
-            with_snapshot(&self.paths, &self.config, id, |conn| {
-                query_stats(conn, id, 15)
+            with_snapshot(&self.paths, config, id, |conn| {
+                let stats = query_stats(conn, id, 15)?;
+                let growth = previous_of(conn, id)?
+                    .map(|prev| {
+                        growth_alerts(
+                            conn,
+                            prev,
+                            id,
+                            AlertOptions {
+                                min_bytes: config.alert_min_bytes,
+                                min_percent: config.alert_min_percent,
+                                limit: 10,
+                            },
+                        )
+                    })
+                    .transpose()?;
+                Ok((stats, growth))
             })
         });
-        let stats = match stats {
-            Ok(stats) => stats,
+        let (stats, growth) = match stats {
+            Ok(stats) => (&stats.0, &stats.1),
             Err(error) => return show_error(ui, colors, error),
         };
         egui::ScrollArea::vertical().show(ui, |ui| {
+            if let Some(growth) = growth {
+                ui.heading(format!("Growth since #{}", growth.snapshot_a));
+                ui.colored_label(
+                    colors.muted,
+                    format!(
+                        "Folders that grew by at least {} and {}% (alert_min_bytes and alert_min_percent in arkos.toml).",
+                        format_size(growth.min_bytes),
+                        growth.min_percent
+                    ),
+                );
+                if growth.alerts.is_empty() {
+                    ui.label("No folder grew past the thresholds.");
+                }
+                egui::Grid::new("growth-alerts").striped(true).show(ui, |ui| {
+                    for alert in &growth.alerts {
+                        ui.colored_label(colors.gold, format_delta(alert.delta_bytes));
+                        ui.label(alert.percent.map_or_else(
+                            || "new".to_owned(),
+                            |p| format!("+{p:.0}%"),
+                        ));
+                        ui.add(egui::Label::new(&alert.path).truncate())
+                            .on_hover_text(&alert.path);
+                        ui.end_row();
+                    }
+                });
+                if growth.more > 0 {
+                    ui.colored_label(
+                        colors.muted,
+                        format!(
+                            "{} more: arkos alerts --from {} --to {} --limit 200",
+                            growth.more, growth.snapshot_a, growth.snapshot_b
+                        ),
+                    );
+                }
+                ui.add_space(16.0);
+            }
             ui.heading("Extension share");
             if stats.extensions.is_empty() {
                 ui.colored_label(colors.muted, "This snapshot contains no files.");
