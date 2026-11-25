@@ -77,3 +77,24 @@ Reading the numbers:
 `cargo test --release -- --ignored` runs `walk_throughput_on_100k` and `diff_100k_under_2s`. On
 this host the first fails by design of the gate (about 22,000 files/s against 150,000), and the
 second passes.
+
+## 2026-11-25, Linux, 100k files, main at `33eb44a`
+
+Same fixtures and script (`scripts/measure.sh`, seed 1) on a 4-core container VM, after the H2
+walk, diff and rollup work. Not a Windows gate run. The "bare pass" row is a single-threaded
+`find -printf '%s %T@ %y'` over the same tree, which lists and stats every entry and writes nothing.
+
+| Row | 12k dirs | 100k dirs | Gate |
+|---|---|---|---|
+| Walk files/s | 102,040 | 30,797 | at least 200,000 (fails under 150,000) |
+| Scan wall ms | 980 | 3,247 | |
+| Bare pass ms (`find` with stat) | 230 | 800 | |
+| Rollup ms | 41 | 384 | under 3,000 at 1M files |
+| Peak working set | 27.8 MB | 44.0 MB | at most 60 MB |
+| DB bytes per snapshot | 18.7 MB | 62.8 MB | at most 75 MB per 1M files |
+| Diff ms | 122 | 649 | under 2,000 at 1M files |
+| Tree ms | 50 | 240 | under 4,000 at 100k dirs |
+
+The scan takes about four times as long as the bare pass, so most of its time is in the SQLite
+writer rather than in listing. The walk is still under the floor; `docs/prompts/walk-speed-research.md`
+is the brief for the research team that takes it from here.
