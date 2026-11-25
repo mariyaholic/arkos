@@ -22,3 +22,13 @@ New entries follow the Structured Incident Memory schema (`arXiv:2611.18856v1`):
 - **Rationale:** read the counter as "highest suite migration applied", accept the numbers the spec 4.2 table assigns to other members (up to 4), and find each member's own tables by name instead of by version. The version is never lowered.
 - **Predicted vs observed:** the owner's migration-number question looked like a naming choice for a future migration. Reading DupliCut's `src/db/mod.rs` showed the counter already broke Arkos today, before any new migration.
 - **Provenance:** `tests/suite_ledger.rs`; `duplicut/src/db/mod.rs` (`KNOWN_MAX_VERSION = 2`); measure.ps1's MFT row also lacked `--experimental` since H1.1 Q4 and could never run.
+
+## 2026-11-25: a scheduled console task cannot both stay hidden and see the user's fullscreen game
+
+- **Area:** cli
+- **Problem cluster:** background jobs on Windows; quiet checks that depend on the user's session
+- **Root cause:** a Task Scheduler task that runs a console program in the user's session opens a console window, and a task that runs in session 0 (S4U, "whether the user is logged on or not") cannot see the user's screen, so `SHQueryUserNotificationState` cannot tell a fullscreen game from an idle desktop there.
+- **Rationale:** run the task in the user's session (`InteractiveToken`, `LeastPrivilege`) and start `arkos.exe` through `conhost.exe --headless`, which gives it a console with no window. Status reads `schedule.json` instead of parsing `schtasks` output, which Windows localises. A scan stopped mid-run exits with code 6 and relies on the abandoned-row sweep for cleanup, so the scan code needs no cancel path.
+- **Predicted vs observed:** predicted one `schtasks /Create /SC DAILY` line. Observed that the window, the session and the battery and idle conditions all need the task XML, which `schtasks /Create` only accepts as a file (written as UTF-16 with a BOM). Nothing here has run on real Windows yet; hand-test section 9 checks it.
+- **Provenance:** `src/schedule.rs` (`task_xml`), `tests/schedule.rs`; spec section 8 H2 and the H3 kill ("no scan during a game, no scan on battery").
+

@@ -4,10 +4,10 @@
 - **Arkos Windows hand test** (prompt `docs/prompts/windows-hand-test.md`)
   - From→To: claude.review → owner (Maria), run by the agent on her Windows PC
   - Done: prompt written; crate at 0.2.0-exp.1 so the tag `v0.2.0-exp.1` publishes the prerelease; `measure.ps1` MFT row fixed (`--experimental`)
-  - Next: merge this batch, then run the prompt: publish and install the prerelease, MFT reader and elevated guard on a test VHD, `measure.ps1`, panel checklist; report in a draft PR
+  - Next: merge this batch, then run the prompt: publish and install the prerelease, MFT reader and elevated guard on a test VHD, `measure.ps1`, panel checklist, growth alerts and the 1M-file panel gate, scheduled quiet snapshots (sections 8 and 9); report in a draft PR
   - Files: `docs/prompts/windows-hand-test.md`, `scripts/measure.ps1`, `scripts/compare-mft.ps1`, `tests/mft_windows.rs`, `tests/elevated_windows.rs`
   - Verify: the report PR's `docs/hand-tests/2026-11-windows.md`
-  - Blockers: needs Maria's Windows 11 PC and an Administrator shell; the MFT reader, the elevated guard's two ignored tests and the panel's window behaviour have never run on real Windows
+  - Blockers: needs Maria's Windows 11 PC and an Administrator shell; the MFT reader, the elevated guard's two ignored tests, the panel's window behaviour and the Task Scheduler task (headless start, fullscreen and battery checks) have never run on real Windows
 
 - **Walk throughput** (brief `docs/prompts/walk-speed-research.md`)
   - From→To: claude.review → research team (via Maria)
@@ -20,18 +20,18 @@
 - **Schema 0002 layout and the suite ledger version**
   - From→To: claude.review → owner (Maria) and DupliCut
   - Done: owner decision 2026-11-25: the layout's migration takes the next free suite number, 0005 today; Arkos now accepts `user_version` up to 4 and creates its tables on a ledger another member started (`tests/suite_ledger.rs`); 32 MiB scan cache kept
-  - Next: DupliCut gets the matching version change (it refuses anything above 2 today); 0005 code waits on the merge gate in `docs/schema-0002-plan.md` section 7 and on the walk research
+  - Next: review and merge mariyaholic/duplicut#4 (DupliCut accepts versions up to 4, also fixes its Unix lock and path separator); 0005 code waits on the merge gate in `docs/schema-0002-plan.md` section 7 and on the walk research
   - Files: `src/db/mod.rs`, `docs/schema-0002-plan.md`, `docs/schema-contract.md`, `docs/h1-1.md`
   - Verify: `cargo test --test suite_ledger --test schema_contract --test contract`
-  - Blockers: a ledger that Haki or Mamoru moves past 2 locks DupliCut out until its change lands
+  - Blockers: until duplicut#4 merges, a ledger that Haki or Mamoru moves past 2 locks DupliCut out; DupliCut has no CI
 
 - **H2 features** (spec section 8: growth alerts, scheduled quiet snapshots, age and type heat, panel 1M-file gate)
   - From→To: claude.impl → claude.review
-  - Done: housekeeping (chrono removed, panel built in CI, WORKSTACK tidied)
-  - Next: build the four features; DupliCut already reads snapshots (`duplicut/src/snapshot.rs`); Haki has no repository yet
-  - Files: `src/cli.rs`, `src/panel/`, `src/config.rs`
-  - Verify: the checks below plus `--features panel`
-  - Blockers: none
+  - Done: `arkos alerts` and the scan's `growth:` line (`src/alerts.rs`); treemap colour by age or file type (`src/heat.rs`, `arkos panel --color`); `arkos schedule install|remove|status|run` (`src/schedule.rs`, uninstaller deletes the task); the 1M-file panel gate passes on Linux at 25 ms (`tests/panel_open.rs`); DupliCut reads snapshots (`duplicut/src/snapshot.rs`)
+  - Next: review; the Windows hand test (sections 7 to 9) checks the task, the checks and the panel on real hardware; Haki has no repository yet, so its side of "consuming snapshots" waits
+  - Files: `src/alerts.rs`, `src/heat.rs`, `src/schedule.rs`, `src/cli.rs`, `src/panel/mod.rs`, `installer/arkos.iss`, `tests/alerts.rs`, `tests/heat.rs`, `tests/schedule.rs`, `tests/panel_open.rs`, `docs/user-guide.md`
+  - Verify: the checks below; `cargo test --release --features panel --test panel_open -- --ignored --nocapture`
+  - Blockers: the mid-scan stop and the fullscreen check only run on Windows; CI covers them through `ARKOS_QUIET_TEST` in debug builds
 
 Checks for every thread: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` (also
 `--target x86_64-pc-windows-gnu` and `--features panel`), `cargo test --all-targets`,
@@ -45,3 +45,4 @@ Checks for every thread: `cargo fmt --check`, `cargo clippy --all-targets -- -D 
 - 2026-11-22, `--features panel` verification: 153 tests pass (including `tests/panel_navbar.rs`), zero Clippy warnings on Linux and Windows GNU with and without `--features panel`, and all 4 live `xvfb-run` screenshots (`panel-{dark,light}-{standard,compact}.png`) visually verified.
 - 2026-11-24, eframe 0.33.3 (`--features panel`): 149 tests pass with default and no default features, 161 with `panel`; clippy clean on Linux and `x86_64-pc-windows-gnu` with and without `panel`; `cargo audit` reports no vulnerabilities (5 unmaintained warnings). Four `xvfb-run` screenshots match the 0.31 ones in navbar, controls, tokens and treemap drawing; the committed screenshots are kept.
 - 2026-11-25, main at `33eb44a` plus this batch: 152 tests pass with default and no default features, 164 with `--features panel`; clippy clean; `cargo audit` reports nothing for the default build and 4 unmaintained warnings under `panel` (eframe's ttf-parser and zbus). `scripts/measure.sh` numbers are in `docs/measurements.md`.
+- 2026-11-25, H2 batch (alerts, heat, schedule, panel gate) on top of `6b53783`: 177 tests pass with default and no default features, 190 with `--features panel`; clippy clean on Linux and `x86_64-pc-windows-gnu` with and without `panel`; `cargo audit` reports no vulnerabilities (4 unmaintained warnings under `panel`). The ignored 1M-file panel test opens the treemap in 25 ms (median of 3), age heat in 375 ms. `xvfb-run` screenshots of the Age and Video colours checked in dark and light themes.

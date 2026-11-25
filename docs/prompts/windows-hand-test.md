@@ -72,8 +72,10 @@ Get-ChildItem $dl -File | Where-Object Name -ne 'SHA256SUMS.txt' | Get-FileHash 
 Every hash must match its line in `SHA256SUMS.txt`. Check that the release is marked prerelease and
 not latest (`gh release view v0.2.0-exp.1 --json isPrerelease,isLatest`). Then run the installer
 (`arkos-0.2.0-exp.1-windows-x64-setup.exe`), open a new terminal and record `arkos --version`,
-`arkos probe` and `arkos paths`. Uninstall it from Settings > Apps at the end of the session and
-note whether `%LOCALAPPDATA%\mariyaholic\shimatsu` was kept (it should be, without `/PURGE=1`).
+`arkos probe` and `arkos paths`. Uninstall it from Settings > Apps at the end of the session (after
+section 9) and note whether `%LOCALAPPDATA%\mariyaholic\shimatsu` was kept (it should be, without
+`/PURGE=1`) and whether the scheduled task from section 9 is gone
+(`schtasks /Query /TN "\mariyaholic\Arkos quiet snapshot"` should fail).
 
 ## 3. Test volume
 
@@ -174,19 +176,85 @@ Check and record each item as pass, fail or note:
 7. Settings changes theme and window preset, and both survive a restart.
 8. With Windows Narrator on (Ctrl+Win+Enter), the tabs and window buttons are read out by name.
 9. Snap layouts (Win+Left, Win+Right, hovering maximize) behave the way they do for other apps.
+10. The treemap's Colour picker switches between Depth, Age and each Type. Age shows recent
+    folders in gold and old ones dark, with the legend beside the picker; hovering a tile shows its
+    mean age or type share. Record how long the first switch to Age takes on the VHD snapshot.
+11. After section 8, reopen the panel with `$env:ARKOS_HOME = 'V:\alerts\home'`: the Stats tab of
+    the newer snapshot lists `media` under "Growth since #N".
 
-## 8. Report
+## 8. Growth alerts and the 1M-file panel gate
+
+Growth alerts (normal shell):
+
+```powershell
+$arkos = (Resolve-Path .\target\release\arkos.exe).Path
+$env:ARKOS_HOME = 'V:\alerts\home'
+New-Item -ItemType Directory -Force V:\alerts\tree\media, V:\alerts\home | Out-Null
+'seed' | Set-Content V:\alerts\tree\seed.txt
+'alert_min_bytes = 10485760' | Set-Content V:\alerts\home\arkos.toml
+& $arkos scan --volume V: --path V:\alerts\tree --mode walk
+fsutil file createnew V:\alerts\tree\media\big.bin 52428800
+& $arkos scan --volume V: --path V:\alerts\tree --mode walk     # expect a "growth: 1 folder(s)" line naming media
+& $arkos alerts; & $arkos alerts --json
+```
+
+Panel open gate (normal shell; the test writes about 200 MB under `TMP`):
+
+```powershell
+$env:TMP = 'V:\tmp'; $env:TEMP = 'V:\tmp'
+cargo test --release --features panel --test panel_open -- --ignored --nocapture
+```
+
+Record the three open times, the age-heat time and the Stats time. The gate is a median under
+500 ms; Linux measured 25 ms (`docs/measurements.md`).
+
+## 9. Scheduled quiet snapshots (normal, unelevated shell)
+
+```powershell
+$arkos = (Resolve-Path .\target\release\arkos.exe).Path
+$env:ARKOS_HOME = 'V:\sched\home'
+& $arkos schedule install --volume V: --path V:\alerts\tree --at 03:00 --keep 2
+& $arkos schedule status
+schtasks /Query /TN "\mariyaholic\Arkos quiet snapshot" /XML
+schtasks /Run /TN "\mariyaholic\Arkos quiet snapshot"
+Start-Sleep 15; & $arkos schedule status; & $arkos list
+```
+
+Check and record:
+
+1. Install needs no elevation and shows no UAC prompt. The task XML has `LeastPrivilege`,
+   `InteractiveToken`, `DisallowStartIfOnBatteries`, `RunOnlyIfIdle` and an action that starts
+   `conhost.exe --headless` with `--home V:\sched\home`.
+2. `schtasks /Run` takes a snapshot with no console window appearing at any point. `schedule status`
+   says `Scanned`; `arkos list` shows it with the label `scheduled`; Task Scheduler's Last Run
+   Result is `0x0`.
+3. Fullscreen skip: run `Start-Sleep 20; & $arkos schedule run --volume V: --path V:\alerts\tree`
+   and within 20 seconds put a game in exclusive or borderless fullscreen (or start a PowerPoint
+   slideshow with F5). Expect `skipped` and a status reason naming the game or fullscreen app.
+   Record which game and which fullscreen mode you used.
+4. Battery skip, on a laptop only: unplug, run the same command, expect `skipped: on battery`.
+5. Mid-scan stop: start a longer read-only walk,
+   `& $arkos schedule run --volume C: --path C:\Windows`, switch to the fullscreen game within
+   10 seconds, and expect exit 6, status `Stopped`, no new snapshot in `arkos list`, and the
+   `running` row marked `abandoned` by the next `arkos status`. This walk only reads `C:\Windows`;
+   the data folder stays on the VHD.
+6. In Task Manager's Details tab, the scheduled `arkos.exe` shows a low I/O priority while it scans.
+7. `& $arkos schedule remove`, then `schtasks /Query` for the task fails. Reinstall it before the
+   uninstall check in section 2.
+
+## 10. Report
 
 Create a branch `docs/windows-hand-test` and add:
 
 - `docs/hand-tests/2026-11-windows.md` with the machine details from section 0 and one section per
-  section above: commands, results, counts, the compare-mft gap analysis, the measurement table and
-  the panel checklist. Mark every item pass, fail or blocked, with the reason.
+  section above: commands, results, counts, the compare-mft gap analysis, the measurement table,
+  the panel checklist and the schedule checklist. Mark every item pass, fail or blocked, with the reason.
 - A line in `WORKSTACK.md` under `## Verification`, and updates to the open threads' `Next` and
   `Blockers` lines in the 6-line handoff format.
 - `LEARNINGS.md`: a structured SIM entry for each unexpected failure or workaround, or the note
   `no new SIM incident`.
-- `docs/measurements.md`: a new dated Windows section with the section 6 numbers.
+- `docs/measurements.md`: a new dated Windows section with the section 6 numbers and the
+  section 8 panel times.
 
 Commit, push the branch, open a draft PR titled "docs: Windows hand test of 0.2.0-exp.1", and give
 Maria a short summary: what passed, what failed, and what needs a decision. Do not merge it.
