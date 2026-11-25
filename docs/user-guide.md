@@ -33,6 +33,7 @@ resolved paths.
 | `diff` | `arkos diff 2 3 --top 20 --min-size 1048576` |
 | `alerts` | `arkos alerts` or `arkos alerts --from 2 --to 3 --min-bytes 536870912` |
 | `tree` | `arkos tree --snapshot 3 --out report.html --depth 4` |
+| `schedule` | `arkos schedule install --volume C: --every weekly --day sat` |
 | `prune` | `arkos prune --keep 4 --dry-run` then `arkos prune --keep 4 --yes` |
 | `status` | `arkos status --probe` |
 | `db` | `arkos db info` |
@@ -85,6 +86,44 @@ did not exist in the earlier snapshot shows `new` instead of a percent.
 `arkos scan` prints one `growth:` line after a scan when the new snapshot has alerts against the
 one before it, and the panel's Stats tab lists them under "Growth since #N". Alerts never change
 or delete anything.
+
+## Scheduled quiet snapshots
+
+`arkos schedule install --volume C:` registers one Windows Task Scheduler task, `\mariyaholic\Arkos
+quiet snapshot`, for your user. Nothing is scheduled until you run it. Options:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--path` | whole volume | scan only this folder of the volume |
+| `--every` | `daily` | `daily` or `weekly` |
+| `--day` | `sun` | weekday for `--every weekly` (`mon` to `sun`) |
+| `--at` | `03:00` | local time; the task starts at the first idle moment after it |
+| `--keep` | `snapshots_keep` | complete snapshots to keep for this volume and root |
+
+The task stays out of the way:
+
+- It runs unelevated and always uses the walk, so it never shows a UAC prompt.
+- Task Scheduler starts it only on AC power and only after 5 minutes without keyboard or mouse
+  input. A missed start (the PC was off or asleep) runs at the next idle moment.
+- Before it scans, Arkos checks again and skips the run on battery or while a fullscreen game,
+  video or presentation holds the screen. It repeats the check every 10 seconds during the scan
+  and stops the scan if either starts. A stopped scan leaves no snapshot; the next open marks it
+  `abandoned`.
+- The scan runs in Windows background mode, which lowers its disk and memory priority.
+- After the scan it deletes snapshots of the same volume and root beyond `--keep`, as
+  `arkos prune --keep N --yes` would. It never runs `VACUUM`.
+
+Scheduled snapshots carry the label `scheduled`. The task's growth alerts go to the log and to
+the panel's Stats tab; it shows no notifications.
+
+`arkos schedule status` shows the saved plan, whether the task is registered and how the last run
+ended (`Scanned`, `Skipped` with the reason, `Stopped`, or `Failed`). `arkos schedule run` takes
+one quiet snapshot now, the same way the task does. `arkos schedule remove` deletes the task and
+keeps the snapshots; uninstalling Arkos deletes it too.
+
+The task records the data folder in use when you install it (`ARKOS_HOME` included), so it writes
+to the same ledger later. On Linux and macOS there is no install verb: run
+`arkos schedule run --volume /home` from cron or a systemd timer.
 
 ## Treemap colours
 

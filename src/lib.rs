@@ -19,6 +19,7 @@ pub mod probe;
 pub mod progress;
 pub mod rollup;
 pub mod scan;
+pub mod schedule;
 pub mod search;
 pub mod stats;
 pub mod top;
