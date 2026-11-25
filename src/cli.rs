@@ -1,5 +1,6 @@
 //! CLI parser and command dispatcher for `arkos`.
 
+use crate::alerts;
 use crate::config::Config;
 use crate::db::{self, map_db_err};
 use crate::diff::diff_snapshots;
@@ -12,6 +13,7 @@ use crate::paths::{PathEnvironment, Paths};
 use crate::probe::{build_probe_doc, running_scans, status_probe_exit_with_locks};
 use crate::progress::Reporter;
 use crate::scan::{run_scan_with_progress, ScanMode};
+use crate::schedule;
 use crate::search::{search_snapshot, SearchOptions};
 use crate::stats::query_stats;
 use crate::top::{query_top_filtered, TopBy};
@@ -36,6 +38,50 @@ use std::path::PathBuf;
 struct Cli {
     #[command(subcommand)]
     command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum ScheduleAction {
+    /// Register a Windows Task Scheduler task that takes one quiet snapshot daily or weekly.
+    Install {
+        /// Drive letter or folder to scan.
+        #[arg(long)]
+        volume: String,
+        /// Limit the scan to a subfolder of the volume.
+        #[arg(long)]
+        path: Option<PathBuf>,
+        #[arg(long, value_enum, default_value_t = schedule::Every::Daily)]
+        every: schedule::Every,
+        /// Day of the week for --every weekly.
+        #[arg(long, value_enum, default_value_t = schedule::Weekday::Sun)]
+        day: schedule::Weekday,
+        /// Local time of day, 24-hour (the task waits for the machine to be idle after it).
+        #[arg(long, default_value = "03:00")]
+        at: String,
+        /// Complete snapshots to keep for this volume and root (default: snapshots_keep).
+        #[arg(long)]
+        keep: Option<u32>,
+    },
+    /// Delete the task. Snapshots it took stay.
+    Remove,
+    /// Show the installed plan, whether the task is registered, and the last run.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Take one quiet snapshot now: skip on battery or during a fullscreen game, scan in
+    /// background mode, stop if either starts, then prune to --keep. The task runs this.
+    Run {
+        #[arg(long)]
+        volume: String,
+        #[arg(long)]
+        path: Option<PathBuf>,
+        #[arg(long)]
+        keep: Option<u32>,
+        /// Data folder to use, as recorded by `schedule install`.
+        #[arg(long)]
+        home: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -77,6 +123,31 @@ enum Command {
         top: usize,
         #[arg(long)]
         out: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Folders that grew past the alert thresholds between two snapshots of the same root.
+    ///
+    /// Without --from and --to it compares the two newest completed snapshots of the volume and
+    /// root of the newest scan (or of --volume and --root).
+    Alerts {
+        #[arg(long)]
+        volume: Option<String>,
+        /// The scan root exactly as `arkos list` shows it.
+        #[arg(long)]
+        root: Option<String>,
+        #[arg(long, requires = "to")]
+        from: Option<i64>,
+        #[arg(long, requires = "from")]
+        to: Option<i64>,
+        /// Minimum growth in bytes (default: `alert_min_bytes` in arkos.toml, 1 GiB).
+        #[arg(long)]
+        min_bytes: Option<i64>,
+        /// Minimum growth as a percent of the earlier size (default: `alert_min_percent`, 20).
+        #[arg(long)]
+        min_percent: Option<u32>,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
         #[arg(long)]
         json: bool,
     },
@@ -148,6 +219,11 @@ enum Command {
         #[arg(long, default_value_t = 4)]
         depth: i32,
     },
+    /// Install, remove or inspect the scheduled quiet snapshot, or run it once now.
+    Schedule {
+        #[command(subcommand)]
+        action: ScheduleAction,
+    },
     /// Open the desktop panel.
     Panel {
         /// Override the saved theme for this session (dark or light).
@@ -162,6 +238,10 @@ enum Command {
         /// Open the treemap, search, stats, or settings tab.
         #[arg(long, visible_alias = "view")]
         tab: Option<String>,
+        /// Colour the treemap by depth, age, or a file type (video, images, audio, archives,
+        /// documents, code, programs, other).
+        #[arg(long, value_name = "MODE")]
+        color: Option<String>,
         /// Save the rendered panel as a PNG and close.
         #[arg(long, value_name = "PNG")]
         screenshot: Option<PathBuf>,
@@ -277,7 +357,16 @@ fn try_run() -> Result<Exit> {
         return Ok(Exit::Ok);
     }
 
-    let env = PathEnvironment::capture();
+    let mut env = PathEnvironment::capture();
+    if let Command::Schedule {
+        action: ScheduleAction::Run {
+            home: Some(home), ..
+        },
+    } = &cli.command
+    {
+        env.vars
+            .insert("ARKOS_HOME".to_owned(), home.clone().into_os_string());
+    }
     let paths = Paths::resolve(&env)?;
     // Keep the pins until the run ends; an elevated run refuses a redirected data directory.
     let pinned = elevated::enter(&paths, &elevated::data_chain(&paths, &env))?;
@@ -290,6 +379,7 @@ fn try_run() -> Result<Exit> {
         preset,
         snapshot,
         tab,
+        color,
         screenshot,
     } = cli.command
     {
@@ -307,6 +397,12 @@ fn try_run() -> Result<Exit> {
                 tab: tab
                     .as_deref()
                     .map(|value| Tab::from_str(value, true))
+                    .transpose()
+                    .map_err(Error::Cli)?
+                    .unwrap_or_default(),
+                map_color: color
+                    .as_deref()
+                    .map(crate::heat::MapColor::parse)
                     .transpose()
                     .map_err(Error::Cli)?
                     .unwrap_or_default(),
@@ -393,9 +489,13 @@ fn try_run() -> Result<Exit> {
                     println!("warning: {w}");
                 }
                 println!("note: {}", crate::fmt::SIZE_NOTE);
+                if let Some(line) = growth_note(&conn, &config, &report.volume, &report.root) {
+                    println!("{line}");
+                }
             }
             Ok(Exit::Ok)
         }
+        Command::Schedule { action } => schedule_command(action, &paths, &config, &logger, harden),
         Command::List {
             volume,
             limit,
@@ -484,6 +584,72 @@ fn try_run() -> Result<Exit> {
                         format_delta(f.delta_bytes),
                         f.path
                     );
+                }
+            }
+            Ok(Exit::Ok)
+        }
+        Command::Alerts {
+            volume,
+            root,
+            from,
+            to,
+            min_bytes,
+            min_percent,
+            limit,
+            json,
+        } => {
+            let conn = require_ledger(&paths, &config)?;
+            let volume = volume.as_deref().map(volume_key).transpose()?;
+            let pair = match (from, to) {
+                (Some(a), Some(b)) => Some((a, b)),
+                _ => alerts::latest_pair(&conn, volume.as_deref(), root.as_deref())?,
+            };
+            let Some((a, b)) = pair else {
+                return Err(Error::Input(
+                    "growth alerts need two completed snapshots of the same volume and root".into(),
+                ));
+            };
+            let report = alerts::growth_alerts(
+                &conn,
+                a,
+                b,
+                alerts::AlertOptions {
+                    min_bytes: min_bytes.unwrap_or(config.alert_min_bytes),
+                    min_percent: min_percent.unwrap_or(config.alert_min_percent),
+                    limit,
+                },
+            )?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).map_err(|e| Error::Cli(e.to_string()))?
+                );
+            } else {
+                println!(
+                    "growth #{} -> #{} ({} {}), at least {} and {}%",
+                    report.snapshot_a,
+                    report.snapshot_b,
+                    report.volume,
+                    report.root,
+                    format_size(report.min_bytes),
+                    report.min_percent
+                );
+                if report.alerts.is_empty() {
+                    println!("no folder grew past the thresholds");
+                }
+                for alert in &report.alerts {
+                    let pct = alert
+                        .percent
+                        .map_or_else(|| "new".to_owned(), |p| format!("+{p:.0}%"));
+                    println!(
+                        "{:>11} {:>7}  {}",
+                        format_delta(alert.delta_bytes),
+                        pct,
+                        alert.path
+                    );
+                }
+                if report.more > 0 {
+                    println!("... {} more (raise --limit)", report.more);
                 }
             }
             Ok(Exit::Ok)
@@ -993,4 +1159,297 @@ fn list_snapshots(
         out.push(r.map_err(map_db_err)?);
     }
     Ok(out)
+}
+
+/// One line for `scan`'s text output when the new snapshot shows growth alerts against the one
+/// before it. Any error leaves the line out: the scan itself has already succeeded.
+fn growth_note(
+    conn: &rusqlite::Connection,
+    config: &Config,
+    volume: &str,
+    root: &str,
+) -> Option<String> {
+    let (a, count, top) = growth_summary(conn, config, volume, root)?;
+    Some(format!(
+        "growth: {count} folder(s) grew past the alert thresholds since #{a}, largest {} at {} (arkos alerts)",
+        format_delta(top.delta_bytes),
+        top.path
+    ))
+}
+
+/// The earlier snapshot, the number of alerts and the largest alert for the newest pair.
+fn growth_summary(
+    conn: &rusqlite::Connection,
+    config: &Config,
+    volume: &str,
+    root: &str,
+) -> Option<(i64, usize, alerts::GrowthAlert)> {
+    let (a, b) = alerts::latest_pair(conn, Some(volume), Some(root)).ok()??;
+    let report = alerts::growth_alerts(
+        conn,
+        a,
+        b,
+        alerts::AlertOptions {
+            min_bytes: config.alert_min_bytes,
+            min_percent: config.alert_min_percent,
+            limit: 1,
+        },
+    )
+    .ok()?;
+    let count = report.alerts.len() + report.more;
+    let top = report.alerts.into_iter().next()?;
+    Some((a, count, top))
+}
+
+fn check_keep(keep: u32) -> Result<u32> {
+    if (1..=12).contains(&keep) {
+        Ok(keep)
+    } else {
+        Err(Error::Cli("--keep must be between 1 and 12".into()))
+    }
+}
+
+fn schedule_command(
+    action: ScheduleAction,
+    paths: &Paths,
+    config: &Config,
+    logger: &Logger,
+    harden: bool,
+) -> Result<Exit> {
+    use schedule::{Outcome, Plan, RunRecord, State};
+    match action {
+        ScheduleAction::Install {
+            volume,
+            path,
+            every,
+            day,
+            at,
+            keep,
+        } => {
+            let volume = volume_key(&volume)?;
+            let plan = Plan {
+                volume,
+                path: path.map(|p| p.to_string_lossy().into_owned()),
+                every,
+                day,
+                at: schedule::parse_time(&at)?,
+                keep: check_keep(keep.unwrap_or(config.snapshots_keep))?,
+                home: paths.home.clone(),
+                exe: std::env::current_exe().map_err(|source| Error::Io {
+                    context: "find the arkos executable",
+                    source,
+                })?,
+            };
+            schedule::install(&plan)?;
+            let mut state = State::load(&paths.home);
+            state.plan = Some(plan.clone());
+            state.save(&paths.home)?;
+            logger.event("schedule", &format!("installed {}", schedule::TASK_NAME));
+            let when = match plan.every {
+                schedule::Every::Daily => format!("daily after {}", plan.at),
+                schedule::Every::Weekly => format!("weekly on {:?} after {}", plan.day, plan.at),
+            };
+            println!(
+                "installed task {} : {when}, once the machine has been idle {} minutes, on AC power",
+                schedule::TASK_NAME,
+                schedule::IDLE_MINUTES
+            );
+            println!(
+                "it scans {} with the walk, unelevated, and keeps the newest {} snapshot(s)",
+                plan.path.as_deref().unwrap_or(&plan.volume),
+                plan.keep
+            );
+            Ok(Exit::Ok)
+        }
+        ScheduleAction::Remove => {
+            let removed = schedule::remove()?;
+            let mut state = State::load(&paths.home);
+            let had_plan = state.plan.take().is_some();
+            state.save(&paths.home)?;
+            if removed {
+                logger.event("schedule", &format!("removed {}", schedule::TASK_NAME));
+                println!("removed task {}; its snapshots stay", schedule::TASK_NAME);
+            } else if had_plan {
+                println!("no task was registered; cleared the saved plan");
+            } else {
+                println!("no scheduled snapshot is installed");
+            }
+            Ok(Exit::Ok)
+        }
+        ScheduleAction::Status { json } => {
+            let state = State::load(&paths.home);
+            let registered = schedule::task_exists()?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "task": schedule::TASK_NAME,
+                        "registered": registered,
+                        "plan": state.plan,
+                        "last_run": state.last_run,
+                    })
+                );
+                return Ok(Exit::Ok);
+            }
+            match registered {
+                Some(true) => println!("task {} is registered", schedule::TASK_NAME),
+                Some(false) => println!("task {} is not registered", schedule::TASK_NAME),
+                None => println!("no Task Scheduler on this system"),
+            }
+            match &state.plan {
+                Some(plan) => println!(
+                    "plan: {} {:?} at {}{}, keep {}",
+                    plan.path.as_deref().unwrap_or(&plan.volume),
+                    plan.every,
+                    plan.at,
+                    if plan.every == schedule::Every::Weekly {
+                        format!(" on {:?}", plan.day)
+                    } else {
+                        String::new()
+                    },
+                    plan.keep
+                ),
+                None => println!("plan: none"),
+            }
+            match &state.last_run {
+                Some(run) => println!(
+                    "last run: {:?} at {}{}{}{}",
+                    run.outcome,
+                    run.at,
+                    run.reason
+                        .as_deref()
+                        .map(|r| format!(" ({r})"))
+                        .unwrap_or_default(),
+                    run.snapshot
+                        .map(|id| format!(", snapshot #{id}"))
+                        .unwrap_or_default(),
+                    run.alerts
+                        .filter(|n| *n > 0)
+                        .map(|n| format!(", {n} growth alert(s)"))
+                        .unwrap_or_default()
+                ),
+                None => println!("last run: never"),
+            }
+            Ok(Exit::Ok)
+        }
+        ScheduleAction::Run {
+            volume,
+            path,
+            keep,
+            home: _,
+        } => {
+            let keep = check_keep(keep.unwrap_or(config.snapshots_keep))?;
+            let record = |outcome, reason: Option<String>| RunRecord {
+                at: crate::fmt::unix_now(),
+                outcome,
+                reason,
+                snapshot: None,
+                alerts: None,
+                pruned: None,
+            };
+            let save = |run: RunRecord| {
+                let mut state = State::load(&paths.home);
+                state.last_run = Some(run);
+                state.save(&paths.home)
+            };
+
+            let (power, screen) = schedule::probe();
+            if let Some(reason) = schedule::quiet_reason(power, screen) {
+                logger.event("schedule", &format!("skipped: {reason}"));
+                save(record(Outcome::Skipped, Some(reason.to_owned())))?;
+                println!("skipped: {reason}");
+                return Ok(Exit::Ok);
+            }
+            let background = schedule::enter_background_mode();
+            logger.event(
+                "schedule",
+                &format!(
+                    "scan start, background mode {}",
+                    if background { "on" } else { "off" }
+                ),
+            );
+
+            // Stop the scan if the machine goes on battery or a fullscreen game starts. The
+            // process exits; its `running` row is marked abandoned on the next open.
+            let done = std::sync::Arc::new(std::sync::Mutex::new(false));
+            let watch_done = done.clone();
+            let watch_home = paths.home.clone();
+            let watch_logs = paths.logs.clone();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_secs(schedule::WATCH_SECONDS));
+                let (power, screen) = schedule::probe();
+                let Some(reason) = schedule::quiet_reason(power, screen) else {
+                    continue;
+                };
+                let finished = watch_done.lock().unwrap_or_else(|e| e.into_inner());
+                if *finished {
+                    return;
+                }
+                Logger::new(&watch_logs).event("schedule", &format!("stopped: {reason}"));
+                let mut state = State::load(&watch_home);
+                state.last_run = Some(RunRecord {
+                    at: crate::fmt::unix_now(),
+                    outcome: Outcome::Stopped,
+                    reason: Some(reason.to_owned()),
+                    snapshot: None,
+                    alerts: None,
+                    pruned: None,
+                });
+                let _ = state.save(&watch_home);
+                eprintln!("stopped: {reason}");
+                std::process::exit(Exit::Busy.code());
+            });
+
+            let mut conn =
+                db::open_and_migrate_with(&paths.db, &paths.locks, config.busy_timeout_ms, harden)?;
+            let scan = run_scan_with_progress(
+                &mut conn,
+                paths,
+                config,
+                logger,
+                &volume,
+                path.as_deref(),
+                Some("scheduled"),
+                ScanMode::Walk,
+                &[],
+                &mut Reporter::off(),
+            );
+            *done.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            let report = match scan {
+                Ok(report) => report,
+                Err(err) => {
+                    logger.event("schedule", &format!("failed: {err}"));
+                    save(record(Outcome::Failed, Some(err.to_string())))?;
+                    return Err(err);
+                }
+            };
+            let alerts = growth_summary(&conn, config, &report.volume, &report.root);
+            if let Some((a, count, top)) = &alerts {
+                logger.event(
+                    "schedule",
+                    &format!(
+                        "growth: {count} folder(s) since #{a}, largest {} at {}",
+                        format_delta(top.delta_bytes),
+                        top.path
+                    ),
+                );
+            }
+            let pruned = db::retention::prune_completed(&conn, Some(&report.volume), keep)?;
+            let mut run = record(Outcome::Scanned, None);
+            run.snapshot = Some(report.snapshot_id);
+            run.alerts = Some(alerts.as_ref().map_or(0, |(_, count, _)| *count));
+            run.pruned = Some(pruned);
+            save(run)?;
+            println!(
+                "snapshot={} files={} size={} pruned={pruned}",
+                report.snapshot_id,
+                report.files,
+                format_size(report.bytes.min(i64::MAX as u64) as i64)
+            );
+            if let Some(line) = growth_note(&conn, config, &report.volume, &report.root) {
+                println!("{line}");
+            }
+            Ok(Exit::Ok)
+        }
+    }
 }

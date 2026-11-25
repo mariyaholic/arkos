@@ -39,7 +39,7 @@ impl Logger {
             .append(true)
             .open(&self.path)?;
         let line = serde_json::json!({
-            "at": chrono::Utc::now().timestamp(),
+            "at": crate::fmt::unix_now(),
             "kind": kind,
             "message": message,
         });

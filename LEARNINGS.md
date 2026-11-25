@@ -13,3 +13,22 @@ New entries follow the Structured Incident Memory schema (`arXiv:2611.18856v1`):
 - **Rationale:** eframe 0.33.3 is the newest release whose minimum Rust (1.88) fits the crate's `rust-version` of 1.89, and it drops quick-xml 0.30. An optional Linux-only `winit` entry with `wayland-dlopen` moves the libwayland lookup to run time, so a panel build needs no Wayland development files.
 - **Predicted vs observed:** predicted a version bump plus egui API fixes. Observed four API renames, the `wayland-sys` build failure, and a panic at panel start under Xvfb because `libxkbcommon-x11.so` was missing. That library is a run-time need that 0.31 already had, and installing `libxkbcommon-x11-0` cleared it.
 - **Provenance:** `cargo audit` after merging main into mariyaholic/arkos#3; fixed in mariyaholic/arkos#10 (`ca30ba0`); `cargo tree -e features -i winit` traced the Wayland feature.
+
+## 2026-11-25: the shared ledger's user_version locked Arkos out after DupliCut migrated
+
+- **Area:** data
+- **Problem cluster:** one schema version counter shared by several writers
+- **Root cause:** `PRAGMA user_version` is one counter for `shimatsu.sqlite`, and each member wrote its own migration number into it. Arkos refused any version above its own (1), so DupliCut's 0002 locked Arkos out; DupliCut's 0002 on a new file also set version 2 before any Arkos table existed.
+- **Rationale:** read the counter as "highest suite migration applied", accept the numbers the spec 4.2 table assigns to other members (up to 4), and find each member's own tables by name instead of by version. The version is never lowered.
+- **Predicted vs observed:** the owner's migration-number question looked like a naming choice for a future migration. Reading DupliCut's `src/db/mod.rs` showed the counter already broke Arkos today, before any new migration.
+- **Provenance:** `tests/suite_ledger.rs`; `duplicut/src/db/mod.rs` (`KNOWN_MAX_VERSION = 2`); measure.ps1's MFT row also lacked `--experimental` since H1.1 Q4 and could never run.
+
+## 2026-11-25: a scheduled console task cannot both stay hidden and see the user's fullscreen game
+
+- **Area:** cli
+- **Problem cluster:** background jobs on Windows; quiet checks that depend on the user's session
+- **Root cause:** a Task Scheduler task that runs a console program in the user's session opens a console window, and a task that runs in session 0 (S4U, "whether the user is logged on or not") cannot see the user's screen, so `SHQueryUserNotificationState` cannot tell a fullscreen game from an idle desktop there.
+- **Rationale:** run the task in the user's session (`InteractiveToken`, `LeastPrivilege`) and start `arkos.exe` through `conhost.exe --headless`, which gives it a console with no window. Status reads `schedule.json` instead of parsing `schtasks` output, which Windows localises. A scan stopped mid-run exits with code 6 and relies on the abandoned-row sweep for cleanup, so the scan code needs no cancel path.
+- **Predicted vs observed:** predicted one `schtasks /Create /SC DAILY` line. Observed that the window, the session and the battery and idle conditions all need the task XML, which `schtasks /Create` only accepts as a file (written as UTF-16 with a BOM). Nothing here has run on real Windows yet; hand-test section 9 checks it.
+- **Provenance:** `src/schedule.rs` (`task_xml`), `tests/schedule.rs`; spec section 8 H2 and the H3 kill ("no scan during a game, no scan on battery").
+

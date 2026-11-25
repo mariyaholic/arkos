@@ -100,12 +100,13 @@ try {
     $info = (Measure-Run $bin @('db', 'info', '--json')).Out | ConvertFrom-Json
     $binBytes = (Get-Item $bin).Length
 
-    # MFT row: only on an elevated token and an NTFS volume root; the walk rows above cover the rest.
+    # MFT row: only on an elevated token with ARKOS_MFT_VOLUME set to an NTFS volume root (for
+    # example V:); the reader is experimental. The walk rows above cover the rest.
     $mft = 'not measured (needs an elevated prompt and a volume root)'
     $elevated = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
         [Security.Principal.WindowsBuiltInRole]::Administrator)
     if ($elevated -and $env:ARKOS_MFT_VOLUME) {
-        $mftRuns = 1..3 | ForEach-Object { (Measure-Run $bin @('scan', '--volume', $env:ARKOS_MFT_VOLUME, '--mode', 'mft')).Ms }
+        $mftRuns = 1..3 | ForEach-Object { (Measure-Run $bin @('scan', '--volume', $env:ARKOS_MFT_VOLUME, '--mode', 'mft', '--experimental')).Ms }
         $mft = "$([int](Get-Median $mftRuns)) ms   (gate < 10000 at 1M files)"
     }
 

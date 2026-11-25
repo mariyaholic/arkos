@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.0"
+  #define MyAppVersion "0.2.0-exp.1"
 #endif
 #ifndef ArkosExePath
   #define ArkosExePath "..\target\release\arkos.exe"
@@ -40,6 +40,10 @@ Name: "dailyupdate"; Description: "Check for Arkos updates daily"; Flags: unchec
 
 [Run]
 Filename: "{app}\arkos.exe"; Parameters: "update --set-policy daily"; Tasks: dailyupdate; Check: MaySetDailyPolicy; Flags: runhidden runasoriginaluser waituntilterminated
+
+[UninstallRun]
+; Remove the scheduled quiet snapshot (arkos schedule install). Harmless when none exists.
+Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN ""\mariyaholic\Arkos quiet snapshot"" /F"; Flags: runhidden; RunOnceId: "RemoveArkosQuietSnapshot"
 
 [Code]
 const
@@ -222,8 +226,8 @@ begin
     if UninstallSilent then
       Purge := PurgeLedger
     else begin
-      Prompt := 'Remove Arkos settings, logs, update state, and locks from ' + DataDir + '?' + #13#10#13#10 +
-        'This removes arkos.toml, logs, update-state.json, and locks.' + #13#10;
+      Prompt := 'Remove Arkos settings, logs, update and schedule state, and locks from ' + DataDir + '?' + #13#10#13#10 +
+        'This removes arkos.toml, logs, update-state.json, schedule.json, and locks.' + #13#10;
       if PurgeLedger then
         Prompt := Prompt + '/PURGE=1 also deletes shimatsu.sqlite, the snapshot ledger shared with DupliCut.'
       else
@@ -237,6 +241,8 @@ begin
       Log('Could not remove Arkos settings.');
     if FileExists(DataDir + '\update-state.json') and not DeleteFile(DataDir + '\update-state.json') then
       Log('Could not remove Arkos update state.');
+    if FileExists(DataDir + '\schedule.json') and not DeleteFile(DataDir + '\schedule.json') then
+      Log('Could not remove Arkos schedule state.');
     if DirExists(DataDir + '\logs') and not DelTree(DataDir + '\logs', True, True, True) then
       Log('Could not remove Arkos logs.');
     if DirExists(DataDir + '\locks') and not DelTree(DataDir + '\locks', True, True, True) then

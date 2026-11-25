@@ -135,7 +135,7 @@ fn lock_wait_times_out_as_6_and_a_dead_running_row_is_abandoned_by_the_next_scan
         params![
             vol_key,
             tree.to_string_lossy().as_ref(),
-            chrono::Utc::now().timestamp()
+            arkos::fmt::unix_now()
         ],
     )
     .unwrap();
@@ -287,7 +287,7 @@ fn diff_detects_grow_shrink_new_deleted_and_refuses_failed() {
         .any(|x| x.path.ends_with("added") && x.kind == ChangeKind::Added && x.delta_bytes == 30));
 
     // Interrupted / stale scan marked abandoned on next open and refused on diff with exit 3.
-    let stale_at = chrono::Utc::now().timestamp() - (25 * 3600);
+    let stale_at = arkos::fmt::unix_now() - (25 * 3600);
     conn.execute(
         "INSERT INTO arkos_snapshots(volume, root, mode, elevated, state, started_at)
          VALUES(?1, ?2, 'walk', 0, 'running', ?3)",

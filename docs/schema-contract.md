@@ -6,9 +6,12 @@ list, so a change fails there before it reaches a consumer.
 
 ## What a reader checks
 
-1. Read `PRAGMA user_version`. Refuse the ledger when it is below 1, because the Arkos tables do
-   not exist yet. A higher value is fine for reading: later migrations add tables and leave these
-   alone.
+1. Read `PRAGMA user_version`. It is one counter for the whole ledger and holds the highest
+   migration any member has applied (spec section 4.2), so a value of 2 or more does not mean the
+   Arkos tables exist: DupliCut's 0002 can run first on a new file. Check for `arkos_snapshots` in
+   `sqlite_master` and treat its absence as "no snapshots yet". A value above the highest number
+   the reader knows from the suite table is refused, as spec rule 2 says. Arkos itself accepts up
+   to 4 and creates its tables on a ledger another member started, without lowering the version.
 2. Read only snapshots with `state = 'complete'`. `running` rows are in progress, and `failed` and
    `abandoned` rows hold no usable data.
 3. Join directories and files by `(snapshot_id, path)` as in spec section 4.2. Do not carry

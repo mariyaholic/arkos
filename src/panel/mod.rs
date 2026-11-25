@@ -4,10 +4,12 @@ pub mod icon;
 pub mod navbar;
 pub mod theme;
 
+use crate::alerts::{growth_alerts, previous_of, AlertOptions, AlertReport};
 use crate::config::{Config, PanelTheme, WindowPreset};
 use crate::db::{map_db_err, open_read, read_tx};
 use crate::exit::{Error, Result};
-use crate::fmt::{format_size, SIZE_NOTE};
+use crate::fmt::{format_delta, format_size, SIZE_NOTE};
+use crate::heat::{heat_map, HeatMap, MapColor, TileHeat, TypeGroup};
 use crate::paths::Paths;
 use crate::search::{search_snapshot, SearchHit, SearchOptions};
 use crate::stats::{query_stats, SnapshotStats};
@@ -15,8 +17,9 @@ use crate::top::require_complete_snapshot;
 use crate::treemap::{self, DirRow};
 use crate::update::{available_update, SemVer, UpdateState};
 use eframe::egui::{
-    self, vec2, Align2, CursorIcon, FontId, Frame, Key, PointerButton, Rect, ResizeDirection,
-    Sense, Stroke, StrokeKind, TextStyle, TextWrapMode, Ui, ViewportCommand, WidgetText,
+    self, vec2, Align2, Color32, CursorIcon, FontId, Frame, Key, PointerButton, Rect,
+    ResizeDirection, Sense, Stroke, StrokeKind, TextStyle, TextWrapMode, Ui, ViewportCommand,
+    WidgetText,
 };
 use navbar::{NavbarLayout, NavbarState, Tab};
 use rusqlite::{params, Connection};
@@ -32,6 +35,11 @@ use theme::Palette;
 const TITLE: &str = "Arkos";
 const MAP_DEPTH: i32 = 4;
 const MAP_DIR_LIMIT: usize = 2048;
+/// The treemap's folders: the largest first, at most `?3`, never a file row. Parameters are the
+/// snapshot id, the deepest level shown and the row limit.
+pub const MAP_QUERY: &str = "SELECT id, parent_id, path, name, depth, bytes FROM arkos_dirs
+     WHERE snapshot_id = ?1 AND depth <= ?2 AND bytes > 0
+     ORDER BY bytes DESC, depth ASC, id ASC LIMIT ?3";
 const SEARCH_LIMIT: usize = 200;
 const SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -41,6 +49,7 @@ pub struct Options {
     pub preset: Option<WindowPreset>,
     pub snapshot: Option<i64>,
     pub tab: Tab,
+    pub map_color: MapColor,
     pub screenshot: Option<PathBuf>,
 }
 
@@ -109,7 +118,10 @@ pub struct Panel {
     snapshots: Result<Vec<Snapshot>>,
     selected: Option<i64>,
     map: Option<Result<Option<MapData>>>,
-    stats: Option<Result<SnapshotStats>>,
+    map_color: MapColor,
+    /// Heat for the current map; loaded the first time a heat colour is picked.
+    heat: Option<Result<HeatMap>>,
+    stats: Option<Result<(SnapshotStats, Option<AlertReport>)>>,
     search: Search,
     preference_error: Option<Error>,
     update_state: Result<UpdateState>,
@@ -165,6 +177,8 @@ impl Panel {
             snapshots,
             selected,
             map: None,
+            map_color: options.map_color,
+            heat: None,
             stats: None,
             search: Search::default(),
             preference_error: None,
@@ -266,6 +280,7 @@ impl Panel {
         if refresh || selected != self.selected {
             self.selected = selected;
             self.map = None;
+            self.heat = None;
             self.stats = None;
             self.search.hits = None;
         }
@@ -298,19 +313,79 @@ impl Panel {
             ui.add_space(12.0);
         }
 
+        self.map_color_picker(ui, colors);
+        ui.add_space(8.0);
+
         let result = self.map.get_or_insert_with(|| {
             with_snapshot(&self.paths, &self.config, id, |conn| load_map(conn, id))
         });
         match result {
             Ok(Some(map)) => {
+                let color = self.map_color;
+                let heat = if color.needs_heat() {
+                    let heat = self.heat.get_or_insert_with(|| {
+                        let mapped: Vec<_> =
+                            map.rows.iter().map(|row| (row.id, row.parent_id)).collect();
+                        with_snapshot(&self.paths, &self.config, id, |conn| {
+                            heat_map(conn, id, &mapped)
+                        })
+                    });
+                    match heat {
+                        Ok(heat) => Some(&*heat),
+                        Err(error) => {
+                            show_error(ui, colors, error);
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                };
+                let style = MapStyle { color, heat };
                 let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
-                map.paint(ui, colors, rect, map.root);
+                map.paint(ui, colors, &style, rect, map.root);
             }
             Ok(None) => {
                 ui.colored_label(colors.muted, "This snapshot has no data to map.");
             }
             Err(error) => show_error(ui, colors, error),
         }
+    }
+
+    fn map_color_picker(&mut self, ui: &mut Ui, colors: &Palette) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Colour");
+            let current = self.map_color;
+            egui::ComboBox::from_id_salt("map-color")
+                .selected_text(current.label())
+                .show_ui(ui, |ui| {
+                    let choices = [MapColor::Depth, MapColor::Age]
+                        .into_iter()
+                        .chain(TypeGroup::ALL.into_iter().map(MapColor::Type));
+                    for choice in choices {
+                        let label = match choice {
+                            MapColor::Type(group) => format!("Type: {}", group.label()),
+                            other => other.label().to_owned(),
+                        };
+                        ui.selectable_value(&mut self.map_color, choice, label);
+                    }
+                });
+            match self.map_color {
+                MapColor::Depth => {
+                    ui.colored_label(colors.muted, "Shades alternate by folder depth.");
+                }
+                MapColor::Age => {
+                    heat_legend(ui, colors, "3 years or older", "changed today");
+                    ui.colored_label(colors.muted, "Byte-weighted age of the files.");
+                }
+                MapColor::Type(group) => {
+                    heat_legend(ui, colors, "none", "all");
+                    ui.colored_label(
+                        colors.muted,
+                        format!("Share of each tile's bytes in {}.", group.label()),
+                    );
+                }
+            }
+        });
     }
 
     fn search(&mut self, ui: &mut Ui, colors: &Palette, id: i64) {
@@ -421,16 +496,68 @@ impl Panel {
     }
 
     fn stats(&mut self, ui: &mut Ui, colors: &Palette, id: i64) {
+        let config = &self.config;
         let stats = self.stats.get_or_insert_with(|| {
-            with_snapshot(&self.paths, &self.config, id, |conn| {
-                query_stats(conn, id, 15)
+            with_snapshot(&self.paths, config, id, |conn| {
+                let stats = query_stats(conn, id, 15)?;
+                let growth = previous_of(conn, id)?
+                    .map(|prev| {
+                        growth_alerts(
+                            conn,
+                            prev,
+                            id,
+                            AlertOptions {
+                                min_bytes: config.alert_min_bytes,
+                                min_percent: config.alert_min_percent,
+                                limit: 10,
+                            },
+                        )
+                    })
+                    .transpose()?;
+                Ok((stats, growth))
             })
         });
-        let stats = match stats {
-            Ok(stats) => stats,
+        let (stats, growth) = match stats {
+            Ok(stats) => (&stats.0, &stats.1),
             Err(error) => return show_error(ui, colors, error),
         };
         egui::ScrollArea::vertical().show(ui, |ui| {
+            if let Some(growth) = growth {
+                ui.heading(format!("Growth since #{}", growth.snapshot_a));
+                ui.colored_label(
+                    colors.muted,
+                    format!(
+                        "Folders that grew by at least {} and {}% (alert_min_bytes and alert_min_percent in arkos.toml).",
+                        format_size(growth.min_bytes),
+                        growth.min_percent
+                    ),
+                );
+                if growth.alerts.is_empty() {
+                    ui.label("No folder grew past the thresholds.");
+                }
+                egui::Grid::new("growth-alerts").striped(true).show(ui, |ui| {
+                    for alert in &growth.alerts {
+                        ui.colored_label(colors.gold, format_delta(alert.delta_bytes));
+                        ui.label(alert.percent.map_or_else(
+                            || "new".to_owned(),
+                            |p| format!("+{p:.0}%"),
+                        ));
+                        ui.add(egui::Label::new(&alert.path).truncate())
+                            .on_hover_text(&alert.path);
+                        ui.end_row();
+                    }
+                });
+                if growth.more > 0 {
+                    ui.colored_label(
+                        colors.muted,
+                        format!(
+                            "{} more: arkos alerts --from {} --to {} --limit 200",
+                            growth.more, growth.snapshot_a, growth.snapshot_b
+                        ),
+                    );
+                }
+                ui.add_space(16.0);
+            }
             ui.heading("Extension share");
             if stats.extensions.is_empty() {
                 ui.colored_label(colors.muted, "This snapshot contains no files.");
@@ -663,13 +790,7 @@ struct MapData {
 
 fn load_map(conn: &Connection, id: i64) -> Result<Option<MapData>> {
     require_complete_snapshot(conn, id)?;
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, parent_id, path, name, depth, bytes FROM arkos_dirs
-             WHERE snapshot_id = ?1 AND depth <= ?2 AND bytes > 0
-             ORDER BY bytes DESC, depth ASC, id ASC LIMIT ?3",
-        )
-        .map_err(map_db_err)?;
+    let mut stmt = conn.prepare(MAP_QUERY).map_err(map_db_err)?;
     let mut rows = stmt
         .query_map(params![id, MAP_DEPTH, MAP_DIR_LIMIT + 1], |row| {
             Ok(DirRow {
@@ -703,8 +824,99 @@ fn load_map(conn: &Connection, id: i64) -> Result<Option<MapData>> {
     }))
 }
 
+struct MapStyle<'a> {
+    color: MapColor,
+    heat: Option<&'a HeatMap>,
+}
+
+impl MapStyle<'_> {
+    /// The fill for a tile whose files are `tile`, starting from its depth shade, and a note for
+    /// its tooltip.
+    fn fill(&self, colors: &Palette, base: Color32, tile: Option<&TileHeat>) -> (Color32, String) {
+        let Some(tile) = tile.filter(|_| self.heat.is_some()) else {
+            return (base, String::new());
+        };
+        let note = match self.color {
+            MapColor::Depth => String::new(),
+            MapColor::Age => tile
+                .mean_age_days()
+                .map(|days| format!(" · mean age {}", format_age(days)))
+                .unwrap_or_default(),
+            MapColor::Type(group) => {
+                format!(" · {} {:.0}%", group.label(), tile.share(group) * 100.0)
+            }
+        };
+        match self.color.heat(tile) {
+            Some(heat) => (heat_fill(base, colors.gold, heat), note),
+            None => (base, note),
+        }
+    }
+}
+
+const HEAT_MAX_BLEND: f64 = 0.85;
+
+fn heat_fill(base: Color32, gold: Color32, heat: f64) -> Color32 {
+    let t = (heat.clamp(0.0, 1.0) * HEAT_MAX_BLEND) as f32;
+    let mix = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round() as u8;
+    Color32::from_rgb(
+        mix(base.r(), gold.r()),
+        mix(base.g(), gold.g()),
+        mix(base.b(), gold.b()),
+    )
+}
+
+fn luminance(color: Color32) -> f32 {
+    let channel = |c: u8| f32::from(c) / 255.0;
+    0.2126 * channel(color.r()) + 0.7152 * channel(color.g()) + 0.0722 * channel(color.b())
+}
+
+/// Whichever of the text colour and the deepest background reads better on `fill`.
+fn label_color(colors: &Palette, fill: Color32) -> Color32 {
+    let on = luminance(fill);
+    if (luminance(colors.text) - on).abs() >= (luminance(colors.bg_deepest) - on).abs() {
+        colors.text
+    } else {
+        colors.bg_deepest
+    }
+}
+
+fn format_age(days: f64) -> String {
+    if days < 1.0 {
+        "under a day".to_owned()
+    } else if days < 60.0 {
+        format!("{days:.0} days")
+    } else if days < 730.0 {
+        format!("{:.0} months", days / 30.44)
+    } else {
+        format!("{:.1} years", days / 365.25)
+    }
+}
+
+fn heat_legend(ui: &mut Ui, colors: &Palette, low: &str, high: &str) {
+    ui.colored_label(colors.muted, low);
+    let (rect, _) = ui.allocate_exact_size(vec2(120.0, 14.0), Sense::hover());
+    let steps = 6;
+    let width = rect.width() / steps as f32;
+    for step in 0..steps {
+        let heat = step as f64 / (steps - 1) as f64;
+        let swatch = Rect::from_min_size(
+            rect.min + vec2(width * step as f32, 0.0),
+            vec2(width, rect.height()),
+        );
+        ui.painter()
+            .rect_filled(swatch, 0, heat_fill(colors.bg_panel, colors.gold, heat));
+    }
+    ui.painter().rect_stroke(
+        rect,
+        0,
+        Stroke::new(1.0_f32, colors.line),
+        StrokeKind::Inside,
+    );
+    ui.colored_label(colors.muted, high);
+}
+
 impl MapData {
-    fn paint(&self, ui: &Ui, colors: &Palette, area: Rect, index: usize) {
+    fn paint(&self, ui: &Ui, colors: &Palette, style: &MapStyle, area: Rect, index: usize) {
         if area.width() < 4.0 || area.height() < 4.0 {
             return;
         }
@@ -713,17 +925,22 @@ impl MapData {
         let inner = if index == self.root {
             area
         } else {
-            let fill = if dir.depth % 2 == 0 {
+            let base = if dir.depth % 2 == 0 {
                 colors.bg_panel
             } else {
                 colors.bg_panel_2
             };
+            let (fill, note) = style.fill(
+                colors,
+                base,
+                style.heat.and_then(|heat| heat.cumulative.get(&dir.id)),
+            );
             let border = if dir.depth == 1 {
                 colors.gold_dim
             } else {
                 colors.line
             };
-            let tooltip = format!("{} · {}", dir.path, format_size(dir.bytes));
+            let tooltip = format!("{} · {}{note}", dir.path, format_size(dir.bytes));
             paint_tile(ui, colors, area, fill, border, &dir.name);
             ui.interact(area, ui.id().with(dir.id), Sense::hover())
                 .on_hover_text(tooltip);
@@ -768,16 +985,25 @@ impl MapData {
             .intersect(inner)
             .shrink(1.0);
             if let Some(child) = child {
-                self.paint(ui, colors, rect, child);
+                self.paint(ui, colors, style, rect, child);
             } else if rect.width() >= 4.0 && rect.height() >= 4.0 {
                 let label = if self.truncated {
                     "Other files and folders"
                 } else {
                     "Files here"
                 };
-                paint_tile(ui, colors, rect, colors.bg_input, colors.gold_dim, label);
+                let (fill, note) = style.fill(
+                    colors,
+                    colors.bg_input,
+                    style.heat.and_then(|heat| heat.own.get(&dir.id)),
+                );
+                paint_tile(ui, colors, rect, fill, colors.gold_dim, label);
                 ui.interact(rect, ui.id().with((dir.id, "files")), Sense::hover())
-                    .on_hover_text(format!("{} · {label} · {}", dir.path, format_size(bytes)));
+                    .on_hover_text(format!(
+                        "{} · {label} · {}{note}",
+                        dir.path,
+                        format_size(bytes)
+                    ));
             }
         }
     }
@@ -805,7 +1031,7 @@ fn paint_tile(
             Align2::LEFT_TOP,
             label,
             FontId::proportional(12.0),
-            colors.text,
+            label_color(colors, fill),
         );
     }
 }

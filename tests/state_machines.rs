@@ -32,7 +32,7 @@ fn dir_key(dir: &std::path::Path) -> String {
 }
 
 fn now() -> i64 {
-    chrono::Utc::now().timestamp()
+    arkos::fmt::unix_now()
 }
 
 fn insert_snap(conn: &Connection, volume: &str, root: &str, state: &str, started_at: i64) -> i64 {

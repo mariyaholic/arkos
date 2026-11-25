@@ -49,6 +49,15 @@ pub fn join_display(dir: &str, name: &str) -> String {
     }
 }
 
+/// Seconds since the Unix epoch, the unit every timestamp column in the ledger uses. A clock set
+/// before 1970 reads as 0.
+pub fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

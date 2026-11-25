@@ -12,7 +12,7 @@ const INCREMENTAL_VACUUM_THRESHOLD_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Mark stale `running` snapshots older than 24 hours as `abandoned`.
 pub fn sweep_abandoned(conn: &Connection) -> Result<usize> {
-    let now = chrono::Utc::now().timestamp();
+    let now = crate::fmt::unix_now();
     sweep_abandoned_at(conn, now)
 }
 

@@ -77,3 +77,42 @@ Reading the numbers:
 `cargo test --release -- --ignored` runs `walk_throughput_on_100k` and `diff_100k_under_2s`. On
 this host the first fails by design of the gate (about 22,000 files/s against 150,000), and the
 second passes.
+
+## 2026-11-25, Linux, 100k files, main at `33eb44a`
+
+Same fixtures and script (`scripts/measure.sh`, seed 1) on a 4-core container VM, after the H2
+walk, diff and rollup work. Not a Windows gate run. The "bare pass" row is a single-threaded
+`find -printf '%s %T@ %y'` over the same tree, which lists and stats every entry and writes nothing.
+
+| Row | 12k dirs | 100k dirs | Gate |
+|---|---|---|---|
+| Walk files/s | 102,040 | 30,797 | at least 200,000 (fails under 150,000) |
+| Scan wall ms | 980 | 3,247 | |
+| Bare pass ms (`find` with stat) | 230 | 800 | |
+| Rollup ms | 41 | 384 | under 3,000 at 1M files |
+| Peak working set | 27.8 MB | 44.0 MB | at most 60 MB |
+| DB bytes per snapshot | 18.7 MB | 62.8 MB | at most 75 MB per 1M files |
+| Diff ms | 122 | 649 | under 2,000 at 1M files |
+| Tree ms | 50 | 240 | under 4,000 at 100k dirs |
+
+The scan takes about four times as long as the bare pass, so most of its time is in the SQLite
+writer rather than in listing. The walk is still under the floor; `docs/prompts/walk-speed-research.md`
+is the brief for the research team that takes it from here.
+
+## 2026-11-25, Linux, panel open at 1M files (H2 gate)
+
+`cargo test --release --features panel --test panel_open -- --ignored --nocapture` writes one
+completed snapshot straight into a fresh ledger (1,000,000 files in 50,000 leaf folders, 55,561
+folders, depth 4, rolled up, then `ANALYZE`), then times `Panel::new` plus the first frame of a
+1280 x 800 headless egui context. The time covers the ledger open, the snapshot list and the
+treemap query and layout; it leaves out the GPU upload, which a real window adds.
+
+| Row | Result | Gate |
+|---|---|---|
+| Open on the treemap, depth colours (median of 3) | 25 ms (23, 25, 25) | under 500 ms, kill at the gate |
+| Open on the treemap, age heat (reads every file row once) | 375 ms | none |
+| Open on the Stats tab (extension and age totals, growth alerts) | 340 ms | none |
+
+The treemap reads at most 2,049 folder rows through `arkos_dirs_bytes` and no file rows;
+`the_treemap_query_reads_folders_by_size_index_only` in the same test file pins that plan in the
+normal suite. The Windows hand test repeats the run on NTFS.

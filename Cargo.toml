@@ -1,6 +1,6 @@
 [package]
 name = "arkos"
-version = "0.1.0"
+version = "0.2.0-exp.1"
 edition = "2021"
 rust-version = "1.89"
 description = "Arkos (mh-shimatsu-001): volume snapshot scanner, directory rollup, snapshot diff, and static treemap"
@@ -14,7 +14,6 @@ ipc = []
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
-chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 eframe = { version = "0.33", optional = true, default-features = false, features = ["glow", "accesskit", "default_fonts", "x11"] }
 rusqlite = { version = "0.41", features = ["bundled", "backup", "fallible_uint"] }
 serde = { version = "1", features = ["derive"] }
@@ -35,7 +34,9 @@ windows-sys = { version = "0.59", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
     "Win32_System_Ioctl",
+    "Win32_System_Power",
     "Win32_System_Threading",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
