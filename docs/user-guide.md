@@ -86,6 +86,23 @@ did not exist in the earlier snapshot shows `new` instead of a percent.
 one before it, and the panel's Stats tab lists them under "Growth since #N". Alerts never change
 or delete anything.
 
+## Treemap colours
+
+The panel's treemap has a Colour picker above the map:
+
+- **Depth** (default) alternates two shades by folder depth.
+- **Age** colours each tile by the byte-weighted mean age of its files, measured from the time the
+  snapshot was taken: gold for files changed today, fading to the panel shade for files untouched
+  for three years or more. The scale is logarithmic, so a week and a month look different while two
+  and four years do not.
+- **Type** colours each tile by the share of its bytes in one file type: video, images, audio,
+  archives and disk images, documents, code and data, programs, or other. The type comes from the
+  extension.
+
+Hover a tile to read its age or share. Age and type read every file row of the snapshot once, the
+first time you pick them, so a large snapshot takes a moment. `arkos panel --color age` (or
+`depth`, or a type such as `video`) opens the panel with that colour.
+
 ## Exit codes
 
 | Code | Name | Meaning |

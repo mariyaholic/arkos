@@ -9,6 +9,7 @@ pub mod elevated;
 pub mod exit;
 pub mod export;
 pub mod fmt;
+pub mod heat;
 pub mod lock;
 pub mod logging;
 #[cfg(feature = "panel")]

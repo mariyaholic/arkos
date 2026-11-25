@@ -188,6 +188,10 @@ enum Command {
         /// Open the treemap, search, stats, or settings tab.
         #[arg(long, visible_alias = "view")]
         tab: Option<String>,
+        /// Colour the treemap by depth, age, or a file type (video, images, audio, archives,
+        /// documents, code, programs, other).
+        #[arg(long, value_name = "MODE")]
+        color: Option<String>,
         /// Save the rendered panel as a PNG and close.
         #[arg(long, value_name = "PNG")]
         screenshot: Option<PathBuf>,
@@ -316,6 +320,7 @@ fn try_run() -> Result<Exit> {
         preset,
         snapshot,
         tab,
+        color,
         screenshot,
     } = cli.command
     {
@@ -333,6 +338,12 @@ fn try_run() -> Result<Exit> {
                 tab: tab
                     .as_deref()
                     .map(|value| Tab::from_str(value, true))
+                    .transpose()
+                    .map_err(Error::Cli)?
+                    .unwrap_or_default(),
+                map_color: color
+                    .as_deref()
+                    .map(crate::heat::MapColor::parse)
                     .transpose()
                     .map_err(Error::Cli)?
                     .unwrap_or_default(),
