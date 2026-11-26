@@ -32,3 +32,30 @@ New entries follow the Structured Incident Memory schema (`arXiv:2611.18856v1`):
 - **Predicted vs observed:** predicted one `schtasks /Create /SC DAILY` line. Observed that the window, the session and the battery and idle conditions all need the task XML, which `schtasks /Create` only accepts as a file (written as UTF-16 with a BOM). Nothing here has run on real Windows yet; hand-test section 9 checks it.
 - **Provenance:** `src/schedule.rs` (`task_xml`), `tests/schedule.rs`; spec section 8 H2 and the H3 kill ("no scan during a game, no scan on battery").
 
+## 2026-11-26: the elevated folder pin does not stop a rename on NTFS
+
+- **Area:** security
+- **Problem cluster:** Windows sharing semantics that Wine and CI never exercised; a test ignored everywhere it could have run
+- **Root cause:** `pin_dir` in `src/elevated.rs` opens each data folder with `FILE_READ_ATTRIBUTES` only and leaves out `FILE_SHARE_DELETE`. Windows leaves handles that hold only attribute access out of sharing checks, so the share mode has no effect and the folder can be renamed while the run holds it. The same file already says so about its check handle.
+- **Rationale:** open the pin with a data access right as well (`FILE_LIST_DIRECTORY` with `FILE_READ_ATTRIBUTES`), so the share mode takes part in the check; keep `a_pinned_folder_cannot_be_renamed_until_released` as the gate and stop ignoring it on real Windows CI runners. The fix goes in its own PR.
+- **Predicted vs observed:** the prompt expected the guard tests to pass on an elevated prompt. Observed 8 of 9 passing; the pin test fails elevated on the VHD and unelevated on C:, so elevation plays no part. The refusals at the start of a run (junction, hard link) work.
+- **Provenance:** hand test section 5, `docs/hand-tests/2026-11-windows.md`; `tests/elevated_windows.rs:147`; the test was `#[ignore]` on Wine and on `windows-latest` CI.
+
+## 2026-11-26: the hand-test prompt assumed a fixture size, a gh field and a scheduler behaviour that do not hold
+
+- **Area:** cli
+- **Problem cluster:** a test prompt written without a Windows machine; assumptions about other tools
+- **Root cause:** three assumptions in `docs/prompts/windows-hand-test.md` did not hold. `gen_tree` sets sizes with `set_len`, which allocates clusters on NTFS, so the 100k fixture needs 7.3 GB and a 2 GB VHD cannot hold it. gh 2.101 has no `isLatest` field for `gh release view --json`. `RunOnlyIfIdle` also holds a run started with `schtasks /Run`, so the task sits in `Queued` and no snapshot appears in 15 seconds; and an exported task drops `<RunLevel>LeastPrivilege</RunLevel>` because it is the default.
+- **Rationale:** workarounds used: a 16 GB expandable VHD on D:, `gh api repos/<owner>/<repo>/releases/latest` (404 means no latest release), the exported XML read as "no RunLevel means LeastPrivilege", and item 9.2 left for an idle machine. The prompt should be updated with each of these before the later session.
+- **Predicted vs observed:** predicted the prompt would run as written apart from the interactive items. Observed four places where it needed a change on the spot, none of them in product code.
+- **Provenance:** hand test sections 2, 3, 6 and 9, `docs/hand-tests/2026-11-windows.md`; `tests/support/fixture.rs` (`set_len`); `src/schedule.rs` (`task_xml`).
+
+## 2026-11-26: an unelevated scan into an elevated-created home was 60 to 90 times slower
+
+- **Area:** data
+- **Problem cluster:** one data folder shared by elevated and unelevated runs
+- **Root cause:** not isolated. The home `V:\guard\home` was created by an elevated run (ledger and lock owned by `BUILTIN\Administrators`) and its `arkos.log` had a second hard link. An unelevated root scan of V: into it took 95.9 s and 65.3 s; the same scan into a fresh home took 1.06 s.
+- **Rationale:** recorded rather than chased during the hand test. Two runs separate the suspects: an elevated-created home with no hard link, then the same home with its files' owner changed to the user.
+- **Predicted vs observed:** the prompt expected the unelevated run only to show that the guard leaves it alone (exit 0). It did, but at about 530 files/s.
+- **Provenance:** hand test section 5, `docs/hand-tests/2026-11-windows.md`; `V:\guard\home\logs\arkos.log` scan lines for snapshots 2 and 3.
+

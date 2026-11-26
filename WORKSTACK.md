@@ -2,12 +2,12 @@
 
 ## Threads
 - **Arkos Windows hand test** (prompt `docs/prompts/windows-hand-test.md`)
-  - From→To: claude.review → owner (Maria), run by the agent on her Windows PC
-  - Done: prompt written; crate at 0.2.0-exp.1 so the tag `v0.2.0-exp.1` publishes the prerelease; `measure.ps1` MFT row fixed (`--experimental`)
-  - Next: merge this batch, then run the prompt: publish and install the prerelease, MFT reader and elevated guard on a test VHD, `measure.ps1`, panel checklist, growth alerts and the 1M-file panel gate, scheduled quiet snapshots (sections 8 and 9); report in a draft PR
-  - Files: `docs/prompts/windows-hand-test.md`, `scripts/measure.ps1`, `scripts/compare-mft.ps1`, `tests/mft_windows.rs`, `tests/elevated_windows.rs`
-  - Verify: the report PR's `docs/hand-tests/2026-11-windows.md`
-  - Blockers: needs Maria's Windows 11 PC and an Administrator shell; the MFT reader, the elevated guard's two ignored tests, the panel's window behaviour and the Task Scheduler task (headless start, fullscreen and battery checks) have never run on real Windows
+  - From→To: claude.review → owner (Maria)
+  - Done: 2026-11-26 run on Maria's PC (GNU toolchain, VHD V:): build and suites green, `v0.2.0-exp.1` published as prerelease with matching hashes, MFT reader matches the walk apart from expected gaps, guard refuses junction and hard link, alerts and the 1M-file panel gate pass (87 ms), task installs and removes; report `docs/hand-tests/2026-11-windows.md`
+  - Next: fix the folder pin (`a_pinned_folder_cannot_be_renamed_until_released` fails on NTFS) in its own PR; rerun the 100k-directory `measure.ps1`; later session with Maria for the installer, panel checklist, fullscreen, battery, idle `schtasks /Run` and uninstall; update the prompt (VHD size, `isLatest`, `RunLevel`, idle wait)
+  - Files: `docs/hand-tests/2026-11-windows.md`, `src/elevated.rs`, `docs/prompts/windows-hand-test.md`, `docs/measurements.md`
+  - Verify: `cargo test --test elevated_windows -- --include-ignored` on real Windows; the report's later-session checklist
+  - Blockers: the pin fix needs review; the interactive items need Maria at the keyboard; an unelevated scan into an elevated-created home ran 60 to 90 times slower, cause not isolated
 
 - **Walk throughput** (brief `docs/prompts/walk-speed-research.md`)
   - From→To: claude.review → research team (via Maria)
@@ -15,7 +15,7 @@
   - Next: research team profiles and prototypes; Maria reviews the ranked report and branches
   - Files: `src/scan/walk.rs`, `src/rollup.rs`, `src/db/0001.sql`, `docs/measurements.md`
   - Verify: `scripts/measure.sh`, `scripts/measure.ps1`, `cargo test --release -- --ignored walk_throughput_on_100k`
-  - Blockers: no Windows figure yet (hand test above)
+  - Blockers: first Windows figure (2026-11-26, elevated, Defender on) is 13,401 files/s at 12k directories, an eighth of Linux; the 100k-directory figure is pending
 
 - **Schema 0002 layout and the suite ledger version**
   - From→To: claude.review → owner (Maria) and DupliCut
@@ -31,7 +31,7 @@
   - Next: review; the Windows hand test (sections 7 to 9) checks the task, the checks and the panel on real hardware; Haki has no repository yet, so its side of "consuming snapshots" waits
   - Files: `src/alerts.rs`, `src/heat.rs`, `src/schedule.rs`, `src/cli.rs`, `src/panel/mod.rs`, `installer/arkos.iss`, `tests/alerts.rs`, `tests/heat.rs`, `tests/schedule.rs`, `tests/panel_open.rs`, `docs/user-guide.md`
   - Verify: the checks below; `cargo test --release --features panel --test panel_open -- --ignored --nocapture`
-  - Blockers: the mid-scan stop and the fullscreen check only run on Windows; CI covers them through `ARKOS_QUIET_TEST` in debug builds
+  - Blockers: the mid-scan stop and the fullscreen check only run on Windows; CI covers them through `ARKOS_QUIET_TEST` in debug builds. Hand test 2026-11-26: install, task XML and remove pass; `schtasks /Run` stays `Queued` until the machine is idle 5 minutes; the panel gate passes on NTFS at 87 ms; the rest waits for the later session
 
 Checks for every thread: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` (also
 `--target x86_64-pc-windows-gnu` and `--features panel`), `cargo test --all-targets`,
@@ -46,3 +46,4 @@ Checks for every thread: `cargo fmt --check`, `cargo clippy --all-targets -- -D 
 - 2026-11-24, eframe 0.33.3 (`--features panel`): 149 tests pass with default and no default features, 161 with `panel`; clippy clean on Linux and `x86_64-pc-windows-gnu` with and without `panel`; `cargo audit` reports no vulnerabilities (5 unmaintained warnings). Four `xvfb-run` screenshots match the 0.31 ones in navbar, controls, tokens and treemap drawing; the committed screenshots are kept.
 - 2026-11-25, main at `33eb44a` plus this batch: 152 tests pass with default and no default features, 164 with `--features panel`; clippy clean; `cargo audit` reports nothing for the default build and 4 unmaintained warnings under `panel` (eframe's ttf-parser and zbus). `scripts/measure.sh` numbers are in `docs/measurements.md`.
 - 2026-11-25, H2 batch (alerts, heat, schedule, panel gate) on top of `6b53783`: 177 tests pass with default and no default features, 190 with `--features panel`; clippy clean on Linux and `x86_64-pc-windows-gnu` with and without `panel`; `cargo audit` reports no vulnerabilities (4 unmaintained warnings under `panel`). The ignored 1M-file panel test opens the treemap in 25 ms (median of 3), age heat in 375 ms. `xvfb-run` screenshots of the Age and Video colours checked in dark and light themes.
+- 2026-11-26, Windows 11 hand test on Maria's PC at `36bea45` (`x86_64-pc-windows-gnu`, no MSVC): 177 tests pass with default and no default features, 190 with `panel`; fmt and clippy clean; `v0.2.0-exp.1` release run green, hashes match. Ignored tests on real NTFS: `walk_matches_mft_on_the_same_tree` and `elevated_scan_refuses_a_junction_and_a_hard_link` pass, `a_pinned_folder_cannot_be_renamed_until_released` fails; `panel_opens_a_1m_file_snapshot_under_500_ms` passes at 87 ms. Report: `docs/hand-tests/2026-11-windows.md`.

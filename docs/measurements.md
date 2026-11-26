@@ -1,8 +1,8 @@
 # Measurements
 
 Each run names its date, platform, fixture and numbers. Gates are from spec section 6. Linux runs
-are labelled and do not count toward the Windows gates; the 1M-file and MFT rows wait for a
-Windows run of `scripts/measure.ps1`.
+are labelled and do not count toward the Windows gates. The first Windows run is dated
+2026-11-26; the 1M-file scan, rollup, diff and DB rows are still unmeasured.
 
 Method: `scripts/measure.sh` (Unix) or `scripts/measure.ps1` (Windows) builds release, generates
 the fixture with `examples/gen_tree.rs`, runs scan three times (median), takes a second snapshot
@@ -116,3 +116,43 @@ treemap query and layout; it leaves out the GPU upload, which a real window adds
 The treemap reads at most 2,049 folder rows through `arkos_dirs_bytes` and no file rows;
 `the_treemap_query_reads_folders_by_size_index_only` in the same test file pins that plan in the
 normal suite. The Windows hand test repeats the run on NTFS.
+
+## 2026-11-26, Windows 11, 100k files (hand test)
+
+Platform: Windows 11 Home 10.0.26200, Intel Core i5-10300H, 15.8 GB, on a 16 GB NTFS VHD. Build:
+release, `x86_64-pc-windows-gnu` (no MSVC on this machine), main at `36bea45`. `scripts/measure.ps1`
+ran from an elevated prompt, so the elevated guard and the hardened ledger were active, and Windows
+Defender real-time protection was on. Full report: `docs/hand-tests/2026-11-windows.md`.
+
+| Row | 12k dirs | 100k dirs | Gate |
+|---|---|---|---|
+| Fixture hash | `7246fc3c7d94762b` | pending | |
+| Walk files/s | 13,401 | pending | at least 200,000 (fails under 150,000) |
+| Scan wall ms | 7,462 | pending | |
+| Rollup ms | 311 | pending | under 3,000 at 1M files |
+| Peak working set | 30.5 MB | pending | at most 60 MB |
+| DB bytes per snapshot | 16.9 MB | pending | at most 75 MB per 1M files |
+| Diff ms | 683 | pending | under 2,000 at 1M files |
+| Tree ms | 168 | pending | under 4,000 at 100k dirs |
+| Tree output | 0.71 MB | pending | under 40 MB |
+| `list` cold ms | 80 | pending | under 200 |
+| Binary bytes (GNU) | 2,404,864 | 2,404,864 | at most 8,000,000 |
+| MFT scan, whole VHD (about 121k files) | 40,492 ms | pending | under 10,000 at 1M files |
+
+Panel open at 1M files (`tests/panel_open.rs`, `--release --features panel`, unelevated, ledger
+under `TMP` on the VHD):
+
+| Row | Result | Gate |
+|---|---|---|
+| Open on the treemap, depth colours (median of 3) | 87 ms (76, 87, 159) | under 500 ms |
+| Open with age heat | 1,322 ms | none |
+| Open on the Stats tab | 1,402 ms | none |
+| Ledger build | 223,770 ms | none |
+
+Reading the numbers:
+
+- The walk is about an eighth of the Linux 2026-11-25 figure on the same fixture. The elevated
+  guard and Defender have not been separated from the walk's own cost yet.
+- The MFT reader spends nearly all its time in phase 2, which opens each file by FRN to read its
+  size; at this rate 1M files take more than 5 minutes.
+- The 100k-directory column waits for a rerun later on 2026-11-26.
