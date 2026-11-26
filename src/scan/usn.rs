@@ -23,6 +23,14 @@ pub const DIR_LIMIT: usize = 1_000_000;
 const ATTR_DIRECTORY: u32 = 0x0010;
 const ATTR_REPARSE_POINT: u32 = 0x0400;
 
+/// MFT record number of `$Extend`, the directory that holds `$Quota`, `$ObjId`, `$Reparse`,
+/// `$UsnJrnl` and the `$RmMetadata` tree.
+const MFT_RECORD_EXTEND: u64 = 11;
+
+/// The low 48 bits of a file reference number are the MFT record number; the high 16 bits are a
+/// sequence number that changes when the record is reused.
+const FRN_SEGMENT_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+
 /// Seconds between 1601-01-01 (FILETIME epoch) and 1970-01-01.
 const FILETIME_UNIX_DIFF_SECS: i64 = 11_644_473_600;
 
@@ -219,6 +227,12 @@ enum Res {
     Orphan,
 }
 
+/// True when `frn` is `$Extend`, whatever its sequence number. Everything below it is an NTFS
+/// metafile that the walk never shows, so the MFT scan skips it silently.
+fn is_extend_frn(frn: u64) -> bool {
+    frn & FRN_SEGMENT_MASK == MFT_RECORD_EXTEND
+}
+
 fn join_win(dir: &str, name: &str) -> String {
     if dir.ends_with('\\') {
         format!("{dir}{name}")
@@ -337,7 +351,7 @@ fn run(
         diag.records_phase1 += 1;
         diag.usn_min = Some(diag.usn_min.map_or(rec.usn, |m| m.min(rec.usn)));
         diag.usn_max = Some(diag.usn_max.map_or(rec.usn, |m| m.max(rec.usn)));
-        if !rec.is_dir() || rec.frn == root_frn {
+        if !rec.is_dir() || rec.frn == root_frn || is_extend_frn(rec.frn) {
             return true;
         }
         if rec.is_reparse() {
@@ -389,6 +403,9 @@ fn run(
                     path: root_display.clone(),
                     depth: 0,
                 };
+            }
+            if is_extend_frn(parent) {
+                break Res::Excluded; // NTFS metafiles: silent, not an orphan
             }
             if let Some(r) = resolved.get(&parent) {
                 break r.clone();
@@ -494,6 +511,9 @@ fn run(
         diag.records_phase2 += 1;
         if rec.frn == root_frn || (rec.is_dir() && !rec.is_reparse()) {
             return true;
+        }
+        if is_extend_frn(rec.parent) {
+            return true; // a direct child of `$Extend` is an NTFS metafile
         }
         let Some(&dir_id) = dir_ids.get(&rec.parent) else {
             // Below an excluded directory the entry is silent; any other missing parent is
@@ -683,14 +703,14 @@ mod tests {
         Fake {
             records: vec![
                 rec(10, ROOT, dir, "a"),
-                rec(11, 10, dir, "b"),
+                rec(17, 10, dir, "b"), // record 11 is $Extend, so not 11
                 rec(12, ROOT, dir, "node_modules"),
                 rec(13, 12, dir, "x"),
                 rec(14, ROOT, reparse_dir, "link"),
                 rec(15, 99, dir, "lost-dir"),
                 rec(16, 15, dir, "below-lost"),
                 rec(20, 10, file, "f1.txt"),
-                rec(21, 11, file, "g.tar.GZ"),
+                rec(21, 17, file, "g.tar.GZ"),
                 rec(22, 13, file, "hidden.bin"),
                 rec(23, 50, file, "late.txt"),
                 rec(24, 10, file, "cannot-stat"),
@@ -805,6 +825,62 @@ mod tests {
         let line = diag.to_string();
         assert!(line.contains("orphan_parent_frns=[0x63]"), "{line}");
         assert!(line.contains("usn_seen=10..30"), "{line}");
+    }
+
+    #[test]
+    fn extend_is_matched_by_record_number_and_not_by_sequence() {
+        assert!(is_extend_frn(11));
+        assert!(is_extend_frn(0x000b_0000_0000_000b));
+        assert!(is_extend_frn(0xffff_0000_0000_000b));
+        assert!(!is_extend_frn(0x000b_0000_0000_000c));
+        assert!(!is_extend_frn(0x000b_0000_0000_0000));
+    }
+
+    #[test]
+    fn ntfs_metafiles_below_extend_are_skipped_without_counts() {
+        let (conn, id) = setup();
+        let (dir, file) = (0x10, 0x20);
+        let extend = 0x000b_0000_0000_000b; // FRN with sequence 0xb, record 11
+        let src = Fake {
+            records: vec![
+                rec(10, ROOT, dir, "a"),
+                rec(40, extend, dir, "$RmMetadata"),
+                rec(43, 40, dir, "$Txf"),
+                rec(20, 10, file, "ok.txt"),
+                rec(41, extend, file, "$Quota"),
+                rec(42, 40, file, "$Repair"),
+                rec(44, 43, file, "$TxfLog"),
+                rec(23, 50, file, "late.txt"),
+                rec(24, 10, file, "cannot-stat"),
+            ],
+            sizes: HashMap::from([(20, 5), (41, 1), (42, 1), (44, 1)]),
+        };
+        let filter = ScanFilter {
+            globs: &[],
+            exact_dirs: &[],
+        };
+        let out = scan_with_source(
+            &conn,
+            id,
+            Path::new("C:\\"),
+            ROOT,
+            &src,
+            filter,
+            &mut Reporter::off(),
+            DIR_LIMIT,
+        )
+        .unwrap();
+        let UsnScan::Done(done) = out else {
+            panic!("expected a finished scan");
+        };
+        let (stats, diag) = *done;
+        assert_eq!((stats.dirs, stats.files, stats.bytes), (2, 1, 5));
+        // denied: late.txt (unknown parent 50) and cannot-stat; no metafile counts.
+        assert_eq!(stats.denied, 2);
+        assert_eq!(stats.skipped, 0);
+        assert_eq!(diag.orphan_dirs, 0);
+        assert!(diag.orphan_parents.is_empty());
+        assert_eq!(diag.late_files, 1);
     }
 
     #[test]

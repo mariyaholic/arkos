@@ -32,3 +32,12 @@ New entries follow the Structured Incident Memory schema (`arXiv:2611.18856v1`):
 - **Predicted vs observed:** predicted one `schtasks /Create /SC DAILY` line. Observed that the window, the session and the battery and idle conditions all need the task XML, which `schtasks /Create` only accepts as a file (written as UTF-16 with a BOM). Nothing here has run on real Windows yet; hand-test section 9 checks it.
 - **Provenance:** `src/schedule.rs` (`task_xml`), `tests/schedule.rs`; spec section 8 H2 and the H3 kill ("no scan during a game, no scan on battery").
 
+
+## 2026-11-26: the MFT reader counted NTFS metafiles under $Extend as late files and denied
+
+- **Area:** data
+- **Problem cluster:** a directory map built from the MFT that has no entry for system records
+- **Root cause:** `$Extend` (MFT record 11) is not returned by the USN enumeration, but its children are: `$Quota`, `$ObjId`, `$Reparse`, `$UsnJrnl` and the `$RmMetadata` tree. Their parent FRN (`0xb00000000000b`: sequence 0xb, record 11) was missing from `dir_ids`, so `src/scan/usn.rs` counted `$RmMetadata` as an orphan directory and every file below it as a late file and as denied.
+- **Rationale:** `is_extend_frn` compares the low 48 bits of an FRN with 11, because the high 16 bits are a sequence number. A directory whose parent is `$Extend` resolves to `Res::Excluded`, and a file whose parent is `$Extend` is dropped in phase 2, in both cases without a count. `late_files`, `orphan_dirs` and `denied` keep their meaning for directories created after phase 1 and for failed stats.
+- **Predicted vs observed:** the hand-test log on the test VHD read `orphan_dirs=1 orphan_parent_frns=[0xb00000000000b] late_files=9` and `denied=12`. Of the 12, 2 were real stat failures under `System Volume Information`, so the fix is expected to leave `denied=2`, `orphan_dirs=0` and `late_files=0` on that volume. The unit test checks the counts on a fake source; the run on real NTFS (`cargo test --test mft_windows -- --include-ignored`, elevated) has not been done.
+- **Provenance:** `docs/hand-tests/2026-11-windows.md` section 4; `src/scan/usn.rs` (`is_extend_frn`, tests `extend_is_matched_by_record_number_and_not_by_sequence` and `ntfs_metafiles_below_extend_are_skipped_without_counts`).
