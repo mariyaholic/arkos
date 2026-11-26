@@ -138,11 +138,17 @@ fn ordinary_files_pass() {
     enter_forced(&s.paths, &s.chain).unwrap();
 }
 
+/// Needs real NTFS. Wine does not emulate share-mode blocking of directory renames, so a Wine run
+/// fails here; pass `--skip a_pinned_folder` there.
 #[test]
-#[ignore = "needs real NTFS; Wine does not emulate share-mode blocking of directory renames"]
 fn a_pinned_folder_cannot_be_renamed_until_released() {
     let s = setup("elev-pin");
     let pinned = enter_forced(&s.paths, &s.chain).unwrap();
+    // Files inside a pinned folder can still be created, rotated and removed.
+    let log = s.paths.logs.join("arkos.log");
+    std::fs::write(&log, b"{}\n").unwrap();
+    std::fs::rename(&log, s.paths.logs.join("arkos.log.1")).expect("rotate a log while pinned");
+    std::fs::remove_file(s.paths.logs.join("arkos.log.1")).expect("delete a log while pinned");
     let moved = s.paths.home.join("logs-moved");
     assert!(
         std::fs::rename(&s.paths.logs, &moved).is_err(),

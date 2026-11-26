@@ -67,3 +67,21 @@ New entries follow the Structured Incident Memory schema (`arXiv:2611.18856v1`):
 - **Rationale:** the folders were deleted at about 22:20 with Maria's yes. A separate check should list which tests leave folders behind (compare `%TEMP%` before and after each test binary) and then fix the drop path of the fixture.
 - **Predicted vs observed:** predicted that test fixtures clean up after themselves, as on Linux. Observed 615 leftover folders after one day of runs.
 - **Provenance:** hand test section 10, `docs/hand-tests/2026-11-windows.md`; folder count and size taken from `%TEMP%` before the cleanup.
+
+## 2026-11-26: fix for the elevated folder pin (follow-up to the hand-test entry)
+
+- **Area:** security
+- **Problem cluster:** Windows sharing semantics that Wine and CI never exercised
+- **Root cause:** the hand-test entry "the elevated folder pin does not stop a rename on NTFS" (mariyaholic/arkos#13) has the cause: `pin_dir` held only `FILE_READ_ATTRIBUTES`, and Windows leaves attribute-only handles out of sharing checks.
+- **Rationale:** `pin_dir` now opens each folder with `FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES` and the same share mode. The pin test is no longer ignored, so `windows-latest` CI runs it on NTFS; it also creates, renames and deletes a log inside a pinned folder, which the share mode must still allow. Wine runs pass `--skip a_pinned_folder`.
+- **Predicted vs observed:** predicted a one-line access-mask change. Observed exactly that: on this PC (Windows 11, `stable-x86_64-pc-windows-gnu`, unelevated) the pin test failed before the change with "a pinned folder was renamed" and passes after it, with the full suite green.
+- **Provenance:** `src/elevated.rs` (`pin_dir`), `tests/elevated_windows.rs`, `docs/elevated-writes.md` D2; branch `fix/elevated-folder-pin`.
+
+## 2026-11-26: the MFT reader counted NTFS metafiles under $Extend as late files and denied
+
+- **Area:** data
+- **Problem cluster:** a directory map built from the MFT that has no entry for system records
+- **Root cause:** `$Extend` (MFT record 11) is not returned by the USN enumeration, but its children are: `$Quota`, `$ObjId`, `$Reparse`, `$UsnJrnl` and the `$RmMetadata` tree. Their parent FRN (`0xb00000000000b`: sequence 0xb, record 11) was missing from `dir_ids`, so `src/scan/usn.rs` counted `$RmMetadata` as an orphan directory and every file below it as a late file and as denied.
+- **Rationale:** `is_extend_frn` compares the low 48 bits of an FRN with 11, because the high 16 bits are a sequence number. A directory whose parent is `$Extend` resolves to `Res::Excluded`, and a file whose parent is `$Extend` is dropped in phase 2, in both cases without a count. `late_files`, `orphan_dirs` and `denied` keep their meaning for directories created after phase 1 and for failed stats.
+- **Predicted vs observed:** the hand-test log on the test VHD read `orphan_dirs=1 orphan_parent_frns=[0xb00000000000b] late_files=9` and `denied=12`. Of the 12, 2 were real stat failures under `System Volume Information`, so the fix is expected to leave `denied=2`, `orphan_dirs=0` and `late_files=0` on that volume. The unit test checks the counts on a fake source; the run on real NTFS (`cargo test --test mft_windows -- --include-ignored`, elevated) has not been done.
+- **Provenance:** `docs/hand-tests/2026-11-windows.md` section 4; `src/scan/usn.rs` (`is_extend_frn`, tests `extend_is_matched_by_record_number_and_not_by_sequence` and `ntfs_metafiles_below_extend_are_skipped_without_counts`).
