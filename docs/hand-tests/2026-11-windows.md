@@ -37,7 +37,9 @@ be run in a later session), **blocked** (could not run, with the reason).
 
 Needs a decision:
 
-1. The folder pin fix (section 5) is in draft PR #14 and awaits review.
+1. The folder pin fix (section 5) was merged to main on 2026-11-26 as `d961687` (#14), and the
+   `$Extend` metafile fix (section 4) as `d4555e0` (#15), at Maria's request and without a
+   separate review. Both still need their elevated NTFS test (later-session checklist).
 2. Whether the walk speed on Windows (section 6) changes the order of the walk research, and
    whether the MFT reader's per-file stat in phase 2 should be replaced before it leaves
    experimental. The Windows figures come from a VHD on a USB hard disk, where a cold first walk
@@ -214,8 +216,8 @@ Notes (not failures):
    is missing from `dir_ids` as a late file and as denied, so NTFS metafiles inflate both counters.
    The other 2 come from `src.stat(frn)` failing (line 525), most likely the two files in
    `System Volume Information`. Suggest: treat descendants of `$Extend` as metafiles (silent,
-   like an excluded folder) and keep `late_files` for real late arrivals. The fix is in draft
-   PR #15 and has not run on real NTFS.
+   like an excluded folder) and keep `late_files` for real late arrivals. The fix was merged as
+   `d4555e0` (#15) and has not run on real NTFS.
 2. **The MFT reader is 15 times slower than the walk here** (3,310 ms against 220 ms for 20k
    files), almost all in phase 2 (`phase2_ms=3181`), which opens each file by FRN to stat it.
    Section 6 shows the same at 100k files.
@@ -257,9 +259,9 @@ only. Windows leaves handles that hold only attribute access out of sharing chec
 `FILE_SHARE_DELETE` does not stop a rename or delete. The same file says so at line 300 for the
 check handle ("Attribute-only access takes no part in sharing checks"). Suggested fix, for a
 separate PR: open the pin with `FILE_LIST_DIRECTORY` (or `FILE_READ_DATA`, same bit) plus
-`FILE_READ_ATTRIBUTES`, keep the share mode, and keep the test as the gate. The fix is in draft
-PR #14. Until it merges, the refusals at the start of a run work, but the pin does not close the
-window between the check and the writes that `docs/elevated-writes.md` describes.
+`FILE_READ_ATTRIBUTES`, keep the share mode, and keep the test as the gate. The fix was merged
+as `d961687` (#14): `pin_dir` now opens each folder with `FILE_LIST_DIRECTORY` and
+`FILE_READ_ATTRIBUTES`, and `windows-latest` CI runs the pin test on NTFS.
 
 `cargo test --test elevated_db -- --nocapture`, exit 0: 4 passed.
 
