@@ -239,12 +239,12 @@ Check and record:
 
 1. Install needs no elevation and shows no UAC prompt. The task XML has `InteractiveToken`, either
    `<RunLevel>LeastPrivilege</RunLevel>` or no `RunLevel` element (an export drops the element
-   because `LeastPrivilege` is the default, so both pass), `DisallowStartIfOnBatteries`, `RunOnlyIfIdle` and an action that
-   starts `conhost.exe --headless` with `--home V:\sched\home`.
+   because `LeastPrivilege` is the default, so both pass), `DisallowStartIfOnBatteries`,
+   `RunOnlyIfIdle` and an action that starts `conhost.exe --headless` with
+   `--home V:\sched\home`.
 2. `schtasks /Run` takes a snapshot, after the idle wait described above, with no console window
-   appearing at any point. `schedule status`
-   says `Scanned`; `arkos list` shows it with the label `scheduled`; Task Scheduler's Last Run
-   Result is `0x0`.
+   appearing at any point. `schedule status` says `Scanned`; `arkos list` shows it with the label
+   `scheduled`; Task Scheduler's Last Run Result is `0x0`.
 3. Fullscreen skip: run `Start-Sleep 20; & $arkos schedule run --volume V: --path V:\alerts\tree`
    and within 20 seconds put a game in exclusive or borderless fullscreen (or start a PowerPoint
    slideshow with F5). Expect `skipped` and a status reason naming the game or fullscreen app.
