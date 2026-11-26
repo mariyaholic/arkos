@@ -150,8 +150,20 @@ under `TMP` on the VHD):
 | Open on the Stats tab | 1,402 ms | none |
 | Ledger build | 223,770 ms | none |
 
+First walk after a remount (unelevated, `scan --volume X: --mode walk`, fresh home on each volume,
+34,654 files; both VHDs detached at 22:08:04 and reattached at 22:09:04):
+
+| Volume | Disk | Run | Wall ms | scan_ms |
+|---|---|---|---|---|
+| W: | internal SSD | 1 | 2,213 | 1,402 |
+| W: | internal SSD | 2 | 1,415 | 1,016 |
+| V: | USB hard disk | 1 | 59,382 | 58,839 |
+| V: | USB hard disk | 2 | 1,471 | 1,078 |
+
 Reading the numbers:
 
+- The first walk after a remount took 58.8 s on the USB hard disk and 1.4 s on the internal SSD
+  for the same files. The slow first walk is cold metadata reads on the USB disk, not Arkos code.
 - The walk is about an eighth of the Linux 2026-11-25 figure on the same fixture. The elevated
   guard and Defender have not been separated from the walk's own cost yet.
 - The MFT reader spends nearly all its time in phase 2, which opens each file by FRN to read its

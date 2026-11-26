@@ -14,30 +14,41 @@ be run in a later session), **blocked** (could not run, with the reason).
 - The elevated guard refuses a junction and a hard link with exit 4, but the folder pin does not
   stop a rename: `a_pinned_folder_cannot_be_renamed_until_released` fails on NTFS, elevated and
   unelevated. Cause and proposed fix are in section 5.
-- An unelevated scan into a home that the elevated run created took 65 to 96 s, against 1 s
-  later in the day. The same slowness hit a fresh home on its first run (56 s) and the guard home
-  scanned in 1 s when run again, so owner, hard link and ledger settings are not the cause. It
-  looks like a cold-volume effect on the first walk after a long gap (section 5).
+- The installer, uninstall, the desktop panel checklist (with Narrator) and the fullscreen skip
+  and low I/O priority of the scheduled task passed with Maria at the keyboard (sections 2, 7, 9).
+  The uninstaller keeps `%LOCALAPPDATA%\mariyaholic\shimatsu` but deletes `arkos.toml`, `locks` and
+  `logs`; keeping a ledger there was not exercised.
+- The panel has four findings: preferences are stored per data folder, the Snapshot row on the
+  Stats tab is misaligned, the growth path column is truncated, and a 0 % bar draws as a blob
+  (section 7).
+- An unelevated scan took 65 to 96 s in the morning against 1 s later. A remount test showed the
+  cause: the first walk of a volume with an empty cache took 58.8 s on the USB hard disk and 1.4 s
+  on the internal SSD for the same 34.6k files. Arkos code is not involved (section 5).
 - Walk throughput on Windows is 13,401 files/s at 12k directories, about an eighth of the Linux
-  figure, and the MFT reader takes 40 s over about 120k files.
+  figure, and the MFT reader takes 40 s over about 120k files. These were taken on the USB disk.
 - Growth alerts work, and the 1M-file panel gate passes at 87 ms (median).
 - The scheduled task installs unelevated with the expected XML and removes cleanly. `schtasks /Run`
-  only queued it, because `RunOnlyIfIdle` holds runs on demand too.
-- Not run yet: the installer, the panel checklist, Narrator, the fullscreen, battery and mid-scan
-  checks, and the 100k-directory measurement (the 14:57 rerun did not start because the UAC prompt
-  was cancelled at 14:59; it waits for the later session).
+  only queued it in the morning, because `RunOnlyIfIdle` holds runs on demand too.
+- About 615 `arkos-test-*` folders (3.58 GB) were left in `%TEMP%` by the day's test runs
+  (section 10).
+- Not run yet: the idle `schtasks /Run` (9.2), the battery skip (9.4), the mid-scan stop (9.5),
+  the 100k-directory measurement (the 14:57 rerun did not start because the UAC prompt was
+  cancelled at 14:59), and the elevated NTFS tests for PRs #14 and #15.
 
 Needs a decision:
 
-1. The folder pin fix (section 5) is in draft PR #14 and awaits review. Whether to chase the
-   first-scan slowness (cold V: metadata, section 5) further, which needs an elevated dismount or
-   a reboot, now or after the later session is open.
+1. The folder pin fix (section 5) is in draft PR #14 and awaits review.
 2. Whether the walk speed on Windows (section 6) changes the order of the walk research, and
    whether the MFT reader's per-file stat in phase 2 should be replaced before it leaves
-   experimental. The Windows figures come from a VHD on a USB hard disk, so they include disk
-   cost; a rerun with the VHD on the internal SSD would separate it.
+   experimental. The Windows figures come from a VHD on a USB hard disk, where a cold first walk
+   costs about 59 s for 34.6k files; whether to rerun the speed figures with the VHD on the
+   internal SSD.
 3. Prompt fixes: the `isLatest` field, the 2 GB VHD, the exported `RunLevel` and the `schtasks /Run`
    wait (sections 2, 3 and 9). They are made in this PR, in `docs/prompts/windows-hand-test.md`.
+4. The panel fixes (Snapshot row alignment, path truncation, the 0 % bar) as their own PR, and
+   whether panel preferences should move from the data folder's `arkos.toml` to a per-user file.
+5. The test fixture leak (section 10): a separate check to find which tests leave `arkos-test-*`
+   folders on Windows and why.
 
 ## 0. Machine and tools
 
@@ -60,8 +71,9 @@ Deviations from the prompt, each agreed with Maria at the start of the run:
 - **Elevation through UAC.** The Claude Code session was unelevated. Sections 3 to 6 ran as one
   script started with `Start-Process pwsh -Verb RunAs`; Maria approved the UAC prompt.
 - **Interactive items later.** The installer and uninstall, the panel checklist, Narrator, the
-  fullscreen and battery checks and watching for console windows wait for a session with Maria
-  at the keyboard.
+  fullscreen and battery checks and watching for console windows waited for a session with Maria
+  at the keyboard. That session ran on the evening of 2026-11-26 (sections 2, 7 and 9); the
+  battery, idle-run and mid-scan items did not run and are on the checklist at the end.
 - **VHD size and place.** The VHD is 16 GB expandable at `D:\arkos-handtest\arkos-test.vhdx`, not
   2 GB under `%TEMP%`. `gen_tree` sets sizes with `set_len`, which allocates clusters on NTFS, so
   section 6's fixture holds 7.3 GB (`bytes=7330222411`) and cannot fit in 2 GB. C: had 25 GB free
@@ -87,7 +99,7 @@ The ignored tests are the two budget gates (`diff_100k_under_2s`, `walk_throughp
 three Windows-only ones run in sections 4 and 5, and, with `panel`,
 `panel_opens_a_1m_file_snapshot_under_500_ms` (section 8).
 
-## 2. Prerelease: pass, install later
+## 2. Prerelease, install and uninstall: pass
 
 - Maria approved the tag. `git tag -a v0.2.0-exp.1 ... origin/main` and `git push origin
   v0.2.0-exp.1` succeeded.
@@ -105,8 +117,27 @@ three Windows-only ones run in sections 4 and 5, and, with `panel`,
   field". `gh api repos/mariyaholic/arkos/releases/latest` returns 404: the repository has no
   latest release, so this prerelease is not marked latest.
 - The downloaded `arkos.exe --version` prints `arkos 0.2.0-exp.1`.
-- **Later:** running the installer, `arkos --version`, `arkos probe` and `arkos paths` from the
-  installed copy, and the uninstall checks (data folder kept, scheduled task gone).
+
+Install and uninstall, Maria at the keyboard (evening session, about 20:01 to 21:30):
+
+- Maria ran `arkos-0.2.0-exp.1-windows-x64-setup.exe` from the release download. It installed for
+  all users: `C:\Program Files\Arkos`, the uninstall key under HKLM, and `C:\Program Files\Arkos`
+  on the machine PATH. The installer offers a per-user or all-users choice through
+  `PrivilegesRequiredOverridesAllowed=dialog`, and the all-users path needs elevation.
+- The installed `arkos.exe` has SHA256
+  `CADFC03E53A9FA9C21ED516BA86AF93D52330F6399E12B185DE43422F315955B`, the same as the release
+  asset.
+- With a scratch `ARKOS_HOME`: `arkos --version` prints `arkos 0.2.0-exp.1` (exit 0). `arkos probe`
+  exits 0 (class on-demand, features walk and mft, compiled mft true, panel false, ipc false).
+  `arkos paths` exits 0 and lists home, db, locks, config and logs under the scratch home.
+- The installer created `%LOCALAPPDATA%\mariyaholic\shimatsu` with `arkos.toml`
+  (`update_check = "daily"`), `locks` and `logs`, and no ledger.
+- Uninstall from Settings > Apps (about 21:30, with the scheduled task installed beforehand):
+  `C:\Program Files\Arkos`, the machine PATH entry and the uninstall key are gone, and so is the
+  task (`schtasks /Query` exits 1, "The system cannot find the path specified.").
+  `%LOCALAPPDATA%\mariyaholic\shimatsu` is kept but empty: the uninstaller deleted `arkos.toml`,
+  `locks` and `logs`. No ledger existed there, so keeping `shimatsu.sqlite` was not exercised.
+  Result: pass, with that note.
 
 ## 3. Test volume: pass
 
@@ -122,8 +153,8 @@ three Windows-only ones run in sections 4 and 5, and, with `panel`,
 | Names | `folder with spaces`, `café naïve résumé.txt`, `emoji 🎉📁.txt`, `Ångström ñandú.txt` | listed back intact |
 | Denied folder | `V:\data\denied\inner\hidden.txt`, then `icacls /deny <user>:(OI)(CI)(RD)` | listing refused for the elevated token too |
 
-The VHD stays attached for the later interactive items. Detach with `diskpart`: `select vdisk
-file="D:\arkos-handtest\arkos-test.vhdx"`, then `detach vdisk`.
+The VHD stayed attached through the evening session and was detached at 22:10. To reattach it, use
+elevated `diskpart`: `select vdisk file="D:\arkos-handtest\arkos-test.vhdx"`, then `attach vdisk`.
 
 ## 4. Experimental MFT reader: pass, two notes
 
@@ -244,7 +275,8 @@ By hand, `ARKOS_HOME=V:\guard\home`:
 The guard leaves the ordinary unelevated run alone: **pass**. The volume by then also held what the
 stopped section 6 run had left of its fixture, hence 34k files.
 
-Finding: **the slowness does not come from the home.** The unelevated root scan of V: took
+Finding: **the slowness does not come from the home, and the evening remount test names the cause
+(below).** The unelevated root scan of V: took
 95,863 ms and 65,323 ms into `V:\guard\home`. Follow-up runs on 2026-11-26 evening, all unelevated
 `scan --volume V: --mode walk` (about 34.6k files), each with its own `ARKOS_HOME`:
 
@@ -272,25 +304,37 @@ connection in `src/db/mod.rs` and apply only when `elevated::enter` reports an a
 1,063 ms had also run about 100 s after the slow guard run, and its home held two earlier
 snapshots (of `V:\data` and `V:\tmp`), so it was not the clean fresh-home case described above.
 
-Cause: the slow runs are the first root walk after a long gap (E1 run 1 came about 7 hours after
-the previous run). That points at cold file-system metadata for V: (the volume's directory
-entries not yet cached, possibly with Defender real-time protection checking opened files), not
-at Arkos. The VHD file `D:\arkos-handtest\arkos-test.vhdx` is on D:, an external USB hard disk
-(`Get-PhysicalDisk`: WD My Passport, MediaType HDD, BusType USB; disk 1). A spinning USB disk reads
-cold metadata slowly at random and may spin down when idle, which fits a slow first walk. The
-morning's two slow guard-home runs were consecutive: snapshot 2 at `at=1795667125` (95,863 ms) and
-snapshot 3 at `at=1795668371` (65,323 ms), 1,246 s (about 21 minutes) apart. That contradicts a
-rule that the run after a slow one is fast. The theory covers the pair only if 21 minutes was long
-enough for the disk to idle or for the cache to be displaced (the stopped section 6 fixture
-cleanup had been deleting files on V: earlier). Runs seconds to minutes apart were fast
-(`V:\probe\home` about 100 s after snapshot 3, E1 runs 2 and 3, E6). A plain
-`Get-ChildItem V:\ -Recurse -Force` after 10 idle minutes took 9,547 ms and 3,459 ms the second
-time. Confidence is medium: the 10 minute gap did not reproduce the 55 s, and the cold state
-cannot be forced without elevation or a reboot. No code path in the scan depends on the ledger's
-owner or on an earlier snapshot: `scan_ms` covers the walk and its inserts (`src/scan/mod.rs`
-lines 208 to 230), and the diff is a separate verb. No fix is proposed. To confirm, an elevated
-step would dismount and remount the VHD (or reboot), then time one root scan into a fresh home and
-into the guard home, and compare with Defender real-time protection off for the volume.
+Cause (confirmed by a remount test in the evening session, confidence high): the slow first walk
+is cold metadata reads on the USB hard disk after the volume's cache is empty. The VHD file
+`D:\arkos-handtest\arkos-test.vhdx` is on D:, an external USB hard disk (`Get-PhysicalDisk`: WD My
+Passport, MediaType HDD, BusType USB; disk 1). Arkos code is not involved, and no fix is needed in
+Arkos. No code path in the scan depends on the ledger's owner or on an earlier snapshot:
+`scan_ms` covers the walk and its inserts (`src/scan/mod.rs` lines 208 to 230).
+
+The test, with elevated `diskpart` and unelevated scans, ran from 21:53 to 22:10. An 8 GB VHDX was
+created on C: (internal NVMe SSD) as W:, and `robocopy V:\ W:\` copied 34,654 files (1.3 GB) at
+2.9 MB/s from the USB disk in 8 minutes. Both VHDs were detached at 22:08:04 and reattached at
+22:09:04. Each volume then got a fresh home and two root walks (`arkos scan --volume X: --mode
+walk`):
+
+| Volume | Disk | Run | Wall ms | scan_ms |
+|---|---|---|---|---|
+| W: | internal SSD | 1 | 2,213 | 1,402 |
+| W: | internal SSD | 2 | 1,415 | 1,016 |
+| V: | USB hard disk | 1 | 59,382 | 58,839 |
+| V: | USB hard disk | 2 | 1,471 | 1,078 |
+
+The same files walk in 1.4 s on the SSD with an empty cache and in 58.8 s on the USB disk; the
+second walk on the USB disk takes 1.1 s. This also explains the morning's two slow guard-home runs
+and E1 run 1 above: each was the first walk after the volume's cache had been emptied. It matters
+for the Windows speed figures, which were all taken on the USB disk (section 6).
+
+A first attempt at 21:36 to 21:45 did the same disk steps, but its four scans failed to start (exit
+`0xC0000142`) while the Claude Code session restarted. Its logs are `remount-try1.log` and
+`remount-scans-try1.log` under `%TEMP%\arkos-handtest\logs`.
+
+Cleanup: both VHDs were detached at 22:10:48 and the SSD VHDX was deleted. V: is now detached; its
+file `D:\arkos-handtest\arkos-test.vhdx` (7.69 GB) is kept.
 
 ## 6. Budget measurement: 12k run done, 100k run pending
 
@@ -328,12 +372,46 @@ Reading the numbers:
   each file is opened by FRN to read its size.
 - Peak working set, DB bytes, rollup, diff, tree and `list` are inside their gates.
 - The walk and MFT figures come from a VHD on a USB hard disk (section 0), so they mix disk cost
-  with code cost. A rerun with the VHD on the internal SSD would separate them.
+  with code cost. The remount test in section 5 shows the cost: a cold first walk of 34.6k files
+  took 58.8 s on the USB disk and 1.4 s on the SSD. A rerun with the VHD on the internal SSD
+  would separate them.
 
-## 7. Desktop panel: later
+## 7. Desktop panel: pass, four findings
 
-All eleven checklist items need a person at the screen and wait for the later session. The panel
-build itself passes (section 1), and the 1M-file open gate is in section 8.
+Maria at the keyboard. Build: `cargo build --release --features panel` (exit 0),
+`ARKOS_HOME=V:\arkos-home`, snapshot #2 (`V:\`, 20,009 files). The 1M-file open gate is in
+section 8.
+
+| # | Item | Result |
+|---|---|---|
+| 1 | Taskbar and Alt+Tab icon | **pass** |
+| 2 | No system title bar | **pass** |
+| 3 | Drag, double-click maximize and restore | **pass** |
+| 4 | Minimize, maximize, close, F11, Ctrl+Q | **pass** |
+| 5 | Edge and corner resize, 560 x 400 minimum | **pass** |
+| 6 | Treemap, Search, Stats and Settings open | **pass** |
+| 7 | Theme and window preset survive a restart | **pass, with finding 1.** `V:\arkos-home\arkos.toml` has `panel_theme = "light"` and `window_preset = "standard"`; the window reopened at 1075 x 725 with the light theme. |
+| 8 | Narrator reads tabs and window buttons | **pass.** Narrator reads them by name. |
+| 9 | Snap layouts | **pass** |
+| 10 | Colour picker, Age | **pass.** The switch to Age was instant on this snapshot. Maria suggests a short transition. |
+| 11 | Stats tab of `V:\alerts\home` | **pass, with finding 3.** "Growth since #1" lists the 50 MiB growth. |
+
+Findings:
+
+1. **Panel preferences follow the data folder, not the user.** They live in the data folder's
+   `arkos.toml`. Opening the panel on `V:\alerts\home` (item 11) showed the dark theme and wrote
+   `panel_theme = "dark"` into that folder's `arkos.toml` at 20:13:53. Maria read this as "the theme
+   wasn't saved". Whether preferences should live in a per-user file is a decision.
+2. **The Snapshot row on the Stats tab is misaligned.** The "Snapshot" label sits at the top, the
+   dropdown sits about 10 px lower than the Refresh button, and their bottoms differ by about 9 px
+   (from a screenshot). The dropdown is wrapped in `ui.allocate_ui(vec2(width, 0.0), ...)` in
+   `snapshot_picker` (`src/panel/mod.rs`, around line 248), which aligns differently from the label
+   and the button.
+3. **The path column in "Growth since #1" is cut to `V:\a…`** although the row has room for the
+   full path.
+4. **The 0.0 % `txt` bar in "Extension share" draws as a round blob.**
+
+The fixes for findings 2 to 4 belong in their own PR.
 
 ## 8. Growth alerts and the 1M-file panel gate: pass
 
@@ -362,9 +440,10 @@ The gate passes with a median of 87 ms. Age heat and Stats take about 3.5 to 4 t
 times; both read every file row, and neither has a gate. Item 10 of the panel checklist (how long
 the first switch to Age takes in a real window) waits for the later session.
 
-## 9. Scheduled quiet snapshots: partly run, rest later
+## 9. Scheduled quiet snapshots: pass, three items still open
 
-Unelevated, `ARKOS_HOME=V:\sched\home`.
+Unelevated, `ARKOS_HOME=V:\sched\home`. Items 1 and 7 ran in the morning session. Items 3 and 6 ran
+in the evening session with Maria at the keyboard, and items 2, 4 and 5 did not run.
 
 `arkos schedule install --volume V: --path V:\alerts\tree --at 03:00 --keep 2`, exit 0:
 
@@ -379,22 +458,37 @@ it scans V:\alerts\tree with the walk, unelevated, and keeps the newest 2 snapsh
 | # | Item | Result |
 |---|---|---|
 | 1 | Install needs no elevation; task XML | **pass.** Install ran from an unelevated token without interaction and finished in 6 s. The exported XML has `InteractiveToken`, `DisallowStartIfOnBatteries`, `StopIfGoingOnBatteries`, `RunOnlyIfIdle` (5 min, wait 12 h), `ExecutionTimeLimit` 2 h, and the action `%SystemRoot%\System32\conhost.exe --headless D:\...\arkos.exe schedule run --volume V: --path V:\alerts\tree --keep 2 --home V:\sched\home`. It has no `RunLevel` element: `task_xml` writes `<RunLevel>LeastPrivilege</RunLevel>`, and Task Scheduler leaves the default out when it exports. The prompt's check should accept a missing `RunLevel`. Whether a UAC prompt appeared on screen was not watched. |
-| 2 | `schtasks /Run` takes a snapshot | **blocked.** `schtasks /Run` printed `SUCCESS`, but the task went to `Status: Queued` with `Last Result: 0`, no `arkos.exe` process appeared in 15 s of sampling, `schedule status` still said `last run: never`, and `arkos list` was empty. `RunOnlyIfIdle` also applies to a run on demand, so the task waits for 5 idle minutes; the machine was in use. The prompt's 15-second wait cannot work while that condition is set. Rerun with the PC left idle for 5 minutes, or use `arkos schedule run` for the scan itself. The console-window check needs someone watching. |
-| 3 | Fullscreen skip | **later** (needs a game or a slideshow) |
-| 4 | Battery skip | **later** (this is a laptop; needs unplugging) |
-| 5 | Mid-scan stop on `C:\Windows` | **later** (needs a game) |
-| 6 | Low I/O priority in Task Manager | **later** (needs the task to run, item 2) |
-| 7 | `schedule remove`, then `schtasks /Query` fails | **pass.** `removed task \mariyaholic\Arkos quiet snapshot; its snapshots stay`; the query then exits 1 with `ERROR: The system cannot find the path specified.` The task was not reinstalled: the uninstall check it serves is in the later session, and a 03:00 task pointing at a VHD that may be detached would only fail. |
+| 2 | `schtasks /Run` takes a snapshot | **later.** Not run in the evening session; it stays on the checklist. Morning result: `schtasks /Run` printed `SUCCESS`, but the task went to `Status: Queued` with `Last Result: 0`, no `arkos.exe` process appeared in 15 s of sampling, `schedule status` still said `last run: never`, and `arkos list` was empty. `RunOnlyIfIdle` also applies to a run on demand, so the task waits for 5 idle minutes; the machine was in use. The prompt's 15-second wait cannot work while that condition is set. Rerun with the PC left idle for 5 minutes, or use `arkos schedule run` for the scan itself. The console-window check needs someone watching. |
+| 3 | Fullscreen skip | **pass, with a note.** Maria started a PowerPoint slideshow (F5). The first try at 20:21:12 scanned (snapshot #1), most likely before the slideshow was up. The second try at 20:22:35 printed `skipped: a fullscreen app or presentation is running`, status `Skipped`, no new snapshot. A logger of `SHQueryUserNotificationState` read `QUNS_BUSY` (2) with `POWERPNT` in front from 20:21:44 to 20:22:53. Note: the reason does not name the app, which the prompt expected. |
+| 4 | Battery skip | **later.** Not run. The countdown run started late (21:28) and ran on AC (snapshot #2, no Kernel-Power 105 event); Maria chose to skip it. |
+| 5 | Mid-scan stop on `C:\Windows` | **later.** Not exercised. The slideshow was already up (`QUNS_BUSY` from 20:23:58) when the `C:\Windows` walk started at 20:25:06, so the run skipped at the start (exit 0, no snapshot, `arkos status` exit 0). Maria asked to mark it and move on. CI covers the stop path only through `ARKOS_QUIET_TEST`. |
+| 6 | Low I/O priority | **pass.** `NtQueryInformationProcess(ProcessIoPriority)` on the running `schedule run` process returned 0 (very low); CPU priority was Normal. |
+| 7 | `schedule remove`, then `schtasks /Query` fails | **pass.** Morning: `removed task \mariyaholic\Arkos quiet snapshot; its snapshots stay`; the query then exited 1 with `ERROR: The system cannot find the path specified.` Evening: the task was reinstalled at 20:16 (`schedule install --volume V: --path V:\alerts\tree --at 03:00 --keep 2`, exit 0) and the uninstaller removed it (section 2). |
+
+The reinstalled task's XML has `InteractiveToken`, no `RunLevel` element,
+`DisallowStartIfOnBatteries` and `RunOnlyIfIdle`, and the action `conhost.exe --headless ... schedule run --volume V: --path
+V:\alerts\tree --keep 2 --home V:\sched\home`.
+
+## 10. Test leftovers: some tests leave their fixture folders behind
+
+The day's test runs left 615 `arkos-test-*` folders in `%TEMP%` (3.58 GB; for example
+`arkos-test-18960-treemap-2`, 0.22 GB each). They were created between 10:49 and 16:56 by the cargo
+test runs of the morning and of the agent PR work, and were deleted at about 22:20 with Maria's
+yes. Some tests on Windows leave their fixture folders behind. A separate check should find which
+tests do and why, for example a fixture that keeps a handle open or an ACL that blocks deletion.
+It is recorded in `LEARNINGS.md`.
 
 ## Later session checklist
 
-With Maria at the keyboard and V: attached:
+What is left, with Maria at the keyboard:
 
-1. Section 2: run the installer, record `arkos --version`, `arkos probe`, `arkos paths`; at the
-   end, reinstall the task (section 9 item 7), uninstall, and check the data folder is kept and
-   the task is gone.
-2. Section 7: the eleven panel items.
-3. Section 9: items 2 to 6, leaving the PC idle 5 minutes for item 2.
-4. Section 6: `pwsh -File scripts\measure.ps1 -Files 100000 -Dirs 100000` elevated, and fill the
+1. Reattach the VHD: elevated `diskpart`, `select vdisk file="D:\arkos-handtest\arkos-test.vhdx"`,
+   then `attach vdisk`. V: was detached at 22:10.
+2. Section 9 item 2: `schtasks /Run` with the PC left idle for 5 minutes.
+3. Section 9 item 4: the battery skip, on battery power.
+4. Section 9 item 5: the mid-scan stop. Start the `C:\Windows` walk first, then the slideshow.
+5. Section 6: `pwsh -File scripts\measure.ps1 -Files 100000 -Dirs 100000` elevated, and fill the
    100k-directory column.
-5. Detach the VHD.
+6. Elevated NTFS tests for the open PRs: `cargo test --test elevated_windows -- --include-ignored`
+   for PR #14 and `cargo test --test mft_windows -- --include-ignored` for PR #15.
+7. Detach the VHD.

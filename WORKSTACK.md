@@ -3,11 +3,11 @@
 ## Threads
 - **Arkos Windows hand test** (prompt `docs/prompts/windows-hand-test.md`)
   - From→To: claude.review → owner (Maria)
-  - Done: 2026-11-26 run on Maria's PC (GNU toolchain, VHD V:): build and suites green, `v0.2.0-exp.1` published as prerelease with matching hashes, MFT reader matches the walk apart from expected gaps, guard refuses junction and hard link, alerts and the 1M-file panel gate pass (87 ms), task installs and removes; report `docs/hand-tests/2026-11-windows.md`
-  - Next: review draft PR mariyaholic/arkos#14 (folder pin fix for `a_pinned_folder_cannot_be_renamed_until_released`, which fails on NTFS) and draft PR mariyaholic/arkos#15 (the `$Extend` metafile fix, unrun on real NTFS); later session with Maria for the installer, panel checklist, fullscreen, battery, idle `schtasks /Run`, uninstall and the 100k-directory `measure.ps1` rerun (the 14:57 rerun did not start, UAC cancelled); the prompt fixes (VHD size, `isLatest`, `RunLevel`, idle wait) are made in PR #13
+  - Done: 2026-11-26 run on Maria's PC (GNU toolchain, VHD V:): build and suites green, `v0.2.0-exp.1` published as prerelease with matching hashes, MFT reader matches the walk apart from expected gaps, guard refuses junction and hard link, alerts and the 1M-file panel gate pass (87 ms), task installs and removes; evening session with Maria: installer and uninstall pass, panel checklist items 1 to 11 pass with four findings, fullscreen skip and low I/O priority pass, slow first walk confirmed as cold metadata on the USB disk (remount test: 58.8 s on USB, 1.4 s on SSD); report `docs/hand-tests/2026-11-windows.md`
+  - Next: review draft PR mariyaholic/arkos#14 (folder pin fix for `a_pinned_folder_cannot_be_renamed_until_released`, which fails on NTFS) and draft PR mariyaholic/arkos#15 (the `$Extend` metafile fix, unrun on real NTFS); a separate PR for the panel findings (Snapshot row alignment, path truncation, 0 % bar, and preferences per data folder); a check of which tests leave `arkos-test-*` folders in `%TEMP%`; later session with Maria after reattaching the VHD: idle `schtasks /Run` (9.2), battery (9.4), mid-scan stop (9.5), the 100k-directory `measure.ps1` rerun, and the elevated NTFS tests for PRs #14 and #15; the prompt fixes (VHD size, `isLatest`, `RunLevel`, idle wait) are made in PR #13
   - Files: `docs/hand-tests/2026-11-windows.md`, `src/elevated.rs`, `docs/prompts/windows-hand-test.md`, `docs/measurements.md`
   - Verify: `cargo test --test elevated_windows -- --include-ignored` on real Windows; the report's later-session checklist
-  - Blockers: the pin fix needs review; the interactive items need Maria at the keyboard; the 60 to 90 times slower unelevated scan is not caused by the home (a fresh home was slow on its first run, the guard home fast on a repeat); cold V: metadata is the suspect and needs an elevated dismount or reboot to confirm
+  - Blockers: the pin fix needs review; items 9.2, 9.4 and 9.5 need Maria at the keyboard and the VHD reattached (V: is detached); the 100k-directory run needs an elevated prompt; no blocker from the slow first walk (cold metadata on the USB disk, not Arkos)
 
 - **Walk throughput** (brief `docs/prompts/walk-speed-research.md`)
   - From→To: claude.review → research team (via Maria)
@@ -15,7 +15,7 @@
   - Next: research team profiles and prototypes; Maria reviews the ranked report and branches
   - Files: `src/scan/walk.rs`, `src/rollup.rs`, `src/db/0001.sql`, `docs/measurements.md`
   - Verify: `scripts/measure.sh`, `scripts/measure.ps1`, `cargo test --release -- --ignored walk_throughput_on_100k`
-  - Blockers: first Windows figure (2026-11-26, elevated, Defender on) is 13,401 files/s at 12k directories, an eighth of Linux, taken on a VHD on a USB hard disk; the 100k-directory figure is pending
+  - Blockers: first Windows figure (2026-11-26, elevated, Defender on) is 13,401 files/s at 12k directories, an eighth of Linux, taken on a VHD on a USB hard disk, where a cold first walk of 34.6k files costs about 59 s (1.4 s on the internal SSD); the 100k-directory figure is pending
 
 - **Schema 0002 layout and the suite ledger version**
   - From→To: claude.review → owner (Maria) and DupliCut
