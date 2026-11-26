@@ -119,11 +119,11 @@ normal suite. The Windows hand test repeats the run on NTFS.
 
 ## 2026-11-26, Windows 11, 100k files (hand test)
 
-Platform: Windows 11 Home 10.0.26200, Intel Core i5-10300H, 15.8 GB, on a 16 GB NTFS VHD whose file sits on
-an external USB hard disk (WD My Passport). Build:
-release, `x86_64-pc-windows-gnu` (no MSVC on this machine), main at `36bea45`. `scripts/measure.ps1`
-ran from an elevated prompt, so the elevated guard and the hardened ledger were active, and Windows
-Defender real-time protection was on. Full report: `docs/hand-tests/2026-11-windows.md`.
+Platform: Windows 11 Home 10.0.26200, Intel Core i5-10300H, 15.8 GB, on a 16 GB NTFS VHD whose file
+sits on an external USB hard disk (WD My Passport). Build: release, `x86_64-pc-windows-gnu` (no MSVC
+on this machine), main at `36bea45`. `scripts/measure.ps1` ran from an elevated prompt, so the
+elevated guard and the hardened ledger were active, and Windows Defender real-time protection was
+on. Full report: `docs/hand-tests/2026-11-windows.md`.
 
 | Row | 12k dirs | 100k dirs | Gate |
 |---|---|---|---|
