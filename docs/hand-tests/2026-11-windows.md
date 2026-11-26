@@ -18,9 +18,9 @@ be run in a later session), **blocked** (could not run, with the reason).
   and low I/O priority of the scheduled task passed with Maria at the keyboard (sections 2, 7, 9).
   The uninstaller keeps `%LOCALAPPDATA%\mariyaholic\shimatsu` but deletes `arkos.toml`, `locks` and
   `logs`; keeping a ledger there was not exercised.
-- The panel has four findings: preferences are stored per data folder, the Snapshot row on the
-  Stats tab is misaligned, the growth path column is truncated, and a 0 % bar draws as a blob
-  (section 7).
+- The panel has four findings: preferences are stored per data folder, the Snapshot row (shared by
+  the Treemap and Stats tabs) is misaligned, the growth path column is truncated, and a 0 % bar
+  draws as a blob (section 7).
 - An unelevated scan took 65 to 96 s in the morning against 1 s later. A remount test showed the
   cause: the first walk of a volume with an empty cache took 58.8 s on the USB hard disk and 1.4 s
   on the internal SSD for the same 34.6k files. Arkos code is not involved (section 5).
@@ -29,7 +29,7 @@ be run in a later session), **blocked** (could not run, with the reason).
 - Growth alerts work, and the 1M-file panel gate passes at 87 ms (median).
 - The scheduled task installs unelevated with the expected XML and removes cleanly. `schtasks /Run`
   only queued it in the morning, because `RunOnlyIfIdle` holds runs on demand too.
-- About 615 `arkos-test-*` folders (3.58 GB) were left in `%TEMP%` by the day's test runs
+- 615 `arkos-test-*` folders (3.58 GB) were left in `%TEMP%` by the day's test runs
   (section 10).
 - Not run yet: the idle `schtasks /Run` (9.2), the battery skip (9.4), the mid-scan stop (9.5),
   the 100k-directory measurement (the 14:57 rerun did not start because the UAC prompt was
@@ -402,9 +402,10 @@ Findings:
    `arkos.toml`. Opening the panel on `V:\alerts\home` (item 11) showed the dark theme and wrote
    `panel_theme = "dark"` into that folder's `arkos.toml` at 20:13:53. Maria read this as "the theme
    wasn't saved". Whether preferences should live in a per-user file is a decision.
-2. **The Snapshot row on the Stats tab is misaligned.** The "Snapshot" label sits at the top, the
-   dropdown sits about 10 px lower than the Refresh button, and their bottoms differ by about 9 px
-   (from a screenshot). The dropdown is wrapped in `ui.allocate_ui(vec2(width, 0.0), ...)` in
+2. **The Snapshot row (shared by the Treemap and Stats tabs) is misaligned.**
+   The "Snapshot" label sits at the top, the dropdown sits about 10 px lower than the Refresh
+   button, and their bottoms differ by about 9 px (seen on the Stats tab in a screenshot). The
+   dropdown is wrapped in `ui.allocate_ui(vec2(width, 0.0), ...)` in
    `snapshot_picker` (`src/panel/mod.rs`, around line 248), which aligns differently from the label
    and the button.
 3. **The path column in "Growth since #1" is cut to `V:\a…`** although the row has room for the
@@ -466,8 +467,8 @@ it scans V:\alerts\tree with the walk, unelevated, and keeps the newest 2 snapsh
 | 7 | `schedule remove`, then `schtasks /Query` fails | **pass.** Morning: `removed task \mariyaholic\Arkos quiet snapshot; its snapshots stay`; the query then exited 1 with `ERROR: The system cannot find the path specified.` Evening: the task was reinstalled at 20:16 (`schedule install --volume V: --path V:\alerts\tree --at 03:00 --keep 2`, exit 0) and the uninstaller removed it (section 2). |
 
 The reinstalled task's XML has `InteractiveToken`, no `RunLevel` element,
-`DisallowStartIfOnBatteries` and `RunOnlyIfIdle`, and the action `conhost.exe --headless ... schedule run --volume V: --path
-V:\alerts\tree --keep 2 --home V:\sched\home`.
+`DisallowStartIfOnBatteries` and `RunOnlyIfIdle`, and the action `conhost.exe --headless ...
+schedule run --volume V: --path V:\alerts\tree --keep 2 --home V:\sched\home`.
 
 ## 10. Test leftovers: some tests leave their fixture folders behind
 
