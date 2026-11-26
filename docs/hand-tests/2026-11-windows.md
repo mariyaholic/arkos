@@ -14,8 +14,10 @@ be run in a later session), **blocked** (could not run, with the reason).
 - The elevated guard refuses a junction and a hard link with exit 4, but the folder pin does not
   stop a rename: `a_pinned_folder_cannot_be_renamed_until_released` fails on NTFS, elevated and
   unelevated. Cause and proposed fix are in section 5.
-- An unelevated scan into a home that the elevated run created took 65 to 96 s, against 1 s with a
-  fresh home (section 5). The cause is not isolated.
+- An unelevated scan into a home that the elevated run created took 65 to 96 s, against 1 s
+  later in the day. The same slowness hit a fresh home on its first run (56 s) and the guard home
+  scanned in 1 s when run again, so owner, hard link and ledger settings are not the cause. It
+  looks like a cold-volume effect on the first walk after a long gap (section 5).
 - Walk throughput on Windows is 13,401 files/s at 12k directories, about an eighth of the Linux
   figure, and the MFT reader takes 40 s over about 120k files.
 - Growth alerts work, and the 1M-file panel gate passes at 87 ms (median).
@@ -28,7 +30,8 @@ be run in a later session), **blocked** (could not run, with the reason).
 Needs a decision:
 
 1. The folder pin fix (section 5) is in draft PR #14 and awaits review. Whether to chase the
-   slow unelevated scan into an elevated-created home now or after the later session is open.
+   first-scan slowness (cold V: metadata, section 5) further, which needs an elevated dismount or
+   a reboot, now or after the later session is open.
 2. Whether the walk speed on Windows (section 6) changes the order of the walk research, and
    whether the MFT reader's per-file stat in phase 2 should be replaced before it leaves
    experimental.
@@ -239,14 +242,45 @@ By hand, `ARKOS_HOME=V:\guard\home`:
 The guard leaves the ordinary unelevated run alone: **pass**. The volume by then also held what the
 stopped section 6 run had left of its fixture, hence 34k files.
 
-Finding (unexplained): **the unelevated scan with this home was slow.** It took 95,863 ms, and
-65,323 ms when repeated, for about 34.6k files. The same root scan with a fresh home created
-unelevated (`ARKOS_HOME=V:\probe\home`) took 1,063 ms, and `--path V:\data` and `--path V:\tmp`
-each took under 0.7 s. The slow home was created by the elevated run: `shimatsu.sqlite` and the
-lock file are owned by `BUILTIN\Administrators`, and `logs\arkos.log` has two names. The cause was
-not isolated. It matters because a user who once ran Arkos elevated and then uses the unelevated
-scheduled task would share that ledger. Next step: repeat with an elevated-created home that has
-no hard link, then with the ledger's owner changed, to separate the two.
+Finding: **the slowness does not come from the home.** The unelevated root scan of V: took
+95,863 ms and 65,323 ms into `V:\guard\home`. Follow-up runs on 2026-11-26 evening, all unelevated
+`scan --volume V: --mode walk` (about 34.6k files), each with its own `ARKOS_HOME`:
+
+| Experiment | Home | Run | Wall ms | scan_ms | rollup_ms |
+|---|---|---|---|---|---|
+| E1 fresh home | `V:\probe\e1` | 1 | 58,700 | 55,726 | 12 |
+| E1 | `V:\probe\e1` | 2 | 1,069 | 661 | 40 |
+| E1 | `V:\probe\e1` | 3 | 1,350 | 871 | 12 |
+| E2 user-owned copy of the guard home | `V:\probe\copy1` | 1 | 1,323 | 868 | 12 |
+| E2 | `V:\probe\copy1` | 2 | 1,486 | 934 | 13 |
+| E3 fresh home, log hard-linked | `V:\probe\e3` | 1 | 1,265 | 780 | 10 |
+| E3 | `V:\probe\e3` | 2 | 1,025 | 728 | 12 |
+| E6 the guard home itself | `V:\guard\home` | 1 | 1,816 | 1,033 | 48 |
+| E7 fresh home, after 10 min idle and two plain listings | `V:\probe\e7` | 1 | 2,086 | 740 | 12 |
+
+The first run into a brand-new home (E1 run 1) took 55,726 ms, as slow as the guard home. The
+guard home, with its Administrators-owned ledger and lock, its second hard link and its three
+snapshots, scanned in 1,033 ms when run again (E6). A user-owned copy of it (E2) and a fresh home
+with a hard-linked log (E3) were also fast. So the owner, the hard link and an earlier snapshot do
+not slow the scan. The ledger settings are the same as a fresh one: the copy is in WAL mode
+(`journal_mode=wal`), `page_size` 4096, `auto_vacuum` 2, `user_version` 1, `freelist_count` 1. The
+defensive settings (`SQLITE_DBCONFIG_DEFENSIVE`, `trusted_schema=OFF`, `quick_check`) are set per
+connection in `src/db/mod.rs` and apply only when `elevated::enter` reports an active guard
+(`src/cli.rs` line 373), so an unelevated run does not use them. The `V:\probe\home` run that took
+1,063 ms had also run about 100 s after the slow guard run, and its home held two earlier
+snapshots (of `V:\data` and `V:\tmp`), so it was not the clean fresh-home case described above.
+
+Cause: the slow runs are the first root walk after a long gap (E1 run 1 came about 7 hours after
+the previous run), and the run right after a slow one is fast. That points at cold file-system
+metadata for V: (the volume's directory entries not yet cached, possibly with Defender real-time
+protection checking opened files), not at Arkos. A plain `Get-ChildItem V:\ -Recurse -Force`
+after 10 idle minutes took 9,547 ms and 3,459 ms the second time. Confidence is medium: the 10
+minute gap did not reproduce the 55 s, and the cold state cannot be forced without elevation or
+a reboot. No code path in the scan depends on the ledger's owner or on an earlier snapshot:
+`scan_ms` covers the walk and its inserts (`src/scan/mod.rs` lines 208 to 230), and the diff is a
+separate verb. No fix is proposed. To confirm, an elevated step would dismount and remount the VHD
+(or reboot), then time one root scan into a fresh home and into the guard home, and compare with
+Defender real-time protection off for the volume.
 
 ## 6. Budget measurement: 12k run done, 100k run pending
 

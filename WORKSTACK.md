@@ -7,7 +7,7 @@
   - Next: review draft PR mariyaholic/arkos#14 (folder pin fix for `a_pinned_folder_cannot_be_renamed_until_released`, which fails on NTFS) and draft PR mariyaholic/arkos#15 (the `$Extend` metafile fix, unrun on real NTFS); later session with Maria for the installer, panel checklist, fullscreen, battery, idle `schtasks /Run`, uninstall and the 100k-directory `measure.ps1` rerun (the 14:57 rerun did not start, UAC cancelled); the prompt fixes (VHD size, `isLatest`, `RunLevel`, idle wait) are made in PR #13
   - Files: `docs/hand-tests/2026-11-windows.md`, `src/elevated.rs`, `docs/prompts/windows-hand-test.md`, `docs/measurements.md`
   - Verify: `cargo test --test elevated_windows -- --include-ignored` on real Windows; the report's later-session checklist
-  - Blockers: the pin fix needs review; the interactive items need Maria at the keyboard; an unelevated scan into an elevated-created home ran 60 to 90 times slower, cause not isolated
+  - Blockers: the pin fix needs review; the interactive items need Maria at the keyboard; the 60 to 90 times slower unelevated scan is not caused by the home (a fresh home was slow on its first run, the guard home fast on a repeat); cold V: metadata is the suspect and needs an elevated dismount or reboot to confirm
 
 - **Walk throughput** (brief `docs/prompts/walk-speed-research.md`)
   - From→To: claude.review → research team (via Maria)
