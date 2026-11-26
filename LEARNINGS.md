@@ -32,6 +32,42 @@ New entries follow the Structured Incident Memory schema (`arXiv:2611.18856v1`):
 - **Predicted vs observed:** predicted one `schtasks /Create /SC DAILY` line. Observed that the window, the session and the battery and idle conditions all need the task XML, which `schtasks /Create` only accepts as a file (written as UTF-16 with a BOM). Nothing here has run on real Windows yet; hand-test section 9 checks it.
 - **Provenance:** `src/schedule.rs` (`task_xml`), `tests/schedule.rs`; spec section 8 H2 and the H3 kill ("no scan during a game, no scan on battery").
 
+## 2026-11-26: the elevated folder pin does not stop a rename on NTFS
+
+- **Area:** security
+- **Problem cluster:** Windows sharing semantics that Wine and CI never exercised; a test ignored everywhere it could have run
+- **Root cause:** `pin_dir` in `src/elevated.rs` opens each data folder with `FILE_READ_ATTRIBUTES` only and leaves out `FILE_SHARE_DELETE`. Windows leaves handles that hold only attribute access out of sharing checks, so the share mode has no effect and the folder can be renamed while the run holds it. The same file already says so about its check handle.
+- **Rationale:** open the pin with a data access right as well (`FILE_LIST_DIRECTORY` with `FILE_READ_ATTRIBUTES`), so the share mode takes part in the check; keep `a_pinned_folder_cannot_be_renamed_until_released` as the gate and stop ignoring it on real Windows CI runners. The fix goes in its own PR.
+- **Predicted vs observed:** the prompt expected the guard tests to pass on an elevated prompt. Observed 8 of 9 passing; the pin test fails elevated on the VHD and unelevated on C:, so elevation plays no part. The refusals at the start of a run (junction, hard link) work.
+- **Provenance:** hand test section 5, `docs/hand-tests/2026-11-windows.md`; `tests/elevated_windows.rs:147`; the test was `#[ignore]` on Wine and on `windows-latest` CI.
+
+## 2026-11-26: the hand-test prompt assumed a fixture size, a gh field and a scheduler behaviour that do not hold
+
+- **Area:** cli
+- **Problem cluster:** a test prompt written without a Windows machine; assumptions about other tools
+- **Root cause:** three assumptions in `docs/prompts/windows-hand-test.md` did not hold. `gen_tree` sets sizes with `set_len`, which allocates clusters on NTFS, so the 100k fixture needs 7.3 GB and a 2 GB VHD cannot hold it. gh 2.101 has no `isLatest` field for `gh release view --json`. `RunOnlyIfIdle` also holds a run started with `schtasks /Run`, so the task sits in `Queued` and no snapshot appears in 15 seconds; and an exported task drops `<RunLevel>LeastPrivilege</RunLevel>` because it is the default.
+- **Rationale:** workarounds used: a 16 GB expandable VHD on D:, `gh api repos/<owner>/<repo>/releases/latest` (404 means no latest release), the exported XML read as "no RunLevel means LeastPrivilege", and item 9.2 left for an idle machine. The prompt should be updated with each of these before the later session.
+- **Predicted vs observed:** predicted the prompt would run as written apart from the interactive items. Observed four places where it needed a change on the spot, none of them in product code.
+- **Provenance:** hand test sections 2, 3, 6 and 9, `docs/hand-tests/2026-11-windows.md`; `tests/support/fixture.rs` (`set_len`); `src/schedule.rs` (`task_xml`).
+
+## 2026-11-26: the first walk of a VHD on a USB hard disk was 40 to 90 times slower
+
+- **Area:** data
+- **Problem cluster:** one data folder shared by elevated and unelevated runs
+- **Root cause:** cold metadata reads on a USB hard disk after the volume's cache is empty. The VHD file is on D:, an external USB hard disk (WD My Passport, HDD). A remount test (both VHDs detached at 22:08:04 and reattached at 22:09:04, fresh home on each volume) gave a first root walk of 58.8 s on V: (USB disk) and 1.4 s on W: (a copy of the same 34,654 files on a VHDX on the internal SSD); the second walk took 1.1 s on V: and 1.0 s on W:. The home is not the cause: a fresh home also took 55.7 s on its first scan (E1 run 1), and `V:\guard\home` (Administrators-owned ledger and lock, second hard link on the log, three snapshots) scanned in 1.03 s when run again (E6). The defensive ledger settings in `src/db/mod.rs` apply only to elevated runs (`src/cli.rs` line 373). Arkos code is not involved.
+- **Rationale:** no fix is needed in Arkos. The finding changes how the Windows speed figures are read: all were taken on the USB disk, where a cold first walk of 34.6k files costs about 59 s. A rerun with the VHD on the internal SSD would separate disk cost from code cost.
+- **Predicted vs observed:** predicted that ownership, the hard link or the elevated ledger settings would explain it, and that a fresh home would be fast on every run. Observed that a fresh home was slow on its first run, the guard home was fast on a repeat, and the remount reproduced the slow state on demand on the USB disk only. The morning's earlier wording ("suspect", medium confidence) is replaced by this result (high confidence). The 1.06 s fresh-home figure in the first report was not a clean control: that home already held two snapshots and ran about 100 s after a slow scan. A first remount attempt at 21:36 to 21:45 failed because its four scans did not start (exit `0xC0000142`) while the Claude Code session restarted.
+- **Provenance:** hand test section 5, `docs/hand-tests/2026-11-windows.md`; each home's `logs\arkos.log` scan_complete line for E1 to E7 under `V:\probe\`; remount scans of 2026-11-26 22:09 to 22:10 under `%TEMP%\arkos-handtest\logs`; `src/db/mod.rs` (`open_with`), `src/scan/mod.rs` lines 208 to 230.
+
+## 2026-11-26: some tests on Windows leave their fixture folders in %TEMP%
+
+- **Area:** cli
+- **Problem cluster:** test fixtures on Windows that are not deleted when the test ends
+- **Root cause:** not yet found. The day's cargo test runs (morning, and the agent PR work) left 615 `arkos-test-*` folders in `%TEMP%`, 3.58 GB in all, created between 10:49 and 16:56; `arkos-test-18960-treemap-2` is an example at 0.22 GB each. Possible causes are a fixture that keeps a handle open or an ACL that blocks deletion; neither has been checked.
+- **Rationale:** the folders were deleted at about 22:20 with Maria's yes. A separate check should list which tests leave folders behind (compare `%TEMP%` before and after each test binary) and then fix the drop path of the fixture.
+- **Predicted vs observed:** predicted that test fixtures clean up after themselves, as on Linux. Observed 615 leftover folders after one day of runs.
+- **Provenance:** hand test section 10, `docs/hand-tests/2026-11-windows.md`; folder count and size taken from `%TEMP%` before the cleanup.
+
 ## 2026-11-26: fix for the elevated folder pin (follow-up to the hand-test entry)
 
 - **Area:** security

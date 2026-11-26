@@ -70,7 +70,11 @@ Get-ChildItem $dl -File | Where-Object Name -ne 'SHA256SUMS.txt' | Get-FileHash 
 ```
 
 Every hash must match its line in `SHA256SUMS.txt`. Check that the release is marked prerelease and
-not latest (`gh release view v0.2.0-exp.1 --json isPrerelease,isLatest`). Then run the installer
+not latest. `gh release view --json isLatest` does not exist in gh 2.101, so use
+`gh release view v0.2.0-exp.1 --json isPrerelease` for the prerelease flag and
+`gh api repos/mariyaholic/arkos/releases/latest` for the latest check: a 404 means the repository has
+no latest release, and any other answer passes only when its `tag_name` differs from
+`v0.2.0-exp.1`. Then run the installer
 (`arkos-0.2.0-exp.1-windows-x64-setup.exe`), open a new terminal and record `arkos --version`,
 `arkos probe` and `arkos paths`. Uninstall it from Settings > Apps at the end of the session (after
 section 9) and note whether `%LOCALAPPDATA%\mariyaholic\shimatsu` was kept (it should be, without
@@ -79,12 +83,15 @@ section 9) and note whether `%LOCALAPPDATA%\mariyaholic\shimatsu` was kept (it s
 
 ## 3. Test volume
 
-Create a 2 GB VHD formatted NTFS and mounted as `V:` (Administrator PowerShell):
+Create a 16 GB expandable VHDX formatted NTFS and mounted as `V:` (Administrator PowerShell). The
+100k-file fixture of section 6 needs about 7.3 GB, because `gen_tree` sets file sizes with `set_len`,
+which allocates clusters on NTFS. Put the VHDX on a drive with at least that much free space; it
+grows as the fixture is written.
 
 ```powershell
 $vhd = "$env:TEMP\arkos-handtest\arkos-test.vhdx"
 @"
-create vdisk file="$vhd" maximum=2048 type=expandable
+create vdisk file="$vhd" maximum=16384 type=expandable
 select vdisk file="$vhd"
 attach vdisk
 create partition primary
@@ -217,17 +224,27 @@ $env:ARKOS_HOME = 'V:\sched\home'
 & $arkos schedule status
 schtasks /Query /TN "\mariyaholic\Arkos quiet snapshot" /XML
 schtasks /Run /TN "\mariyaholic\Arkos quiet snapshot"
-Start-Sleep 15; & $arkos schedule status; & $arkos list
+schtasks /Query /TN "\mariyaholic\Arkos quiet snapshot" /FO LIST     # Status: Queued until the machine is idle
+```
+
+`RunOnlyIfIdle` also holds a run started with `schtasks /Run`. The task stays `Queued` until the
+machine has been idle for about 5 minutes. Leave the keyboard and mouse alone for 6 minutes, polling
+the status line every 30 seconds, and then run:
+
+```powershell
+& $arkos schedule status; & $arkos list
 ```
 
 Check and record:
 
-1. Install needs no elevation and shows no UAC prompt. The task XML has `LeastPrivilege`,
-   `InteractiveToken`, `DisallowStartIfOnBatteries`, `RunOnlyIfIdle` and an action that starts
-   `conhost.exe --headless` with `--home V:\sched\home`.
-2. `schtasks /Run` takes a snapshot with no console window appearing at any point. `schedule status`
-   says `Scanned`; `arkos list` shows it with the label `scheduled`; Task Scheduler's Last Run
-   Result is `0x0`.
+1. Install needs no elevation and shows no UAC prompt. The task XML has `InteractiveToken`, either
+   `<RunLevel>LeastPrivilege</RunLevel>` or no `RunLevel` element (an export drops the element
+   because `LeastPrivilege` is the default, so both pass), `DisallowStartIfOnBatteries`,
+   `RunOnlyIfIdle` and an action that starts `conhost.exe --headless` with
+   `--home V:\sched\home`.
+2. `schtasks /Run` takes a snapshot, after the idle wait described above, with no console window
+   appearing at any point. `schedule status` says `Scanned`; `arkos list` shows it with the label
+   `scheduled`; Task Scheduler's Last Run Result is `0x0`.
 3. Fullscreen skip: run `Start-Sleep 20; & $arkos schedule run --volume V: --path V:\alerts\tree`
    and within 20 seconds put a game in exclusive or borderless fullscreen (or start a PowerPoint
    slideshow with F5). Expect `skipped` and a status reason naming the game or fullscreen app.
