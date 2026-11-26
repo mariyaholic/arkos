@@ -221,9 +221,9 @@ only. Windows leaves handles that hold only attribute access out of sharing chec
 `FILE_SHARE_DELETE` does not stop a rename or delete. The same file says so at line 300 for the
 check handle ("Attribute-only access takes no part in sharing checks"). Suggested fix, for a
 separate PR: open the pin with `FILE_LIST_DIRECTORY` (or `FILE_READ_DATA`, same bit) plus
-`FILE_READ_ATTRIBUTES`, keep the share mode, and keep the test as the gate. The fix is in draft PR #14. Until it merges,
-the refusals at the start of a run work, but the pin does not close the window between the check
-and the writes that `docs/elevated-writes.md` describes.
+`FILE_READ_ATTRIBUTES`, keep the share mode, and keep the test as the gate. The fix is in draft
+PR #14. Until it merges, the refusals at the start of a run work, but the pin does not close the
+window between the check and the writes that `docs/elevated-writes.md` describes.
 
 `cargo test --test elevated_db -- --nocapture`, exit 0: 4 passed.
 
