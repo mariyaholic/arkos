@@ -15,7 +15,7 @@
   - Next: research team profiles and prototypes; Maria reviews the ranked report and branches
   - Files: `src/scan/walk.rs`, `src/rollup.rs`, `src/db/0001.sql`, `docs/measurements.md`
   - Verify: `scripts/measure.sh`, `scripts/measure.ps1`, `cargo test --release -- --ignored walk_throughput_on_100k`
-  - Blockers: first Windows figure (2026-11-26, elevated, Defender on) is 13,401 files/s at 12k directories, an eighth of Linux; the 100k-directory figure is pending
+  - Blockers: first Windows figure (2026-11-26, elevated, Defender on) is 13,401 files/s at 12k directories, an eighth of Linux, taken on a VHD on a USB hard disk; the 100k-directory figure is pending
 
 - **Schema 0002 layout and the suite ledger version**
   - From→To: claude.review → owner (Maria) and DupliCut

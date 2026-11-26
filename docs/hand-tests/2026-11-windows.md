@@ -34,7 +34,8 @@ Needs a decision:
    a reboot, now or after the later session is open.
 2. Whether the walk speed on Windows (section 6) changes the order of the walk research, and
    whether the MFT reader's per-file stat in phase 2 should be replaced before it leaves
-   experimental.
+   experimental. The Windows figures come from a VHD on a USB hard disk, so they include disk
+   cost; a rerun with the VHD on the internal SSD would separate it.
 3. Prompt fixes: the `isLatest` field, the 2 GB VHD, the exported `RunLevel` and the `schtasks /Run`
    wait (sections 2, 3 and 9). They are made in this PR, in `docs/prompts/windows-hand-test.md`.
 
@@ -64,7 +65,8 @@ Deviations from the prompt, each agreed with Maria at the start of the run:
 - **VHD size and place.** The VHD is 16 GB expandable at `D:\arkos-handtest\arkos-test.vhdx`, not
   2 GB under `%TEMP%`. `gen_tree` sets sizes with `set_len`, which allocates clusters on NTFS, so
   section 6's fixture holds 7.3 GB (`bytes=7330222411`) and cannot fit in 2 GB. C: had 25 GB free
-  and D: 78 GB.
+  and D: 78 GB. D: is an external USB hard disk (WD My Passport, disk 1, HDD) and C: is the
+  internal NVMe SSD (disk 0), so the VHD file sits on a spinning disk.
 
 ## 1. Build and the normal test suite: pass
 
@@ -271,16 +273,24 @@ connection in `src/db/mod.rs` and apply only when `elevated::enter` reports an a
 snapshots (of `V:\data` and `V:\tmp`), so it was not the clean fresh-home case described above.
 
 Cause: the slow runs are the first root walk after a long gap (E1 run 1 came about 7 hours after
-the previous run), and the run right after a slow one is fast. That points at cold file-system
-metadata for V: (the volume's directory entries not yet cached, possibly with Defender real-time
-protection checking opened files), not at Arkos. A plain `Get-ChildItem V:\ -Recurse -Force`
-after 10 idle minutes took 9,547 ms and 3,459 ms the second time. Confidence is medium: the 10
-minute gap did not reproduce the 55 s, and the cold state cannot be forced without elevation or
-a reboot. No code path in the scan depends on the ledger's owner or on an earlier snapshot:
-`scan_ms` covers the walk and its inserts (`src/scan/mod.rs` lines 208 to 230), and the diff is a
-separate verb. No fix is proposed. To confirm, an elevated step would dismount and remount the VHD
-(or reboot), then time one root scan into a fresh home and into the guard home, and compare with
-Defender real-time protection off for the volume.
+the previous run). That points at cold file-system metadata for V: (the volume's directory
+entries not yet cached, possibly with Defender real-time protection checking opened files), not
+at Arkos. The VHD file `D:\arkos-handtest\arkos-test.vhdx` is on D:, an external USB hard disk
+(`Get-PhysicalDisk`: WD My Passport, MediaType HDD, BusType USB; disk 1). A spinning USB disk reads
+cold metadata slowly at random and may spin down when idle, which fits a slow first walk. The
+morning's two slow guard-home runs were consecutive: snapshot 2 at `at=1795667125` (95,863 ms) and
+snapshot 3 at `at=1795668371` (65,323 ms), 1,246 s (about 21 minutes) apart. That contradicts a
+rule that the run after a slow one is fast. The theory covers the pair only if 21 minutes was long
+enough for the disk to idle or for the cache to be displaced (the stopped section 6 fixture
+cleanup had been deleting files on V: earlier). Runs seconds to minutes apart were fast
+(`V:\probe\home` about 100 s after snapshot 3, E1 runs 2 and 3, E6). A plain
+`Get-ChildItem V:\ -Recurse -Force` after 10 idle minutes took 9,547 ms and 3,459 ms the second
+time. Confidence is medium: the 10 minute gap did not reproduce the 55 s, and the cold state
+cannot be forced without elevation or a reboot. No code path in the scan depends on the ledger's
+owner or on an earlier snapshot: `scan_ms` covers the walk and its inserts (`src/scan/mod.rs`
+lines 208 to 230), and the diff is a separate verb. No fix is proposed. To confirm, an elevated
+step would dismount and remount the VHD (or reboot), then time one root scan into a fresh home and
+into the guard home, and compare with Defender real-time protection off for the volume.
 
 ## 6. Budget measurement: 12k run done, 100k run pending
 
@@ -317,6 +327,8 @@ Reading the numbers:
   Section 4's log puts the time in phase 2 (`phase2_ms=3181` of 3,310 for 21k records), where
   each file is opened by FRN to read its size.
 - Peak working set, DB bytes, rollup, diff, tree and `list` are inside their gates.
+- The walk and MFT figures come from a VHD on a USB hard disk (section 0), so they mix disk cost
+  with code cost. A rerun with the VHD on the internal SSD would separate them.
 
 ## 7. Desktop panel: later
 
