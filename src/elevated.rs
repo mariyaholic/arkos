@@ -2,8 +2,8 @@
 //!
 //! An elevated token reaches the user's data directory, which unelevated code running as the same
 //! user can change. When [`crate::volumes::is_elevated`] is true, [`enter`] opens every folder from
-//! the data root down to `logs` without `FILE_SHARE_DELETE`, so none of them can be renamed,
-//! deleted or turned into a junction while the run lasts. It refuses (exit 4) on a reparse point,
+//! the data root down to `logs` with list access and without `FILE_SHARE_DELETE`, so none of them
+//! can be renamed, deleted or turned into a junction while the run lasts. It refuses (exit 4) on a reparse point,
 //! on a final path that differs from the expected one, and on a fixed file that is a reparse point
 //! or has more than one hard link. It never falls back to another directory. The design is in
 //! `docs/elevated-writes.md`.
@@ -146,8 +146,8 @@ mod win {
         GetFileInformationByHandleEx, GetFinalPathNameByHandleW, GetLongPathNameW,
         BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
         FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, OPEN_EXISTING, VOLUME_NAME_DOS,
+        FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, VOLUME_NAME_DOS,
     };
 
     fn wide(path: &Path) -> Vec<u16> {
@@ -170,7 +170,8 @@ mod win {
         })
     }
 
-    /// Create `dir` if it is missing, open it without `FILE_SHARE_DELETE` and check it.
+    /// Create `dir` if it is missing, open it with list access and without `FILE_SHARE_DELETE`,
+    /// and check it.
     fn pin_dir(dir: &Path) -> Result<OwnedHandle> {
         let name = wide(dir);
         // SAFETY: `name` is a NUL-terminated wide string that outlives the call.
@@ -181,11 +182,16 @@ mod win {
                 return Err(io("create arkos directory", err));
             }
         }
-        // SAFETY: as above. No `FILE_SHARE_DELETE`: that is what pins the folder.
+        // Leaving out `FILE_SHARE_DELETE` pins the folder only when the handle also holds a data
+        // right: Windows skips the sharing check for a handle with only attribute or
+        // synchronize access, so a rename would still succeed. `FILE_LIST_DIRECTORY` takes part
+        // in sharing, and `FILE_SHARE_READ | FILE_SHARE_WRITE` still lets Arkos and others create,
+        // rename and delete files inside the folder.
+        // SAFETY: as above.
         let raw = unsafe {
             CreateFileW(
                 name.as_ptr(),
-                FILE_READ_ATTRIBUTES,
+                FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
                 std::ptr::null(),
                 OPEN_EXISTING,

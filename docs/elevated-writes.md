@@ -49,9 +49,12 @@ For each directory from the data root down (`%LOCALAPPDATA%`, `mariyaholic`, `sh
 `locks` and `logs`; with `ARKOS_HOME`, from that folder down):
 
 1. Create it if missing (`CreateDirectoryW`; an existing reparse point fails the next step).
-2. Open it with `CreateFileW(FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
-   FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)`, deliberately without
-   `FILE_SHARE_DELETE`.
+2. Open it with `CreateFileW(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, FILE_SHARE_READ |
+   FILE_SHARE_WRITE, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)`, deliberately
+   without `FILE_SHARE_DELETE`. The handle needs a data right such as `FILE_LIST_DIRECTORY`:
+   Windows leaves a handle with only attribute access out of sharing checks, so with
+   `FILE_READ_ATTRIBUTES` alone the folder could still be renamed (found in the 2026-11-26
+   Windows hand test).
 3. Refuse (exit 4, `Refused`) when `GetFileInformationByHandleEx(FileAttributeTagInfo)` shows
    `FILE_ATTRIBUTE_REPARSE_POINT`, or when `GetFinalPathNameByHandleW` differs from the expected
    path (ignoring case and the `\\?\` prefix).
