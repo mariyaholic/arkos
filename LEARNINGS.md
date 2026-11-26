@@ -32,3 +32,11 @@ New entries follow the Structured Incident Memory schema (`arXiv:2611.18856v1`):
 - **Predicted vs observed:** predicted one `schtasks /Create /SC DAILY` line. Observed that the window, the session and the battery and idle conditions all need the task XML, which `schtasks /Create` only accepts as a file (written as UTF-16 with a BOM). Nothing here has run on real Windows yet; hand-test section 9 checks it.
 - **Provenance:** `src/schedule.rs` (`task_xml`), `tests/schedule.rs`; spec section 8 H2 and the H3 kill ("no scan during a game, no scan on battery").
 
+## 2026-11-26: fix for the elevated folder pin (follow-up to the hand-test entry)
+
+- **Area:** security
+- **Problem cluster:** Windows sharing semantics that Wine and CI never exercised
+- **Root cause:** the hand-test entry "the elevated folder pin does not stop a rename on NTFS" (mariyaholic/arkos#13) has the cause: `pin_dir` held only `FILE_READ_ATTRIBUTES`, and Windows leaves attribute-only handles out of sharing checks.
+- **Rationale:** `pin_dir` now opens each folder with `FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES` and the same share mode. The pin test is no longer ignored, so `windows-latest` CI runs it on NTFS; it also creates, renames and deletes a log inside a pinned folder, which the share mode must still allow. Wine runs pass `--skip a_pinned_folder`.
+- **Predicted vs observed:** predicted a one-line access-mask change. Observed exactly that: on this PC (Windows 11, `stable-x86_64-pc-windows-gnu`, unelevated) the pin test failed before the change with "a pinned folder was renamed" and passes after it, with the full suite green.
+- **Provenance:** `src/elevated.rs` (`pin_dir`), `tests/elevated_windows.rs`, `docs/elevated-writes.md` D2; branch `fix/elevated-folder-pin`.
