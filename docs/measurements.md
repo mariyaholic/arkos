@@ -155,4 +155,4 @@ Reading the numbers:
   guard and Defender have not been separated from the walk's own cost yet.
 - The MFT reader spends nearly all its time in phase 2, which opens each file by FRN to read its
   size; at this rate 1M files take more than 5 minutes.
-- The 100k-directory column waits for a rerun later on 2026-11-26.
+- The 100k-directory column waits for the later hands-on session; the 14:57 rerun on 2026-11-26 did not start because the UAC prompt was cancelled.

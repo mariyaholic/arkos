@@ -22,7 +22,8 @@ be run in a later session), **blocked** (could not run, with the reason).
 - The scheduled task installs unelevated with the expected XML and removes cleanly. `schtasks /Run`
   only queued it, because `RunOnlyIfIdle` holds runs on demand too.
 - Not run yet: the installer, the panel checklist, Narrator, the fullscreen, battery and mid-scan
-  checks, and the 100k-directory measurement (rescheduled the same day).
+  checks, and the 100k-directory measurement (the 14:57 rerun did not start because the UAC prompt
+  was cancelled at 14:59; it waits for the later session).
 
 Needs a decision:
 
@@ -32,7 +33,7 @@ Needs a decision:
    whether the MFT reader's per-file stat in phase 2 should be replaced before it leaves
    experimental.
 3. Prompt fixes: the `isLatest` field, the 2 GB VHD, the exported `RunLevel` and the `schtasks /Run`
-   wait (sections 2, 3 and 9).
+   wait (sections 2, 3 and 9). They are made in this PR, in `docs/prompts/windows-hand-test.md`.
 
 ## 0. Machine and tools
 
@@ -246,13 +247,14 @@ not isolated. It matters because a user who once ran Arkos elevated and then use
 scheduled task would share that ledger. Next step: repeat with an elevated-created home that has
 no hard link, then with the ledger's owner changed, to separate the two.
 
-## 6. Budget measurement: 12k run done, 100k run rescheduled
+## 6. Budget measurement: 12k run done, 100k run pending
 
 Elevated, `TMP=TEMP=V:\tmp`, `ARKOS_MFT_VOLUME=V:`, GNU release build.
 `pwsh -File scripts\measure.ps1 -Files 100000 -Dirs 12000` printed its results; the run was then
 stopped during the script's own fixture cleanup (`Remove-Item` over 112k entries), at Maria's
-request, to free the machine. The `-Dirs 100000` run had not started; it is rescheduled for
-14:57 the same day and its column follows in a later commit.
+request, to free the machine. The `-Dirs 100000` run had not started. The rerun planned for 14:57
+did not start, because the UAC prompt was cancelled at 14:59 and Maria was away. The column waits
+for the later session.
 
 | Row | Windows, 12k dirs | Windows, 100k dirs | Linux 2026-11-25, 12k dirs | Gate (spec section 6) |
 |---|---|---|---|---|
@@ -346,4 +348,6 @@ With Maria at the keyboard and V: attached:
    the task is gone.
 2. Section 7: the eleven panel items.
 3. Section 9: items 2 to 6, leaving the PC idle 5 minutes for item 2.
-4. Detach the VHD.
+4. Section 6: `pwsh -File scripts\measure.ps1 -Files 100000 -Dirs 100000` elevated, and fill the
+   100k-directory column.
+5. Detach the VHD.
