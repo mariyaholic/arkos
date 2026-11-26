@@ -32,7 +32,6 @@ New entries follow the Structured Incident Memory schema (`arXiv:2611.18856v1`):
 - **Predicted vs observed:** predicted one `schtasks /Create /SC DAILY` line. Observed that the window, the session and the battery and idle conditions all need the task XML, which `schtasks /Create` only accepts as a file (written as UTF-16 with a BOM). Nothing here has run on real Windows yet; hand-test section 9 checks it.
 - **Provenance:** `src/schedule.rs` (`task_xml`), `tests/schedule.rs`; spec section 8 H2 and the H3 kill ("no scan during a game, no scan on battery").
 
-
 ## 2026-11-26: the MFT reader counted NTFS metafiles under $Extend as late files and denied
 
 - **Area:** data
