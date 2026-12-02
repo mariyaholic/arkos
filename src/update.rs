@@ -830,11 +830,9 @@ mod windows {
             Ok(status)
         }
         fn location(&self) -> Result<String> {
-            let query = |buffer: *mut c_void, bytes: &mut u32| {
-                self.header(WINHTTP_QUERY_LOCATION, buffer, bytes)
-            };
             let mut bytes = 0;
-            if query(null_mut(), &mut bytes) != 0 {
+            // SAFETY: null buffer with bytes == 0 queries the required byte length.
+            if unsafe { self.header(WINHTTP_QUERY_LOCATION, null_mut(), &mut bytes) } != 0 {
                 return Err(Error::Input("empty release redirect Location".into()));
             }
             let error = io::Error::last_os_error();
@@ -842,8 +840,15 @@ mod windows {
                 return Err(Error::io("size HTTP Location header")(error));
             }
             let mut value = vec![0u16; (bytes as usize).div_ceil(size_of::<u16>())];
+            // SAFETY: value is allocated to hold at least `bytes` bytes.
             check(
-                query(value.as_mut_ptr().cast(), &mut bytes),
+                unsafe {
+                    self.header(
+                        WINHTTP_QUERY_LOCATION,
+                        value.as_mut_ptr().cast(),
+                        &mut bytes,
+                    )
+                },
                 "read HTTP Location header",
             )?;
             String::from_utf16(&value[..bytes as usize / size_of::<u16>()])
