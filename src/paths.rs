@@ -92,3 +92,80 @@ impl Paths {
         Ok(())
     }
 }
+
+static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+struct TempGuard(Option<PathBuf>);
+impl Drop for TempGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+pub(crate) fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+pub(crate) fn temp_name(prefix: &str) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{prefix}-{}-{nanos}-{seq}", std::process::id())
+}
+
+/// Write `bytes` to `path` atomically via a sibling temp file, fsync, and rename.
+pub(crate) fn atomic_write(
+    path: &Path,
+    bytes: &[u8],
+    prefix: &str,
+    context: &'static str,
+) -> Result<()> {
+    use std::io::Write;
+    let dir = parent_dir(path);
+    let write = || -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        let (mut guard, mut file) = loop {
+            let tmp = dir.join(temp_name(prefix));
+            match std::fs::File::create_new(&tmp) {
+                Ok(f) => break (TempGuard(Some(tmp)), f),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        };
+        let res = file.write_all(bytes).and_then(|()| file.sync_all());
+        drop(file);
+        res?;
+        std::fs::rename(guard.0.as_ref().expect("temp path"), path)?;
+        guard.0 = None;
+        Ok(())
+    };
+    write().map_err(|source| Error::Io { context, source })
+}
+
+/// Create a new file at `path` (creating parent directories if `create_parent` is true),
+/// returning `Error::Refused` if the file already exists.
+pub(crate) fn create_new_file(
+    path: &Path,
+    create_parent: bool,
+    exists_label: &str,
+    context: &'static str,
+) -> Result<std::fs::File> {
+    if create_parent {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|source| Error::Io { context, source })?;
+        }
+    }
+    std::fs::File::create_new(path).map_err(|source| {
+        if source.kind() == std::io::ErrorKind::AlreadyExists {
+            Error::Refused(format!("{exists_label}: {}", path.display()))
+        } else {
+            Error::Io { context, source }
+        }
+    })
+}
