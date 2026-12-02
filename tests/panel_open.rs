@@ -112,8 +112,7 @@ fn build_ledger(conn: &mut Connection) -> (i64, i64) {
     )
     .unwrap();
     tx.commit().unwrap();
-    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); ANALYZE;")
-        .unwrap();
+    support::batch(conn, "PRAGMA wal_checkpoint(TRUNCATE); ANALYZE;");
     (snapshot, files)
 }
 
@@ -178,9 +177,7 @@ fn panel_opens_a_1m_file_snapshot_under_500_ms() {
 #[test]
 fn the_treemap_query_reads_folders_by_size_index_only() {
     let env = Env::new("panel-open-plan");
-    env.conn
-        .execute_batch("INSERT INTO arkos_snapshots(volume, root, mode, elevated, state, started_at) VALUES ('V:', 'V:\\', 'walk', 0, 'complete', 1)")
-        .unwrap();
+    support::batch(&env.conn, "INSERT INTO arkos_snapshots(volume, root, mode, elevated, state, started_at) VALUES ('V:', 'V:\\', 'walk', 0, 'complete', 1)");
     let plan: Vec<String> = {
         let mut stmt = env
             .conn

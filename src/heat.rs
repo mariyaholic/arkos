@@ -1,9 +1,5 @@
-//! Age and type heat for treemap tiles.
-//!
-//! A treemap shows a bounded set of folders (the "mapped" folders). Every file in the snapshot
-//! belongs to the nearest mapped folder at or above it, so one pass over `arkos_files` gives each
-//! mapped folder the bytes, the byte-weighted age and the bytes per file type of everything it
-//! holds that no mapped subfolder shows. [`HeatMap::cumulative`] adds those up the mapped tree.
+//! Byte-weighted age and file type for treemap tiles.
+//! Each file contributes to its nearest mapped ancestor. Cumulative heat includes mapped children.
 
 use crate::db::map_db_err;
 use crate::exit::Result;
@@ -36,31 +32,23 @@ impl TypeGroup {
         TypeGroup::Other,
     ];
 
+    const NAMES: [(&'static str, &'static str); 8] = [
+        ("video", "Video"),
+        ("images", "Images"),
+        ("audio", "Audio"),
+        ("archives", "Archives and disk images"),
+        ("documents", "Documents"),
+        ("code", "Code and data"),
+        ("programs", "Programs"),
+        ("other", "Other"),
+    ];
+
     pub fn label(self) -> &'static str {
-        match self {
-            TypeGroup::Video => "Video",
-            TypeGroup::Images => "Images",
-            TypeGroup::Audio => "Audio",
-            TypeGroup::Archives => "Archives and disk images",
-            TypeGroup::Documents => "Documents",
-            TypeGroup::Code => "Code and data",
-            TypeGroup::Programs => "Programs",
-            TypeGroup::Other => "Other",
-        }
+        Self::NAMES[self.index()].1
     }
 
-    /// The short name used on the command line.
     pub fn key(self) -> &'static str {
-        match self {
-            TypeGroup::Video => "video",
-            TypeGroup::Images => "images",
-            TypeGroup::Audio => "audio",
-            TypeGroup::Archives => "archives",
-            TypeGroup::Documents => "documents",
-            TypeGroup::Code => "code",
-            TypeGroup::Programs => "programs",
-            TypeGroup::Other => "other",
-        }
+        Self::NAMES[self.index()].0
     }
 
     fn index(self) -> usize {
@@ -68,10 +56,7 @@ impl TypeGroup {
     }
 
     pub fn from_ext(ext: Option<&str>) -> TypeGroup {
-        let Some(ext) = ext else {
-            return TypeGroup::Other;
-        };
-        match ext {
+        match ext.unwrap_or_default() {
             "mp4" | "mkv" | "mov" | "avi" | "webm" | "wmv" | "m4v" | "flv" | "mpg" | "mpeg"
             | "ts" | "m2ts" | "vob" => TypeGroup::Video,
             "jpg" | "jpeg" | "png" | "gif" | "bmp" | "webp" | "heic" | "heif" | "tif" | "tiff"
@@ -226,19 +211,15 @@ pub fn heat_map(
     let mapped_ids: HashSet<i64> = mapped.iter().map(|(id, _)| *id).collect();
 
     // Nearest mapped folder at or above every folder of the snapshot.
-    let mut parent: HashMap<i64, Option<i64>> = HashMap::new();
-    {
+    let parent: HashMap<i64, Option<i64>> = {
         let mut stmt = conn
             .prepare("SELECT id, parent_id FROM arkos_dirs WHERE snapshot_id = ?1")
             .map_err(map_db_err)?;
         let rows = stmt
-            .query_map([snapshot], |r| Ok((r.get::<_, i64>(0)?, r.get(1)?)))
+            .query_map([snapshot], |r| Ok((r.get(0)?, r.get(1)?)))
             .map_err(map_db_err)?;
-        for row in rows {
-            let (id, p) = row.map_err(map_db_err)?;
-            parent.insert(id, p);
-        }
-    }
+        rows.collect::<rusqlite::Result<_>>().map_err(map_db_err)?
+    };
     let mut owner: HashMap<i64, Option<i64>> = HashMap::with_capacity(parent.len());
     let mut chain = Vec::new();
     for &start in parent.keys() {
@@ -279,8 +260,7 @@ pub fn heat_map(
             .add_file(size, age_days, TypeGroup::from_ext(ext.as_deref()));
     }
 
-    // Children before parents: a mapped folder's depth order is not known here, so walk each
-    // folder's own heat up through its mapped ancestors.
+    // Add each folder's own heat to every mapped ancestor.
     let mapped_parent: HashMap<i64, Option<i64>> = mapped.iter().copied().collect();
     let mut cumulative: HashMap<i64, TileHeat> = HashMap::with_capacity(mapped.len());
     for (id, heat) in &own {

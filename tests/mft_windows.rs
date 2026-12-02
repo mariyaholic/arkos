@@ -117,5 +117,4 @@ fn walk_matches_mft_on_the_same_tree() {
     let from_mft = files_under(&env.conn, mft_id, &tree_display);
     assert_eq!(from_walk.len(), 400);
     assert_eq!(from_walk, from_mft);
-    let _ = std::fs::remove_dir_all(&scratch);
 }

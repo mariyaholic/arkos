@@ -1,81 +1,55 @@
 //! Snapshot retention, abandoned-scan sweeper, and bounded incremental vacuum.
 
-use crate::db::map_db_err;
+use super::{map_db_err, table_exists};
 use crate::exit::Result;
 use crate::lock::VolumeLock;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, Transaction, TransactionBehavior};
 use serde::Serialize;
 use std::path::Path;
 
 const STALE_RUNNING_AGE_SECS: i64 = 24 * 3600;
 const INCREMENTAL_VACUUM_THRESHOLD_BYTES: u64 = 32 * 1024 * 1024;
 
-/// Mark stale `running` snapshots older than 24 hours as `abandoned`.
-pub fn sweep_abandoned(conn: &Connection) -> Result<usize> {
-    let now = crate::fmt::unix_now();
-    sweep_abandoned_at(conn, now)
-}
-
-fn has_snapshots_table(conn: &Connection) -> Result<bool> {
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='arkos_snapshots')",
-        [],
-        |r| r.get(0),
-    )
-    .map_err(map_db_err)
-}
-
-/// Testable variant of [`sweep_abandoned`] with explicit current timestamp.
-pub fn sweep_abandoned_at(conn: &Connection, now: i64) -> Result<usize> {
-    if !has_snapshots_table(conn)? {
-        return Ok(0);
-    }
-    let cutoff = now - STALE_RUNNING_AGE_SECS;
-    let changed = conn
-        .execute(
-            "UPDATE arkos_snapshots SET state = 'abandoned', finished_at = ?1
-             WHERE state = 'running' AND started_at < ?2",
-            params![now, cutoff],
-        )
-        .map_err(map_db_err)?;
-    Ok(changed)
-}
-
-/// Mark `running` snapshots `abandoned` when nothing holds their volume lock.
-///
-/// A scan holds its volume lock from before it inserts the `running` row until after it sets the
-/// final state, and the OS drops the lock when the process dies. So a `running` row whose lock
-/// can be taken without waiting belongs to a dead scan. When the lock directory cannot be used,
-/// the row falls back to the 24 hour rule.
-pub fn sweep_abandoned_with_locks(conn: &Connection, locks_dir: &Path, now: i64) -> Result<usize> {
-    if !has_snapshots_table(conn)? {
-        return Ok(0);
-    }
+pub(crate) fn running_rows(conn: &Connection) -> Result<Vec<(i64, String, i64)>> {
     let mut stmt = conn
-        .prepare("SELECT id, volume, started_at FROM arkos_snapshots WHERE state = 'running'")
+        .prepare("SELECT id, volume, started_at FROM arkos_snapshots WHERE state = 'running' ORDER BY id")
         .map_err(map_db_err)?;
-    let running: Vec<(i64, String, i64)> = stmt
+    let rows = stmt
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .map_err(map_db_err)?
-        .collect::<std::result::Result<_, _>>()
         .map_err(map_db_err)?;
-    drop(stmt);
+    rows.collect::<rusqlite::Result<_>>().map_err(map_db_err)
+}
 
-    let mut changed = 0usize;
-    for (id, volume, started_at) in running {
-        let dead = match VolumeLock::is_free(locks_dir, &volume) {
-            Ok(free) => free,
-            Err(_) => started_at < now - STALE_RUNNING_AGE_SECS,
-        };
-        if dead {
-            changed += conn
-                .execute(
-                    "UPDATE arkos_snapshots SET state = 'abandoned', finished_at = ?1
-                     WHERE id = ?2 AND state = 'running'",
-                    params![now, id],
-                )
-                .map_err(map_db_err)?;
-        }
+pub(crate) fn scan_is_running(locks: &Path, volume: &str, started: i64, now: i64) -> bool {
+    VolumeLock::is_free(locks, volume).map_or_else(
+        |_| started >= now.saturating_sub(STALE_RUNNING_AGE_SECS),
+        |free| !free,
+    )
+}
+
+/// Abandon rows with free volume locks. Use the row's age when probing a lock fails.
+pub fn sweep_abandoned_with_locks(conn: &Connection, locks_dir: &Path, now: i64) -> Result<usize> {
+    let is_dead = |(_, volume, started): &(i64, String, i64)| {
+        !scan_is_running(locks_dir, volume, *started, now)
+    };
+    if !table_exists(conn, "arkos_snapshots")? || !running_rows(conn)?.iter().any(is_dead) {
+        return Ok(0);
+    }
+    // Recheck under a write transaction because SQLite can reuse a deleted snapshot ID.
+    let tx = conn
+        .is_autocommit()
+        .then(|| Transaction::new_unchecked(conn, TransactionBehavior::Immediate))
+        .transpose()
+        .map_err(map_db_err)?;
+    let mut changed = 0;
+    for (id, _, _) in running_rows(conn)?.into_iter().filter(is_dead) {
+        changed += conn.execute(
+            "UPDATE arkos_snapshots SET state = 'abandoned', finished_at = ?1 WHERE id = ?2 AND state = 'running'",
+            params![now, id],
+        ).map_err(map_db_err)?;
+    }
+    if let Some(tx) = tx {
+        tx.commit().map_err(map_db_err)?;
     }
     Ok(changed)
 }
@@ -91,27 +65,30 @@ pub struct PruneCandidate {
     pub bytes: i64,
 }
 
-/// List the snapshots a prune would delete.
-///
-/// Snapshots are grouped by `(volume, root)`, so a subtree scan never pushes out a full-volume
-/// snapshot. In each group the newest `keep` completed snapshots stay and older completed ones
-/// are candidates. `failed` and `abandoned` rows are always candidates, whatever the number of
-/// completed snapshots, because they cannot be diffed and an abandoned scan may hold partial
-/// rows. `running` snapshots are never candidates. [`prune_completed`] deletes exactly this list.
+const PRUNE_PLAN: &str = "
+    WITH ranked AS (
+        SELECT id, volume, root, state, started_at, bytes, SUM(state = 'complete') OVER (
+            PARTITION BY volume, root ORDER BY started_at DESC, id DESC
+        ) AS completed
+        FROM arkos_snapshots WHERE state <> 'running' AND (?1 IS NULL OR volume = ?1)
+    ), candidates AS (
+        SELECT id, volume, root, state, started_at, bytes FROM ranked
+        WHERE state <> 'complete' OR completed > ?2
+    )";
+
+/// List failed and abandoned snapshots and completed ones beyond `keep` for each volume and root.
 pub fn plan_prune(
     conn: &Connection,
     volume_filter: Option<&str>,
     keep: u32,
 ) -> Result<Vec<PruneCandidate>> {
     let mut stmt = conn
-        .prepare(
-            "SELECT id, volume, root, state, started_at, bytes FROM arkos_snapshots
-             WHERE state <> 'running' AND (?1 IS NULL OR volume = ?1)
-             ORDER BY volume, root, started_at DESC, id DESC",
-        )
+        .prepare(&format!(
+            "{PRUNE_PLAN} SELECT * FROM candidates ORDER BY volume, root, started_at DESC, id DESC"
+        ))
         .map_err(map_db_err)?;
     let rows = stmt
-        .query_map(params![volume_filter], |r| {
+        .query_map(params![volume_filter, keep], |r| {
             Ok(PruneCandidate {
                 id: r.get(0)?,
                 volume: r.get(1)?,
@@ -122,68 +99,30 @@ pub fn plan_prune(
             })
         })
         .map_err(map_db_err)?;
-    let mut all = Vec::new();
-    for row in rows {
-        all.push(row.map_err(map_db_err)?);
-    }
-
-    let keep = keep as usize;
-    let mut out = Vec::new();
-    let mut start = 0;
-    while start < all.len() {
-        let mut end = start + 1;
-        while end < all.len()
-            && all[end].volume == all[start].volume
-            && all[end].root == all[start].root
-        {
-            end += 1;
-        }
-        let group = &all[start..end];
-        let complete: Vec<&PruneCandidate> =
-            group.iter().filter(|c| c.state == "complete").collect();
-        for c in group {
-            let drop_it = if c.state == "complete" {
-                complete
-                    .iter()
-                    .position(|x| x.id == c.id)
-                    .is_some_and(|rank| rank >= keep)
-            } else {
-                true
-            };
-            if drop_it {
-                out.push(c.clone());
-            }
-        }
-        start = end;
-    }
-    Ok(out)
+    rows.collect::<rusqlite::Result<_>>().map_err(map_db_err)
 }
 
-/// Delete the snapshots [`plan_prune`] lists, leaving `running` snapshots untouched.
-///
-/// Only runs `PRAGMA incremental_vacuum(2048)` when freelist exceeds 32 MiB; never runs full `VACUUM`.
+/// Use one statement so pruning evaluates and deletes candidates against the same ledger state.
 pub fn prune_completed(conn: &Connection, volume_filter: Option<&str>, keep: u32) -> Result<usize> {
-    let plan = plan_prune(conn, volume_filter, keep)?;
-    let mut deleted_total = 0usize;
-    for candidate in &plan {
-        deleted_total += conn
-            .execute("DELETE FROM arkos_snapshots WHERE id = ?1", [candidate.id])
-            .map_err(map_db_err)?;
+    let deleted = conn
+        .execute(
+            &format!(
+                "{PRUNE_PLAN} DELETE FROM arkos_snapshots WHERE id IN (SELECT id FROM candidates)"
+            ),
+            params![volume_filter, keep],
+        )
+        .map_err(map_db_err)?;
+    if deleted > 0 {
+        let pragma = |name| {
+            conn.pragma_query_value::<u64, _>(None, name, |r| r.get(0))
+                .map_err(map_db_err)
+        };
+        if pragma("freelist_count")?.saturating_mul(pragma("page_size")?)
+            > INCREMENTAL_VACUUM_THRESHOLD_BYTES
+        {
+            conn.execute_batch("PRAGMA incremental_vacuum(2048);")
+                .map_err(map_db_err)?;
+        }
     }
-
-    if deleted_total > 0 {
-        maybe_incremental_vacuum(conn)?;
-    }
-    Ok(deleted_total)
-}
-
-fn maybe_incremental_vacuum(conn: &Connection) -> Result<bool> {
-    let page_size: u64 = conn.pragma_query_value(None, "page_size", |r| r.get(0))?;
-    let freelist_count: u64 = conn.pragma_query_value(None, "freelist_count", |r| r.get(0))?;
-    if freelist_count.saturating_mul(page_size) > INCREMENTAL_VACUUM_THRESHOLD_BYTES {
-        conn.execute_batch("PRAGMA incremental_vacuum(2048);")
-            .map_err(map_db_err)?;
-        return Ok(true);
-    }
-    Ok(false)
+    Ok(deleted)
 }

@@ -1,3 +1,5 @@
+mod support;
+
 use arkos::exit::Error;
 use arkos::update::{
     available_update, checksums_download_url, installer_asset_name, installer_download_url,
@@ -6,8 +8,7 @@ use arkos::update::{
     AvailableUpdate, SemVer, Sha256, UpdateCheckMode, UpdateState,
 };
 use std::fs;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use support::temp_dir;
 
 const HOUR: u64 = 3600;
 const ABC_SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
@@ -21,33 +22,6 @@ fn release(input: &str) -> AvailableUpdate {
     AvailableUpdate {
         release_url: format!("https://github.com/mariyaholic/arkos/releases/tag/v{version}"),
         version,
-    }
-}
-
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn create() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        loop {
-            let name = format!(
-                "arkos-update-test-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            );
-            let root = std::env::temp_dir().join(name);
-            match fs::create_dir(&root) {
-                Ok(()) => return Self(root),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => panic!("failed to create updater test directory: {error}"),
-            }
-        }
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -299,8 +273,8 @@ fn automatic_checks_treat_large_backward_clock_jumps_as_due() {
 
 #[test]
 fn update_state_replaces_existing_state_and_preserves_snapshot_database() {
-    let root = Scratch::create();
-    let home = root.0.join("home");
+    let root = temp_dir("update");
+    let home = root.join("home");
     let path = UpdateState::path(&home);
     assert_eq!(path, home.join("update-state.json"));
     assert_eq!(UpdateState::load(&path).unwrap(), UpdateState::default());
@@ -327,8 +301,8 @@ fn update_state_replaces_existing_state_and_preserves_snapshot_database() {
 
 #[test]
 fn update_state_reports_corruption_and_cleans_up_failed_writes() {
-    let root = Scratch::create();
-    let path = UpdateState::path(&root.0);
+    let root = temp_dir("update");
+    let path = UpdateState::path(&root);
     for invalid in [
         "{",
         "[]",
@@ -354,7 +328,7 @@ fn update_state_reports_corruption_and_cleans_up_failed_writes() {
         UpdateState::default().save(&path),
         Err(Error::Io { .. })
     ));
-    assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
 }
 
 #[cfg(not(windows))]
@@ -372,8 +346,8 @@ fn non_windows_check_install_and_manual_retry_state() {
         Err(Error::Unsupported(error)) if error == unsupported
     ));
 
-    let root = Scratch::create();
-    let path = UpdateState::path(&root.0);
+    let root = temp_dir("update");
+    let path = UpdateState::path(&root);
     let cached = Some(release("1.2.3"));
     UpdateState {
         latest_release: cached.clone(),
@@ -409,26 +383,23 @@ fn non_windows_check_install_and_manual_retry_state() {
 #[test]
 fn asset_helpers_match_release_names_and_urls() {
     let version = version("v1.2.3-rc.1");
-    assert_eq!(
-        installer_asset_name(&version),
-        "arkos-1.2.3-rc.1-windows-x64-setup.exe"
-    );
+    let releases = "https://github.com/mariyaholic/arkos/releases";
+    let assets = format!("{releases}/download/v1.2.3-rc.1");
+    let installer = "arkos-1.2.3-rc.1-windows-x64-setup.exe";
+    assert_eq!(installer_asset_name(&version), installer);
     assert_eq!(
         portable_asset_name(&version),
         "arkos-1.2.3-rc.1-windows-x64.zip"
     );
     assert_eq!(
         installer_download_url(&version),
-        "https://github.com/mariyaholic/arkos/releases/download/v1.2.3-rc.1/arkos-1.2.3-rc.1-windows-x64-setup.exe"
+        format!("{assets}/{installer}")
     );
     assert_eq!(
         checksums_download_url(&version),
-        "https://github.com/mariyaholic/arkos/releases/download/v1.2.3-rc.1/SHA256SUMS.txt"
+        format!("{assets}/SHA256SUMS.txt")
     );
-    assert_eq!(
-        latest_release_url(),
-        "https://github.com/mariyaholic/arkos/releases/latest"
-    );
+    assert_eq!(latest_release_url(), format!("{releases}/latest"));
 }
 
 #[test]

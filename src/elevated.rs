@@ -1,42 +1,22 @@
-//! Guard for elevated runs: pin the data directory chain and check the fixed files.
-//!
-//! An elevated token reaches the user's data directory, which unelevated code running as the same
-//! user can change. When [`crate::volumes::is_elevated`] is true, [`enter`] opens every folder from
-//! the data root down to `logs` with list access and without `FILE_SHARE_DELETE`, so none of them
-//! can be renamed, deleted or turned into a junction while the run lasts. It refuses (exit 4) on a reparse point,
-//! on a final path that differs from the expected one, and on a fixed file that is a reparse point
-//! or has more than one hard link. It never falls back to another directory. The design is in
-//! `docs/elevated-writes.md`.
-//!
-//! On other systems this module does nothing.
+//! Pin the data directory chain and check the fixed files before elevated writes.
 
 use crate::exit::Result;
 use crate::paths::{PathEnvironment, Paths};
 use std::path::PathBuf;
 
-/// Handles that keep the checked directories in place. Keep the value alive until the process
-/// exits; dropping it releases the pins.
+/// Keep the directory pins alive for the duration of the elevated run.
+#[derive(Default)]
 pub struct PinnedDirs {
     active: bool,
     #[cfg(windows)]
-    handles: Vec<std::os::windows::io::OwnedHandle>,
+    handles: Vec<std::fs::File>,
 }
 
 impl PinnedDirs {
-    fn inactive() -> Self {
-        Self {
-            active: false,
-            #[cfg(windows)]
-            handles: Vec::new(),
-        }
-    }
-
-    /// True when the guard ran, so the ledger should be opened with the defensive settings.
     pub fn is_active(&self) -> bool {
         self.active
     }
 
-    /// Number of directories held open.
     pub fn pinned_count(&self) -> usize {
         #[cfg(windows)]
         {
@@ -49,40 +29,27 @@ impl PinnedDirs {
     }
 }
 
-/// The directories to pin, outermost first: the data root chain, then `locks` and `logs`.
-///
-/// With `ARKOS_HOME` the chain starts at that folder. Otherwise on Windows it starts at
-/// `%LOCALAPPDATA%` and goes down through `mariyaholic` and `shimatsu`.
+/// List the folders to pin, starting at the configured data root.
 pub fn data_chain(paths: &Paths, env: &PathEnvironment) -> Vec<PathBuf> {
     let explicit = env.vars.get("ARKOS_HOME").is_some_and(|v| !v.is_empty());
-    let local = env
-        .vars
-        .get("LOCALAPPDATA")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    let mut chain = match local {
-        Some(local) if env.windows && !explicit => {
-            let mariyaholic = local.join("mariyaholic");
-            let shimatsu = mariyaholic.join("shimatsu");
-            vec![local, mariyaholic, shimatsu]
-        }
-        _ => vec![paths.home.clone()],
-    };
-    chain.push(paths.locks.clone());
-    chain.push(paths.logs.clone());
+    let local = env.vars.get("LOCALAPPDATA").filter(|v| !v.is_empty());
+    let mut chain = vec![paths.home.clone(), paths.locks.clone(), paths.logs.clone()];
+    if let Some(local) = local.filter(|_| env.windows && !explicit) {
+        let local = PathBuf::from(local);
+        let suite = local.join("mariyaholic");
+        chain.splice(..1, [local, suite.clone(), suite.join("shimatsu")]);
+    }
     chain
 }
 
-/// Run the guard when the process is elevated; otherwise do nothing and return an inactive value.
 pub fn enter(paths: &Paths, chain: &[PathBuf]) -> Result<PinnedDirs> {
-    if !crate::volumes::is_elevated() {
-        return Ok(PinnedDirs::inactive());
+    if crate::volumes::is_elevated() {
+        enter_forced(paths, chain)
+    } else {
+        Ok(PinnedDirs::default())
     }
-    enter_forced(paths, chain)
 }
 
-/// Run the guard whatever the token is. Used by tests to exercise the Windows code paths without
-/// an elevated prompt. On other systems it does nothing.
 #[doc(hidden)]
 pub fn enter_forced(paths: &Paths, chain: &[PathBuf]) -> Result<PinnedDirs> {
     #[cfg(windows)]
@@ -92,39 +59,37 @@ pub fn enter_forced(paths: &Paths, chain: &[PathBuf]) -> Result<PinnedDirs> {
     #[cfg(not(windows))]
     {
         let _ = (paths, chain);
-        Ok(PinnedDirs::inactive())
+        Ok(PinnedDirs::default())
     }
 }
 
-/// Bring a path to a comparable form: no `\\?\` or `\\?\UNC\` prefix, backslashes only, no `.`
-/// or empty parts, `..` applied, no trailing separator, lower case.
 #[cfg(any(windows, test))]
 fn normalize_for_compare(path: &str) -> String {
-    let path = path.replace('/', "\\");
-    let (prefix, rest) = if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
-        (r"\\", unc.to_owned())
-    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
-        ("", rest.to_owned())
-    } else if let Some(rest) = path.strip_prefix(r"\\") {
-        (r"\\", rest.to_owned())
+    let path = path.replace('/', "\\").to_lowercase();
+    let (prefix, rest) = if let Some(unc) = path.strip_prefix(r"\\?\unc\") {
+        (r"\\", unc)
+    } else if let Some(unc) = path.strip_prefix(r"\\") {
+        if let Some(local) = unc.strip_prefix(r"?\") {
+            ("", local)
+        } else {
+            (r"\\", unc)
+        }
     } else {
-        ("", path.clone())
+        ("", path.as_str())
     };
-    let mut parts: Vec<&str> = Vec::new();
+    let mut parts = Vec::new();
     for part in rest.split('\\') {
         match part {
             "" | "." => {}
             ".." => {
                 parts.pop();
             }
-            p => parts.push(p),
+            part => parts.push(part),
         }
     }
-    format!("{prefix}{}", parts.join("\\")).to_lowercase()
+    format!("{prefix}{}", parts.join("\\"))
 }
 
-/// True when `final_path` (from `GetFinalPathNameByHandleW`) names the same place as `expected`,
-/// ignoring case, the `\\?\` prefix and a trailing separator.
 #[cfg(any(windows, test))]
 fn final_path_matches(expected: &str, final_path: &str) -> bool {
     normalize_for_compare(expected) == normalize_for_compare(final_path)
@@ -135,34 +100,27 @@ mod win {
     use super::{final_path_matches, PinnedDirs};
     use crate::exit::{Error, Result};
     use crate::paths::Paths;
-    use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use std::fs::{self, File, OpenOptions};
+    use std::io;
+    use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle};
     use std::path::{Path, PathBuf};
-    use windows_sys::Win32::Foundation::{
-        ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, INVALID_HANDLE_VALUE,
-    };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateDirectoryW, CreateFileW, FileAttributeTagInfo, GetFileInformationByHandle,
-        GetFileInformationByHandleEx, GetFinalPathNameByHandleW, GetLongPathNameW,
+        GetFileInformationByHandle, GetFinalPathNameByHandleW, GetLongPathNameW,
         BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, VOLUME_NAME_DOS,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
+        FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, VOLUME_NAME_DOS,
     };
 
-    fn wide(path: &Path) -> Vec<u16> {
-        path.as_os_str().encode_wide().chain(Some(0)).collect()
-    }
-
-    fn io(context: &'static str, source: std::io::Error) -> Error {
-        Error::Io { context, source }
+    fn io_error(context: &'static str) -> impl FnOnce(io::Error) -> Error {
+        move |source| Error::Io { context, source }
     }
 
     pub(super) fn enter(paths: &Paths, chain: &[PathBuf]) -> Result<PinnedDirs> {
-        let mut handles = Vec::with_capacity(chain.len());
-        for dir in chain {
-            handles.push(pin_dir(dir)?);
-        }
+        let handles = chain
+            .iter()
+            .map(|dir| pin_dir(dir))
+            .collect::<Result<_>>()?;
         check_fixed_files(paths)?;
         Ok(PinnedDirs {
             active: true,
@@ -170,41 +128,33 @@ mod win {
         })
     }
 
-    /// Create `dir` if it is missing, open it with list access and without `FILE_SHARE_DELETE`,
-    /// and check it.
-    fn pin_dir(dir: &Path) -> Result<OwnedHandle> {
-        let name = wide(dir);
-        // SAFETY: `name` is a NUL-terminated wide string that outlives the call.
-        let created = unsafe { CreateDirectoryW(name.as_ptr(), std::ptr::null()) };
-        if created == 0 {
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() != Some(ERROR_ALREADY_EXISTS as i32) {
-                return Err(io("create arkos directory", err));
+    fn open(path: &Path, access: u32, share: u32) -> io::Result<File> {
+        OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES | access)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | share)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+    }
+
+    fn info(file: &File, context: &'static str) -> Result<BY_HANDLE_FILE_INFORMATION> {
+        // The Win32 output structure accepts zero initialization.
+        let mut info = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(io_error(context)(io::Error::last_os_error()));
+        }
+        Ok(info)
+    }
+
+    fn pin_dir(dir: &Path) -> Result<File> {
+        match fs::create_dir(dir) {
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => {
+                return Err(io_error("create arkos directory")(e));
             }
+            _ => {}
         }
-        // Leaving out `FILE_SHARE_DELETE` pins the folder only when the handle also holds a data
-        // right: Windows skips the sharing check for a handle with only attribute or
-        // synchronize access, so a rename would still succeed. `FILE_LIST_DIRECTORY` takes part
-        // in sharing, and `FILE_SHARE_READ | FILE_SHARE_WRITE` still lets Arkos and others create,
-        // rename and delete files inside the folder.
-        // SAFETY: as above.
-        let raw = unsafe {
-            CreateFileW(
-                name.as_ptr(),
-                FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                std::ptr::null(),
-                OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-                std::ptr::null_mut(),
-            )
-        };
-        if raw == INVALID_HANDLE_VALUE {
-            return Err(io("pin arkos directory", std::io::Error::last_os_error()));
-        }
-        // SAFETY: `raw` is a valid handle that nothing else owns.
-        let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
-        let attrs = tag_attributes(&handle)?;
+        // List access makes Windows enforce the sharing mode and hold the directory in place.
+        let file = open(dir, FILE_LIST_DIRECTORY, 0).map_err(io_error("pin arkos directory"))?;
+        let attrs = info(&file, "read directory attributes")?.dwFileAttributes;
         if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Err(Error::Refused(format!(
                 "{} is a reparse point (junction or symbolic link); elevated runs refuse to write through one. Remove it, or run Arkos from a prompt that is not elevated",
@@ -217,123 +167,47 @@ mod win {
                 dir.display()
             )));
         }
-        let resolved = final_path(&handle)?;
-        // A short (8.3) name in the configured path is not a redirect, so compare the long form
-        // too. A `subst` or mapped drive still differs and is refused.
-        let expected = dir.to_string_lossy();
-        let matches = final_path_matches(&expected, &resolved)
-            || long_path(dir).is_some_and(|long| final_path_matches(&long, &resolved));
-        if !matches {
-            return Err(Error::Refused(format!(
-                "{} resolves to {resolved}; elevated runs refuse to write through a redirected folder",
-                dir.display()
-            )));
-        }
-        Ok(handle)
-    }
-
-    /// The long form of `dir` (8.3 parts expanded), or `None` when the call fails.
-    fn long_path(dir: &Path) -> Option<String> {
-        let name = wide(dir);
-        let mut buf = vec![0u16; 1024];
-        loop {
-            // SAFETY: `name` is NUL-terminated and `buf` holds `buf.len()` elements.
-            let n = unsafe { GetLongPathNameW(name.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) }
-                as usize;
-            if n == 0 {
-                return None;
-            }
-            if n < buf.len() {
-                return Some(String::from_utf16_lossy(&buf[..n]));
-            }
-            buf.resize(n + 1, 0);
-        }
-    }
-
-    fn tag_attributes(handle: &OwnedHandle) -> Result<u32> {
-        use std::os::windows::io::AsRawHandle;
-        let mut info = FILE_ATTRIBUTE_TAG_INFO {
-            FileAttributes: 0,
-            ReparseTag: 0,
-        };
-        // SAFETY: `info` is a valid FILE_ATTRIBUTE_TAG_INFO of the size passed.
-        let ok = unsafe {
-            GetFileInformationByHandleEx(
-                handle.as_raw_handle(),
-                FileAttributeTagInfo,
-                (&mut info as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
-                std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        let resolved = read_name(|buf, size| unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                buf,
+                size,
+                FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
             )
-        };
-        if ok == 0 {
-            return Err(io(
-                "read directory attributes",
-                std::io::Error::last_os_error(),
-            ));
+        })
+        .map_err(io_error("resolve directory path"))?;
+        if !final_path_matches(&dir.to_string_lossy(), &resolved) {
+            let name: Vec<_> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+            let long = read_name(|buf, size| unsafe { GetLongPathNameW(name.as_ptr(), buf, size) });
+            if !long.is_ok_and(|name| final_path_matches(&name, &resolved)) {
+                return Err(Error::Refused(format!(
+                    "{} resolves to {resolved}; elevated runs refuse to write through a redirected folder",
+                    dir.display()
+                )));
+            }
         }
-        Ok(info.FileAttributes)
+        Ok(file)
     }
 
-    fn final_path(handle: &OwnedHandle) -> Result<String> {
-        use std::os::windows::io::AsRawHandle;
+    fn read_name(read: impl Fn(*mut u16, u32) -> u32) -> io::Result<String> {
         let mut buf = vec![0u16; 1024];
         loop {
-            // SAFETY: `buf` holds `buf.len()` writable u16 values.
-            let n = unsafe {
-                GetFinalPathNameByHandleW(
-                    handle.as_raw_handle(),
-                    buf.as_mut_ptr(),
-                    buf.len() as u32,
-                    FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
-                )
-            };
-            if n == 0 {
-                return Err(io(
-                    "resolve directory path",
-                    std::io::Error::last_os_error(),
-                ));
+            let len = read(buf.as_mut_ptr(), buf.len() as u32) as usize;
+            match len {
+                0 => return Err(io::Error::last_os_error()),
+                len if len < buf.len() => return Ok(String::from_utf16_lossy(&buf[..len])),
+                len => buf.resize(len + 1, 0),
             }
-            if (n as usize) < buf.len() {
-                return Ok(String::from_utf16_lossy(&buf[..n as usize]));
-            }
-            buf.resize(n as usize + 1, 0);
         }
     }
 
-    /// Refuse when an existing fixed file is a reparse point or has more than one hard link.
     fn check_file(path: &Path) -> Result<()> {
-        let name = wide(path);
-        // SAFETY: `name` is a NUL-terminated wide string. Attribute-only access takes no part in
-        // sharing checks, and the handle is closed at the end of this function.
-        let raw = unsafe {
-            CreateFileW(
-                name.as_ptr(),
-                FILE_READ_ATTRIBUTES,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                std::ptr::null(),
-                OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-                std::ptr::null_mut(),
-            )
+        let file = match open(path, 0, FILE_SHARE_DELETE) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(io_error("check arkos file")(e)),
         };
-        if raw == INVALID_HANDLE_VALUE {
-            let err = std::io::Error::last_os_error();
-            return match err.raw_os_error() {
-                Some(c) if c == ERROR_FILE_NOT_FOUND as i32 || c == ERROR_PATH_NOT_FOUND as i32 => {
-                    Ok(())
-                }
-                _ => Err(io("check arkos file", err)),
-            };
-        }
-        // SAFETY: `raw` is a valid handle that nothing else owns.
-        let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
-        use std::os::windows::io::AsRawHandle;
-        // SAFETY: BY_HANDLE_FILE_INFORMATION is plain integers, so all-zero is valid.
-        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: `info` is a valid out value for this call.
-        if unsafe { GetFileInformationByHandle(handle.as_raw_handle(), &mut info) } == 0 {
-            return Err(io("check arkos file", std::io::Error::last_os_error()));
-        }
+        let info = info(&file, "check arkos file")?;
         if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Err(Error::Refused(format!(
                 "{} is a reparse point (symbolic link or similar); elevated runs refuse to write through one",
@@ -343,39 +217,31 @@ mod win {
         if info.nNumberOfLinks > 1 {
             return Err(Error::Refused(format!(
                 "{} has {} hard links; elevated runs refuse a file that is also reachable by another name",
-                path.display(),
-                info.nNumberOfLinks
+                path.display(), info.nNumberOfLinks
             )));
         }
         Ok(())
     }
 
-    /// The files Arkos opens by a fixed name: the ledger and its sidecars, the log and its three
-    /// rotated copies, and every file in `locks` (volume locks and their `.hb` sidecars, named by
-    /// `lock::lock_path_for` and `lock::heartbeat_path`).
     fn check_fixed_files(paths: &Paths) -> Result<()> {
-        let mut files: Vec<PathBuf> = Vec::new();
         for suffix in ["", "-wal", "-shm"] {
             let mut name = paths.db.as_os_str().to_owned();
             name.push(suffix);
-            files.push(PathBuf::from(name));
+            check_file(Path::new(&name))?;
         }
-        let log = paths.logs.join("arkos.log");
-        files.push(log.clone());
-        for idx in 1..=3 {
-            files.push(log.with_extension(format!("log.{idx}")));
+        check_file(&paths.config.with_extension("toml.lock"))?;
+        for name in [
+            "arkos.log",
+            "arkos.log.1",
+            "arkos.log.2",
+            "arkos.log.3",
+            "arkos.log.lock",
+        ] {
+            check_file(&paths.logs.join(name))?;
         }
-        match std::fs::read_dir(&paths.locks) {
-            Ok(entries) => {
-                for entry in entries {
-                    let entry = entry.map_err(|e| io("list locks directory", e))?;
-                    files.push(entry.path());
-                }
-            }
-            Err(e) => return Err(io("list locks directory", e)),
-        }
-        for file in files {
-            check_file(&file)?;
+        let err = io_error("list locks directory");
+        for entry in fs::read_dir(&paths.locks).map_err(err)? {
+            check_file(&entry.map_err(io_error("list locks directory"))?.path())?;
         }
         Ok(())
     }
@@ -384,91 +250,60 @@ mod win {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
 
     #[test]
-    fn matches_ignoring_case_prefix_and_trailing_separator() {
-        assert!(final_path_matches(
-            r"C:\Users\Me\Data",
-            r"\\?\c:\users\me\DATA"
-        ));
-        assert!(final_path_matches(
-            r"C:\Users\Me\Data\",
-            r"\\?\C:\Users\Me\Data"
-        ));
-        assert!(final_path_matches(
-            r"C:/Users/Me/Data",
-            r"\\?\C:\Users\Me\Data\"
-        ));
-        assert!(final_path_matches(
-            r"C:\Users\Me\.\Data",
-            r"C:\Users\Me\Data"
-        ));
-        assert!(final_path_matches(
-            r"C:\Users\x\..\Me\Data",
-            r"\\?\C:\Users\Me\Data"
-        ));
-        assert!(final_path_matches(r"C:\", r"\\?\C:\"));
-    }
-
-    #[test]
-    fn unc_paths_compare_with_and_without_the_prefix() {
-        assert!(final_path_matches(
-            r"\\host\share\dir",
-            r"\\?\UNC\HOST\share\dir"
-        ));
-    }
-
-    #[test]
-    fn different_places_do_not_match() {
-        assert!(!final_path_matches(
-            r"C:\Users\Me\Data",
-            r"\\?\C:\Windows\System32"
-        ));
-        assert!(!final_path_matches(
-            r"C:\Users\Me\Data",
-            r"\\?\D:\Users\Me\Data"
-        ));
-        assert!(!final_path_matches(r"C:\a\b", r"\\?\C:\a\b\c"));
-        assert!(!final_path_matches(r"\\host\share", r"\\?\C:\host\share"));
-    }
-
-    fn env_with(vars: &[(&str, &Path)]) -> PathEnvironment {
-        PathEnvironment {
-            windows: true,
-            vars: vars
-                .iter()
-                .map(|(k, v)| ((*k).to_owned(), v.as_os_str().to_owned()))
-                .collect(),
+    fn paths_compare_after_windows_normalization() {
+        for (expected, actual, matches) in [
+            (r"C:\Users\Me\Data", r"\\?\c:\users\me\DATA", true),
+            (r"C:\Users\Me\Data", r"\\?\C:\Users\Me\Data", true),
+            (r"C:/Users/Me/Data", r"\\?\C:\Users\Me\Data\", true),
+            (r"C:\Users\Me\.\Data", r"C:\Users\Me\Data", true),
+            (r"C:\Users\x\..\Me\Data", r"\\?\C:\Users\Me\Data", true),
+            (r"C:\", r"\\?\C:\", true),
+            (r"\\host\share\dir", r"\\?\UNC\HOST\share\dir", true),
+            (r"C:\Users\Me\Data", r"\\?\C:\Windows\System32", false),
+            (r"C:\Users\Me\Data", r"\\?\D:\Users\Me\Data", false),
+            (r"C:\a\b", r"\\?\C:\a\b\c", false),
+            (r"\\host\share", r"\\?\C:\host\share", false),
+        ] {
+            assert_eq!(
+                final_path_matches(expected, actual),
+                matches,
+                "{expected} vs {actual}"
+            );
         }
     }
 
     #[test]
-    fn chain_starts_at_arkos_home_when_set() {
+    fn data_chain_starts_at_arkos_home_or_local_app_data() {
         let base = std::env::temp_dir();
         let (home, local) = (base.join("h"), base.join("l"));
-        let env = env_with(&[("ARKOS_HOME", &home), ("LOCALAPPDATA", &local)]);
+        let mut env = PathEnvironment {
+            windows: true,
+            vars: [
+                ("ARKOS_HOME".into(), home.clone().into()),
+                ("LOCALAPPDATA".into(), local.clone().into()),
+            ]
+            .into(),
+        };
         let paths = Paths::resolve(&env).unwrap();
         assert_eq!(
             data_chain(&paths, &env),
-            vec![home.clone(), home.join("locks"), home.join("logs")]
+            [home.clone(), home.join("locks"), home.join("logs")]
         );
-    }
 
-    #[test]
-    fn chain_goes_down_from_local_app_data() {
-        let local = std::env::temp_dir().join("l");
-        let env = env_with(&[("LOCALAPPDATA", &local)]);
+        env.vars.remove("ARKOS_HOME");
         let paths = Paths::resolve(&env).unwrap();
-        let shimatsu = local.join("mariyaholic").join("shimatsu");
+        let suite = local.join("mariyaholic");
+        let shimatsu = suite.join("shimatsu");
         assert_eq!(
             data_chain(&paths, &env),
-            vec![
-                local.clone(),
-                local.join("mariyaholic"),
+            [
+                local,
+                suite,
                 shimatsu.clone(),
                 shimatsu.join("locks"),
-                shimatsu.join("logs"),
+                shimatsu.join("logs")
             ]
         );
     }

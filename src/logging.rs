@@ -1,7 +1,8 @@
-//! Bounded rolling JSONL log writer (3 x 1 MiB files, never written to SQLite).
+//! JSONL log with three rotated copies.
 
+use crate::paths::{lock_file, parent_dir};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 const MAX_LOG_BYTES: u64 = 1_048_576;
@@ -13,51 +14,51 @@ pub struct Logger {
 }
 
 impl Logger {
-    /// Open or prepare a logger pointing at `logs_dir/arkos.log`.
     pub fn new(logs_dir: &Path) -> Self {
         Self {
             path: logs_dir.join("arkos.log"),
         }
     }
 
-    /// Append one structured event line, rotating at 1 MiB across 3 generations.
+    /// Append a log event when the log is writable.
     pub fn event(&self, kind: &str, message: &str) {
         let _ = self.try_event(kind, message);
     }
 
-    fn try_event(&self, kind: &str, message: &str) -> std::io::Result<()> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
+    fn try_event(&self, kind: &str, message: &str) -> io::Result<()> {
+        fs::create_dir_all(parent_dir(&self.path))?;
+        let _lock = lock_file(&self.path.with_extension("log.lock"))?;
+        match fs::metadata(&self.path) {
+            Ok(meta) if meta.len() >= MAX_LOG_BYTES => self.rotate()?,
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
         }
-        if let Ok(meta) = fs::metadata(&self.path) {
-            if meta.len() >= MAX_LOG_BYTES {
-                self.rotate()?;
-            }
-        }
-        let mut f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)?;
         let line = serde_json::json!({
             "at": crate::fmt::unix_now(),
             "kind": kind,
             "message": message,
         });
-        writeln!(f, "{line}")?;
-        Ok(())
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)?
+            .write_all(format!("{line}\n").as_bytes())
     }
 
-    fn rotate(&self) -> std::io::Result<()> {
-        for idx in (1..LOG_KEEP).rev() {
-            let src = self.path.with_extension(format!("log.{idx}"));
+    fn rotate(&self) -> io::Result<()> {
+        for idx in (0..LOG_KEEP).rev() {
+            let src = if idx == 0 {
+                self.path.clone()
+            } else {
+                self.path.with_extension(format!("log.{idx}"))
+            };
             let dst = self.path.with_extension(format!("log.{}", idx + 1));
-            if src.exists() {
-                let _ = fs::rename(&src, &dst);
+            match fs::rename(src, dst) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
             }
-        }
-        if self.path.exists() {
-            let dst = self.path.with_extension("log.1");
-            let _ = fs::rename(&self.path, &dst);
         }
         Ok(())
     }

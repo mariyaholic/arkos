@@ -22,13 +22,12 @@ fn writer_error_shuts_down_walk_workers() {
         for i in 0..256 {
             write_sparse(&tree.join(format!("child-{i}/leaf/data")), 1).unwrap();
         }
-        env.conn
-            .execute_batch(
-                "CREATE TEMP TRIGGER fail_walk BEFORE INSERT ON arkos_dirs
+        support::batch(
+            &env.conn,
+            "CREATE TEMP TRIGGER fail_walk BEFORE INSERT ON arkos_dirs
                  WHEN NEW.depth = 1
                  BEGIN SELECT RAISE(ABORT, 'injected walk writer error'); END;",
-            )
-            .unwrap();
+        );
 
         let err = run_scan(
             &mut env.conn,
@@ -227,7 +226,7 @@ fn diff_top_k_matches_full_sort_at_every_cutoff() {
 #[test]
 fn walk_keeps_empty_dirs_and_applies_exact_and_glob_excludes() {
     let mut env = Env::new("walk-filters");
-    let tree = env.root.clone();
+    let tree = env.root.to_path_buf();
     for (path, size) in [
         ("DropMe/nested/data", 1),
         ("scoped/only.bin", 2),
@@ -267,14 +266,7 @@ fn walk_keeps_empty_dirs_and_applies_exact_and_glob_excludes() {
         ),
         (3, 2, 8, 4, 0)
     );
-    let dirs: Vec<(String, i64, i64)> = env
-        .conn
-        .prepare("SELECT name, bytes, files FROM arkos_dirs WHERE snapshot_id = ?1 AND depth = 1 ORDER BY name")
-        .unwrap()
-        .query_map([filtered.snapshot_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap();
+    let dirs: Vec<(String, i64, i64)> = support::rows(&env.conn, "SELECT name, bytes, files FROM arkos_dirs WHERE snapshot_id = ?1 AND depth = 1 ORDER BY name", [filtered.snapshot_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)));
     assert_eq!(dirs, [("empty".into(), 0, 0), ("scoped".into(), 0, 0)]);
     let files = file_rows(&env, filtered.snapshot_id);
     assert_eq!(
@@ -344,11 +336,10 @@ fn walk_records_symlinks_as_zero_bytes_and_leaves_targets_out() {
 }
 
 fn file_rows(env: &Env, snapshot: i64) -> Vec<(String, i64, Option<String>)> {
-    env.conn
-        .prepare("SELECT name, size, ext FROM arkos_files WHERE snapshot_id = ?1 ORDER BY name")
-        .unwrap()
-        .query_map([snapshot], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap()
+    support::rows(
+        &env.conn,
+        "SELECT name, size, ext FROM arkos_files WHERE snapshot_id = ?1 ORDER BY name",
+        [snapshot],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
 }

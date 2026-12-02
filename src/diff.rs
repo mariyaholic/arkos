@@ -5,7 +5,7 @@ use crate::exit::{Error, Result};
 use crate::fmt::join_display;
 use rusqlite::{params, Connection, Row, Rows};
 use serde::Serialize;
-use std::cmp::Ordering;
+use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap};
 
 /// Change classification for a directory or file between two snapshots.
@@ -55,13 +55,7 @@ pub fn validate_diff_pair(conn: &Connection, snap_a: i64, snap_b: i64) -> Result
         conn.query_row(
             "SELECT volume, state, root FROM arkos_snapshots WHERE id = ?1",
             [id],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            },
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .map_err(|e| match e {
             rusqlite::Error::QueryReturnedNoRows => {
@@ -73,15 +67,12 @@ pub fn validate_diff_pair(conn: &Connection, snap_a: i64, snap_b: i64) -> Result
 
     let (vol_a, state_a, root_a) = fetch(snap_a)?;
     let (vol_b, state_b, root_b) = fetch(snap_b)?;
-    if state_a != "complete" {
-        return Err(Error::Input(format!(
-            "snapshot {snap_a} is '{state_a}' and cannot be diffed"
-        )));
-    }
-    if state_b != "complete" {
-        return Err(Error::Input(format!(
-            "snapshot {snap_b} is '{state_b}' and cannot be diffed"
-        )));
+    for (id, state) in [(snap_a, state_a), (snap_b, state_b)] {
+        if state != "complete" {
+            return Err(Error::Input(format!(
+                "snapshot {id} is '{state}' and cannot be diffed"
+            )));
+        }
     }
     if vol_a != vol_b {
         return Err(Error::Input(format!(
@@ -103,30 +94,18 @@ enum Change {
 }
 
 impl Change {
-    fn delta(&self) -> i64 {
+    fn rank(&self) -> (Reverse<u64>, &str, bool) {
+        // A file can replace a directory at the same path.
         match self {
-            Change::Dir(d) => d.delta_bytes,
-            Change::File(f) => f.delta_bytes,
-        }
-    }
-
-    fn path(&self) -> &str {
-        match self {
-            Change::Dir(d) => &d.path,
-            Change::File(f) => &f.path,
+            Self::Dir(d) => (Reverse(d.delta_bytes.unsigned_abs()), &d.path, false),
+            Self::File(f) => (Reverse(f.delta_bytes.unsigned_abs()), &f.path, true),
         }
     }
 }
 
 impl Ord for Change {
     fn cmp(&self, other: &Self) -> Ordering {
-        other
-            .delta()
-            .unsigned_abs()
-            .cmp(&self.delta().unsigned_abs())
-            .then_with(|| self.path().cmp(other.path()))
-            // A file can replace a directory at the same path between snapshots.
-            .then_with(|| matches!(self, Change::File(_)).cmp(&matches!(other, Change::File(_))))
+        self.rank().cmp(&other.rank())
     }
 }
 
@@ -195,30 +174,25 @@ fn diff_snapshots_inner(
     let mut files_a = conn.prepare(FILES_BY_DIR_SQL).map_err(map_db_err)?;
     let mut files_b = conn.prepare(FILES_BY_DIR_SQL).map_err(map_db_err)?;
 
-    for (path, a) in before {
-        let b = after.remove(&path);
-        record_dir_change(&mut record, &path, Some(a), b, min_size);
+    let mut compare = |path: &str, a: Option<DirTotals>, b: Option<DirTotals>| {
+        record_dir_change(&mut record, path, a, b, min_size);
         diff_dir_files(
             &mut record,
-            &path,
-            files_a.query(params![snap_a, a.id]).map_err(map_db_err)?,
+            path,
+            files_a
+                .query(params![snap_a, a.map(|d| d.id)])
+                .map_err(map_db_err)?,
             files_b
                 .query(params![snap_b, b.map(|d| d.id)])
                 .map_err(map_db_err)?,
             min_size,
-        )?;
+        )
+    };
+    for (path, a) in before {
+        compare(&path, Some(a), after.remove(&path))?;
     }
     for (path, b) in after {
-        record_dir_change(&mut record, &path, None, Some(b), min_size);
-        diff_dir_files(
-            &mut record,
-            &path,
-            files_a
-                .query(params![snap_a, None::<i64>])
-                .map_err(map_db_err)?,
-            files_b.query(params![snap_b, b.id]).map_err(map_db_err)?,
-            min_size,
-        )?;
+        compare(&path, None, Some(b))?;
     }
 
     for change in changes.into_sorted_vec() {

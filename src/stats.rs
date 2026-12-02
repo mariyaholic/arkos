@@ -135,9 +135,9 @@ fn age_totals(conn: &Connection, snapshot_id: i64, reference_time: i64) -> Resul
         .query(params![snapshot_id, reference_time])
         .map_err(map_db_err)?;
     while let Some(row) = rows.next().map_err(map_db_err)? {
-        let index: usize = row.get(0).map_err(map_db_err)?;
-        buckets[index].files = row.get(1).map_err(map_db_err)?;
-        buckets[index].bytes = row.get(2).map_err(map_db_err)?;
+        let bucket = &mut buckets[row.get::<_, usize>(0).map_err(map_db_err)?];
+        bucket.files = row.get(1).map_err(map_db_err)?;
+        bucket.bytes = row.get(2).map_err(map_db_err)?;
     }
     if buckets[5].files == 0 {
         buckets.pop();

@@ -1,10 +1,5 @@
-//! Growth alerts: directories that grew past a size and a percent threshold between two completed
-//! snapshots of the same volume and root.
-//!
-//! Folder sizes in `arkos_dirs` are cumulative, so growth in one folder also shows in every
-//! ancestor. An alert names the deepest folder that explains the growth: a folder that passes the
-//! thresholds is left out when one of its children also passes them and holds at least half of its
-//! growth. A folder whose growth is spread over many children stays.
+//! Folder growth alerts for two completed snapshots of the same volume and root.
+//! A child alert suppresses its parent when it explains at least half of the parent's growth.
 
 use crate::db::{map_db_err, read_tx};
 use crate::diff::validate_diff_pair;
@@ -55,17 +50,17 @@ pub fn latest_pair(
     volume: Option<&str>,
     root: Option<&str>,
 ) -> Result<Option<(i64, i64)>> {
-    let newest: Option<(i64, String, String)> = conn
+    let newest: Option<i64> = conn
         .query_row(
-            "SELECT id, volume, root FROM arkos_snapshots
+            "SELECT id FROM arkos_snapshots
              WHERE state = 'complete' AND (?1 IS NULL OR volume = ?1) AND (?2 IS NULL OR root = ?2)
              ORDER BY started_at DESC, id DESC LIMIT 1",
             params![volume, root],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| r.get(0),
         )
         .optional()
         .map_err(map_db_err)?;
-    let Some((b, _volume, _root)) = newest else {
+    let Some(b) = newest else {
         return Ok(None);
     };
     Ok(previous_of(conn, b)?.map(|a| (a, b)))
@@ -137,48 +132,43 @@ pub fn growth_alerts(conn: &Connection, a: i64, b: i64, opts: AlertOptions) -> R
             })
             .map_err(map_db_err)?;
         let before = dirs(conn, a)?;
-        let after = dirs(conn, b)?;
-
-        // Candidates in the later snapshot, keyed by their row id there.
-        let mut candidates: HashMap<i64, GrowthAlert> = HashMap::new();
-        let mut parent_of: HashMap<i64, Option<i64>> = HashMap::with_capacity(after.len());
-        for (path, d) in &after {
-            parent_of.insert(d.id, d.parent_id);
-            let old = before.get(path);
-            let delta = d.bytes - old.map_or(0, |o| o.bytes);
+        let mut candidates = HashMap::new();
+        for (path, dir) in dirs(conn, b)? {
+            let old = before.get(&path);
+            let before_bytes = old.map_or(0, |o| o.bytes);
+            let delta = dir.bytes - before_bytes;
             if passes(old.map(|o| o.bytes), delta, &opts) {
                 candidates.insert(
-                    d.id,
-                    GrowthAlert {
-                        path: path.clone(),
-                        before_bytes: old.map_or(0, |o| o.bytes),
-                        after_bytes: d.bytes,
-                        delta_bytes: delta,
-                        delta_files: d.files - old.map_or(0, |o| o.files),
-                        percent: old
-                            .filter(|o| o.bytes > 0)
-                            .map(|o| delta as f64 * 100.0 / o.bytes as f64),
-                    },
+                    dir.id,
+                    (
+                        dir.parent_id,
+                        GrowthAlert {
+                            path,
+                            before_bytes,
+                            after_bytes: dir.bytes,
+                            delta_bytes: delta,
+                            delta_files: dir.files - old.map_or(0, |o| o.files),
+                            percent: (before_bytes > 0)
+                                .then(|| delta as f64 * 100.0 / before_bytes as f64),
+                        },
+                    ),
                 );
             }
         }
 
-        // Leave out a candidate when a child candidate holds at least half of its growth.
-        let mut explained: Vec<i64> = Vec::new();
-        for (id, alert) in &candidates {
-            if let Some(Some(parent)) = parent_of.get(id) {
-                if let Some(p) = candidates.get(parent) {
-                    if alert.delta_bytes * 2 >= p.delta_bytes {
-                        explained.push(*parent);
-                    }
-                }
-            }
-        }
+        let explained: Vec<_> = candidates
+            .values()
+            .filter_map(|(parent, child)| {
+                let parent = (*parent)?;
+                let (_, alert) = candidates.get(&parent)?;
+                (i128::from(child.delta_bytes) * 2 >= i128::from(alert.delta_bytes))
+                    .then_some(parent)
+            })
+            .collect();
         for id in explained {
             candidates.remove(&id);
         }
-
-        let mut alerts: Vec<GrowthAlert> = candidates.into_values().collect();
+        let mut alerts: Vec<_> = candidates.into_values().map(|(_, alert)| alert).collect();
         alerts.sort_by(|x, y| {
             y.delta_bytes
                 .cmp(&x.delta_bytes)
@@ -214,16 +204,17 @@ mod tests {
     #[test]
     fn thresholds_need_both_size_and_percent() {
         let o = opts(100, 50);
-        assert!(passes(Some(100), 100, &o));
-        assert!(!passes(Some(1_000), 100, &o), "10% is under 50%");
-        assert!(!passes(Some(10), 99, &o), "under the byte floor");
-        assert!(
-            passes(None, 100, &o),
-            "a new folder passes the percent test"
-        );
-        assert!(passes(Some(0), 100, &o));
-        assert!(!passes(Some(100), 0, &o));
-        assert!(!passes(Some(100), -500, &o), "shrinking never alerts");
+        for (before, delta, expected) in [
+            (Some(100), 100, true),
+            (Some(1_000), 100, false),
+            (Some(10), 99, false),
+            (None, 100, true),
+            (Some(0), 100, true),
+            (Some(100), 0, false),
+            (Some(100), -500, false),
+        ] {
+            assert_eq!(passes(before, delta, &o), expected, "{before:?}, {delta}");
+        }
     }
 
     #[test]

@@ -23,14 +23,12 @@ fn write(path: &Path, bytes: usize, age_days: u64) {
 }
 
 fn dirs(env: &Env, snapshot: i64) -> Vec<(i64, Option<i64>, String)> {
-    let mut stmt = env
-        .conn
-        .prepare("SELECT id, parent_id, name FROM arkos_dirs WHERE snapshot_id = ?1 ORDER BY depth")
-        .unwrap();
-    stmt.query_map([snapshot], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap()
+    support::rows(
+        &env.conn,
+        "SELECT id, parent_id, name FROM arkos_dirs WHERE snapshot_id = ?1 ORDER BY depth",
+        [snapshot],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
 }
 
 #[test]

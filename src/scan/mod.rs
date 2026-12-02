@@ -6,8 +6,9 @@ pub mod usn;
 pub mod walk;
 
 use crate::config::Config;
-use crate::db::map_db_err;
+use crate::db::{begin_bulk_write, end_bulk_write, map_db_err};
 use crate::exit::{Error, Result};
+use crate::fmt::{unix_now, SIZE_BASIS};
 use crate::lock::VolumeLock;
 use crate::logging::Logger;
 use crate::paths::Paths;
@@ -30,23 +31,7 @@ pub enum ScanMode {
     Walk,
 }
 
-impl ScanMode {
-    fn as_resolved(self, root: &Path) -> Result<&'static str> {
-        let built = cfg!(all(windows, feature = "mft"));
-        match self {
-            // The host probes only run where they can answer; elsewhere they are false anyway.
-            Self::Walk => resolve_mode(self, built, false, false),
-            _ => resolve_mode(self, built, is_elevated(), is_ntfs(root)),
-        }
-    }
-}
-
-/// Resolve the requested mode against what the build and the volume offer.
-///
-/// `auto` always walks: the MFT reader is experimental and only runs on an explicit
-/// `--mode mft --experimental`. `mft` fails with exit 5 when the build or filesystem cannot do it
-/// and exit 4 when the token is not elevated. The CLI refuses `--mode mft` without
-/// `--experimental` before this runs (exit 2).
+/// Resolve the scanner. An explicit MFT request requires a supported build, NTFS and elevation.
 pub fn resolve_mode(
     mode: ScanMode,
     built: bool,
@@ -54,15 +39,8 @@ pub fn resolve_mode(
     ntfs: bool,
 ) -> Result<&'static str> {
     match mode {
-        ScanMode::Walk => Ok("walk"),
-        ScanMode::Mft => {
-            mft::check_ready(built, ntfs, elevated)?;
-            Ok("mft")
-        }
-        ScanMode::Auto => {
-            let _ = (built, elevated, ntfs);
-            Ok("walk")
-        }
+        ScanMode::Auto | ScanMode::Walk => Ok("walk"),
+        ScanMode::Mft => mft::check_ready(built, ntfs, elevated).map(|()| "mft"),
     }
 }
 
@@ -136,28 +114,55 @@ pub fn run_scan_with_progress(
     extra_excludes: &[String],
     progress: &mut Reporter,
 ) -> Result<ScanReport> {
+    scan_with_finish(
+        conn,
+        paths,
+        config,
+        logger,
+        volume_arg,
+        subpath,
+        label,
+        mode,
+        extra_excludes,
+        progress,
+        || {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn scan_with_finish(
+    conn: &mut Connection,
+    paths: &Paths,
+    config: &Config,
+    logger: &Logger,
+    volume_arg: &str,
+    subpath: Option<&Path>,
+    label: Option<&str>,
+    mode: ScanMode,
+    extra_excludes: &[String],
+    progress: &mut Reporter,
+    before_complete: impl FnOnce(),
+) -> Result<ScanReport> {
     let target = resolve_target(volume_arg, subpath)?;
     let lock = VolumeLock::acquire(&paths.locks, &target.volume, config.busy_timeout_ms)?;
     progress.set_heartbeat(lock.heartbeat());
 
-    // Holding the volume lock proves no live scan owns this volume, so any `running` row for it
-    // belongs to a dead scan (for example one that died after this process swept at open).
-    let dead: Vec<i64> = {
+    // The volume lock lets us reclaim rows from scans that died after the sweep at open.
+    let dead = {
         let mut stmt = conn
             .prepare("SELECT id FROM arkos_snapshots WHERE volume = ?1 AND state = 'running'")
             .map_err(map_db_err)?;
-        let ids = stmt
+        let rows = stmt
             .query_map([&target.volume], |r| r.get(0))
-            .map_err(map_db_err)?
-            .collect::<std::result::Result<Vec<i64>, _>>()
             .map_err(map_db_err)?;
-        ids
+        rows.collect::<rusqlite::Result<Vec<i64>>>()
+            .map_err(map_db_err)?
     };
     for id in dead {
         conn.execute(
             "UPDATE arkos_snapshots SET state = 'abandoned', finished_at = ?1
              WHERE id = ?2 AND state = 'running'",
-            params![crate::fmt::unix_now(), id],
+            params![unix_now(), id],
         )
         .map_err(map_db_err)?;
         logger.event(
@@ -169,9 +174,10 @@ pub fn run_scan_with_progress(
         );
     }
 
-    let resolved_mode = mode.as_resolved(&target.root)?;
-    let elevated = if is_elevated() { 1i64 } else { 0i64 };
-    let started_at = crate::fmt::unix_now();
+    let elevated = is_elevated();
+    let mft_built = cfg!(all(windows, feature = "mft"));
+    let ntfs = mode == ScanMode::Mft && mft_built && is_ntfs(&target.root);
+    let resolved_mode = resolve_mode(mode, mft_built, elevated, ntfs)?;
     let root_str = normalize_display_path(&target.root);
 
     conn.execute(
@@ -182,8 +188,8 @@ pub fn run_scan_with_progress(
             root_str,
             label,
             resolved_mode,
-            elevated,
-            started_at
+            i64::from(elevated),
+            unix_now()
         ],
     )
     .map_err(map_db_err)?;
@@ -191,10 +197,8 @@ pub fn run_scan_with_progress(
 
     let mut excludes = config.excludes.clone();
     excludes.extend_from_slice(extra_excludes);
-    let exact_dirs: Vec<PathBuf> = data_dir_exclusion(&target.root, &paths.home)
-        .into_iter()
-        .collect();
-    if let Some(dir) = exact_dirs.first() {
+    let excluded_home = data_dir_exclusion(&target.root, &paths.home);
+    if let Some(dir) = &excluded_home {
         logger.event(
             "excluded_data_dir",
             &format!("snapshot={snapshot_id} path={}", dir.display()),
@@ -202,20 +206,15 @@ pub fn run_scan_with_progress(
     }
     let filter = ScanFilter {
         globs: &excludes,
-        exact_dirs: &exact_dirs,
+        exact_dirs: excluded_home.as_slice(),
     };
 
     let scan_t0 = Instant::now();
-    crate::db::begin_bulk_write(conn)?;
+    begin_bulk_write(conn)?;
     let scan_res = match resolved_mode {
-        "mft" => mft::mft_into_snapshot(
-            conn,
-            snapshot_id,
-            &target.root,
-            filter,
-            progress,
-            mode == ScanMode::Mft,
-        ),
+        "mft" => {
+            mft::mft_into_snapshot_ready(conn, snapshot_id, &target.root, filter, progress, true)
+        }
         _ => walk::walk_into_snapshot(conn, snapshot_id, &target.root, filter, progress).map(
             |stats| ScanOutcome {
                 stats,
@@ -224,26 +223,27 @@ pub fn run_scan_with_progress(
             },
         ),
     };
-    crate::db::end_bulk_write(conn);
+    end_bulk_write(conn);
     progress.finish();
     progress.clear_heartbeat();
     let scan_ms = scan_t0.elapsed().as_millis() as u64;
 
+    let log_failure = |err: &Error| {
+        logger.event(
+            "scan_failed",
+            &format!("snapshot={snapshot_id} err={err}{}", os_error(err)),
+        );
+    };
+    let fail = |conn: &mut Connection, err| {
+        fail_snapshot(conn, snapshot_id, scan_ms);
+        log_failure(&err);
+        err
+    };
     let ScanOutcome {
         stats,
         mode: ran_mode,
         note,
-    } = match scan_res {
-        Ok(o) => o,
-        Err(e) => {
-            fail_snapshot(conn, snapshot_id, scan_ms);
-            logger.event(
-                "scan_failed",
-                &format!("snapshot={snapshot_id} err={e}{}", os_error(&e)),
-            );
-            return Err(e);
-        }
-    };
+    } = scan_res.map_err(|err| fail(conn, err))?;
 
     if let Some(note) = &note {
         logger.event("scan_note", &format!("snapshot={snapshot_id} {note}"));
@@ -270,64 +270,38 @@ pub fn run_scan_with_progress(
     }
 
     let rollup_t0 = Instant::now();
-    if let Err(e) = rollup_snapshot(conn, snapshot_id) {
-        fail_snapshot(conn, snapshot_id, scan_ms);
-        logger.event(
-            "scan_failed",
-            &format!("snapshot={snapshot_id} err={e}{}", os_error(&e)),
-        );
-        return Err(e);
-    }
+    rollup_snapshot(conn, snapshot_id).map_err(|err| fail(conn, err))?;
     let rollup_ms = rollup_t0.elapsed().as_millis() as u64;
 
-    let finished_at = crate::fmt::unix_now();
-    let completed = conn.execute(
-        "UPDATE arkos_snapshots
+    before_complete();
+    let completed = conn
+        .execute(
+            "UPDATE arkos_snapshots
          SET state = 'complete', finished_at = ?1, files = ?2, dirs = ?3, bytes = ?4,
              denied = ?5, skipped = ?6, scan_ms = ?7, mode = ?8
          WHERE id = ?9 AND state = 'running'",
-        params![
-            finished_at,
-            stats.files as i64,
-            stats.dirs as i64,
-            stats.bytes as i64,
-            stats.denied as i64,
-            stats.skipped as i64,
-            scan_ms as i64,
-            ran_mode,
-            snapshot_id,
-        ],
-    );
-    match completed {
-        Ok(1) => {}
-        Ok(_) => {
-            // Another process moved the row out of `running` (a sweep, then maybe a prune). The
-            // row is not ours to rewrite or clean up.
-            let e = Error::Refused(format!(
-                "snapshot {snapshot_id} left the running state during the scan"
-            ));
-            logger.event(
-                "scan_failed",
-                &format!("snapshot={snapshot_id} err={e}{}", os_error(&e)),
-            );
-            return Err(e);
-        }
-        Err(e) => {
-            let e = map_db_err(e);
-            fail_snapshot(conn, snapshot_id, scan_ms);
-            logger.event(
-                "scan_failed",
-                &format!("snapshot={snapshot_id} err={e}{}", os_error(&e)),
-            );
-            return Err(e);
-        }
+            params![
+                unix_now(),
+                stats.files as i64,
+                stats.dirs as i64,
+                stats.bytes as i64,
+                stats.denied as i64,
+                stats.skipped as i64,
+                scan_ms as i64,
+                ran_mode,
+                snapshot_id,
+            ],
+        )
+        .map_err(|err| fail(conn, map_db_err(err)))?;
+    if completed != 1 {
+        let err = Error::Refused(format!(
+            "snapshot {snapshot_id} left the running state during the scan"
+        ));
+        log_failure(&err);
+        return Err(err);
     }
-
-    let warning = if stats.denied > 0 {
-        Some(format!("{} directories were not readable", stats.denied))
-    } else {
-        None
-    };
+    let warning =
+        (stats.denied > 0).then(|| format!("{} directories were not readable", stats.denied));
 
     logger.event(
         "scan_complete",
@@ -351,7 +325,7 @@ pub fn run_scan_with_progress(
         scan_ms,
         rollup_ms,
         warning,
-        size_basis: crate::fmt::SIZE_BASIS,
+        size_basis: SIZE_BASIS,
     })
 }
 
@@ -366,27 +340,18 @@ fn os_error(e: &Error) -> String {
     }
 }
 
-/// Directory to leave out when the scan root contains Arkos's own data directory.
-///
-/// Returns the data directory's path as the walk will see it (under `root`), or `None` when the
-/// data directory is outside the root or is the root itself. This keeps the ledger, its WAL and
-/// the log out of the snapshot.
+/// Return the data directory as seen by the walker when it is strictly below the scan root.
 pub fn data_dir_exclusion(root: &Path, home: &Path) -> Option<PathBuf> {
     let root_c = std::fs::canonicalize(root).ok()?;
     let home_c = std::fs::canonicalize(home).ok()?;
     let rel = home_c.strip_prefix(&root_c).ok()?;
-    if rel.as_os_str().is_empty() {
-        return None;
-    }
-    Some(root.join(rel))
+    (!rel.as_os_str().is_empty()).then(|| root.join(rel))
 }
 
-/// Mark a failed scan: delete its partial rows and set `failed` in one transaction.
-///
-/// If the cleanup itself fails (for example the disk is full) the snapshot stays `running`, and
-/// the lock-aware sweep marks it `abandoned` on the next open.
+/// Clear partial rows and mark the snapshot failed in one transaction.
+/// The next open sweeps the running row if cleanup fails.
 fn fail_snapshot(conn: &mut Connection, snapshot_id: i64, scan_ms: u64) {
-    let now = crate::fmt::unix_now();
+    let now = unix_now();
     let cleanup = (|| -> rusqlite::Result<()> {
         let tx = conn.transaction()?;
         tx.execute(

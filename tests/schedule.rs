@@ -3,12 +3,12 @@
 mod support;
 
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
 use support::temp_dir;
 
 fn arkos(home: &Path, args: &[&str], quiet_test: Option<&str>) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_arkos"));
-    cmd.env("ARKOS_HOME", home).env_remove("ARKOS_QUIET_TEST");
+    let mut cmd = support::cli(home);
+    cmd.env_remove("ARKOS_QUIET_TEST");
     if let Some(value) = quiet_test {
         cmd.env("ARKOS_QUIET_TEST", value);
     }
@@ -16,11 +16,7 @@ fn arkos(home: &Path, args: &[&str], quiet_test: Option<&str>) -> Output {
 }
 
 fn text(out: &Output) -> String {
-    format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    )
+    format!("{}{}", support::stdout(out), support::stderr(out))
 }
 
 fn state(home: &Path) -> serde_json::Value {
@@ -29,22 +25,19 @@ fn state(home: &Path) -> serde_json::Value {
 
 fn snapshots(home: &Path) -> Vec<(i64, Option<String>)> {
     let conn = rusqlite::Connection::open(home.join("shimatsu.sqlite")).unwrap();
-    let mut stmt = conn
-        .prepare("SELECT id, label FROM arkos_snapshots WHERE state = 'complete' ORDER BY id")
-        .unwrap();
-    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap()
+    support::rows(
+        &conn,
+        "SELECT id, label FROM arkos_snapshots WHERE state = 'complete' ORDER BY id",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
 }
 
 #[test]
 fn a_run_takes_a_labelled_snapshot_and_prunes_to_keep() {
     let root = temp_dir("schedule-run");
     let home = root.join("home");
-    let tree = root.join("tree");
-    std::fs::create_dir_all(tree.join("a")).unwrap();
-    std::fs::write(tree.join("a/f.bin"), vec![0u8; 4096]).unwrap();
+    let tree = support::tree(&root, &[("a/f.bin", 4096)]);
     let volume = tree.to_string_lossy().into_owned();
 
     for _ in 0..3 {
@@ -80,8 +73,7 @@ fn a_run_takes_a_labelled_snapshot_and_prunes_to_keep() {
 fn battery_or_a_fullscreen_game_skips_the_run_without_scanning() {
     let root = temp_dir("schedule-skip");
     let home = root.join("home");
-    let tree = root.join("tree");
-    std::fs::create_dir_all(&tree).unwrap();
+    let tree = support::tree(&root, &[]);
     let volume = tree.to_string_lossy().into_owned();
 
     for (probe, reason) in [
@@ -111,9 +103,7 @@ fn the_run_uses_the_home_the_task_recorded() {
     let root = temp_dir("schedule-home");
     let shell_home = root.join("shell-home");
     let task_home = root.join("task-home");
-    let tree = root.join("tree");
-    std::fs::create_dir_all(&tree).unwrap();
-    std::fs::write(tree.join("f"), b"x").unwrap();
+    let tree = support::tree(&root, &[("f", 1)]);
     let volume = tree.to_string_lossy().into_owned();
     let task_home_arg = task_home.to_string_lossy().into_owned();
 
@@ -145,7 +135,7 @@ fn install_is_windows_only_and_status_says_so() {
 
     let status = arkos(&home, &["schedule", "status", "--json"], None);
     assert!(status.status.success(), "{}", text(&status));
-    let json: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    let json = support::json(&status);
     assert_eq!(json["registered"], serde_json::Value::Null);
     assert_eq!(json["plan"], serde_json::Value::Null);
 
@@ -158,18 +148,13 @@ fn install_is_windows_only_and_status_says_so() {
 fn bad_times_and_keep_values_are_refused() {
     let root = temp_dir("schedule-args");
     let home = root.join("home");
-    let out = arkos(
-        &home,
-        &["schedule", "install", "--volume", "C:", "--at", "25:00"],
-        None,
-    );
-    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
-    let out = arkos(
-        &home,
-        &["schedule", "run", "--volume", "C:", "--keep", "0"],
-        None,
-    );
-    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    for args in [
+        ["schedule", "install", "--volume", "C:", "--at", "25:00"],
+        ["schedule", "run", "--volume", "C:", "--keep", "0"],
+    ] {
+        let out = arkos(&home, &args, None);
+        assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    }
 }
 
 #[test]

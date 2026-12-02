@@ -86,17 +86,12 @@ pub fn normalize_display_path(path: &Path) -> String {
     raw.into_owned()
 }
 
-/// Archive suffixes kept whole, so `backup.tar.gz` groups as `tar.gz` and not `gz`.
+/// Compound archive suffixes stored as a single extension.
 const COMPOUND_EXTS: [&str; 7] = [
     "tar.gz", "tar.bz2", "tar.xz", "tar.zst", "tar.lz", "tar.lzma", "tar.z",
 ];
 
-/// Extract the lowercased extension without a dot (`None` for extensionless names, leading-dot
-/// dotfiles and a trailing dot).
-///
-/// A fixed list of compound archive suffixes is stored whole; every other name keeps the text
-/// after its last dot. A name must be longer than the suffix plus its dot to count, so a file
-/// named exactly `.tar.gz` is treated as the dotfile it is and falls through to the last dot.
+/// Return the lowercase extension, keeping recognized compound archive suffixes whole.
 pub fn normalize_ext(file_name: &str) -> Option<String> {
     let (stem, ext) = file_name.rsplit_once('.')?;
     if stem.is_empty() || ext.is_empty() {
@@ -104,10 +99,11 @@ pub fn normalize_ext(file_name: &str) -> Option<String> {
     }
     if let Some((base, archive)) = stem.rsplit_once('.') {
         if !base.is_empty() && archive.eq_ignore_ascii_case("tar") {
-            for suffix in COMPOUND_EXTS {
-                if ext.eq_ignore_ascii_case(&suffix["tar.".len()..]) {
-                    return Some(suffix.to_owned());
-                }
+            if let Some(suffix) = COMPOUND_EXTS
+                .into_iter()
+                .find(|s| ext.eq_ignore_ascii_case(&s[4..]))
+            {
+                return Some(suffix.to_owned());
             }
         }
     }
@@ -120,13 +116,9 @@ pub(crate) fn is_path_glob(pattern: &str) -> bool {
 
 /// Simple case-insensitive `*` / `?` glob matching for `--exclude`.
 pub fn matches_any_exclude(name: &str, full_path: &str, patterns: &[String]) -> bool {
-    patterns.iter().any(|pat| {
-        if is_path_glob(pat) {
-            glob_match_ci(pat, full_path)
-        } else {
-            glob_match_ci(pat, name)
-        }
-    })
+    patterns
+        .iter()
+        .any(|pat| glob_match_ci(pat, if is_path_glob(pat) { full_path } else { name }))
 }
 
 fn glob_match_ci(pattern: &str, text: &str) -> bool {
@@ -204,62 +196,63 @@ mod tests {
 
     #[test]
     fn placeholder_attributes_are_recognised() {
-        assert!(attrs_are_placeholder(0x0040_0000)); // RECALL_ON_DATA_ACCESS
-        assert!(attrs_are_placeholder(0x0004_0000 | 0x20)); // RECALL_ON_OPEN, archive
-        assert!(attrs_are_placeholder(0x1000)); // OFFLINE
-        assert!(!attrs_are_placeholder(0x20)); // archive only
-        assert!(!attrs_are_placeholder(0x400 | 0x10)); // reparse directory
+        for attrs in [0x0040_0000, 0x0004_0020, 0x1000] {
+            assert!(attrs_are_placeholder(attrs));
+        }
+        for attrs in [0x20, 0x410] {
+            assert!(!attrs_are_placeholder(attrs));
+        }
     }
 
     #[test]
     fn ext_normalizes_lowercase_and_ignores_dotfiles() {
-        assert_eq!(normalize_ext("Photo.JPG").as_deref(), Some("jpg"));
-        assert_eq!(normalize_ext("archive.tar.GZ").as_deref(), Some("tar.gz"));
-        assert_eq!(normalize_ext("Makefile"), None);
-        assert_eq!(normalize_ext(".gitignore"), None);
-        assert_eq!(normalize_ext("trailing."), None);
+        for (name, ext) in [
+            ("Photo.JPG", Some("jpg")),
+            ("archive.tar.GZ", Some("tar.gz")),
+            ("Makefile", None),
+            (".gitignore", None),
+            ("trailing.", None),
+        ] {
+            assert_eq!(normalize_ext(name).as_deref(), ext, "{name}");
+        }
     }
 
     #[test]
     fn compound_archive_extensions_are_stored_whole() {
         for (name, want) in [
-            ("a.tar.gz", "tar.gz"),
-            ("a.tar.bz2", "tar.bz2"),
-            ("a.TAR.XZ", "tar.xz"),
-            ("a.tar.zst", "tar.zst"),
-            ("a.tar.lz", "tar.lz"),
-            ("a.tar.lzma", "tar.lzma"),
-            ("a.tar.z", "tar.z"),
-            ("many.dots.in.name.tar.gz", "tar.gz"),
+            ("a.tar.gz", Some("tar.gz")),
+            ("a.tar.bz2", Some("tar.bz2")),
+            ("a.TAR.XZ", Some("tar.xz")),
+            ("a.tar.zst", Some("tar.zst")),
+            ("a.tar.lz", Some("tar.lz")),
+            ("a.tar.lzma", Some("tar.lzma")),
+            ("a.tar.z", Some("tar.z")),
+            ("many.dots.in.name.tar.gz", Some("tar.gz")),
+            ("a.tar.7z", Some("7z")),
+            ("atar.gz", Some("gz")),
+            ("a.tgz", Some("tgz")),
+            (".tar.gz", Some("gz")),
+            ("tar.gz", Some("gz")),
+            ("x.tar.gz.", None),
+            ("archive.tar", Some("tar")),
         ] {
-            assert_eq!(normalize_ext(name).as_deref(), Some(want), "{name}");
+            assert_eq!(normalize_ext(name).as_deref(), want, "{name}");
         }
-        // Not on the list, or no separating dot, or nothing before the suffix.
-        assert_eq!(normalize_ext("a.tar.7z").as_deref(), Some("7z"));
-        assert_eq!(normalize_ext("atar.gz").as_deref(), Some("gz"));
-        assert_eq!(normalize_ext("a.tgz").as_deref(), Some("tgz"));
-        assert_eq!(normalize_ext(".tar.gz").as_deref(), Some("gz"));
-        assert_eq!(normalize_ext("tar.gz").as_deref(), Some("gz"));
-        assert_eq!(normalize_ext("x.tar.gz.").as_deref(), None);
-        assert_eq!(normalize_ext("archive.tar").as_deref(), Some("tar"));
     }
 
     #[test]
     fn glob_matches_case_insensitively() {
-        assert!(matches_any_exclude(
-            "node_modules",
-            r"C:\proj\node_modules",
-            &["node_modules".into()]
-        ));
-        assert!(matches_any_exclude(
-            "foo.tmp",
-            r"C:\foo.tmp",
-            &["*.TMP".into()]
-        ));
-        assert!(!matches_any_exclude(
-            "main.rs",
-            r"C:\src\main.rs",
-            &["*.tmp".into()]
-        ));
+        for (name, path, pattern, expected) in [
+            (
+                "node_modules",
+                r"C:\proj\node_modules",
+                "node_modules",
+                true,
+            ),
+            ("foo.tmp", r"C:\foo.tmp", "*.TMP", true),
+            ("main.rs", r"C:\src\main.rs", "*.tmp", false),
+        ] {
+            assert_eq!(matches_any_exclude(name, path, &[pattern.into()]), expected);
+        }
     }
 }

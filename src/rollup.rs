@@ -30,19 +30,18 @@ pub fn rollup_snapshot(conn: &mut Connection, snapshot_id: i64) -> Result<()> {
             let (id, parent_id, self_bytes, self_files) = row.map_err(map_db_err)?;
             if let Some(pid) = parent_id {
                 let (sub_b, sub_f) = added.get(&id).copied().unwrap_or((0, 0));
-                let entry = added.entry(pid).or_insert((0, 0));
+                let entry = added.entry(pid).or_default();
                 entry.0 += self_bytes + sub_b;
                 entry.1 += self_files + sub_f;
             }
         }
     }
 
-    let mut updates: Vec<(i64, i64, i64)> = added
+    let mut updates: Vec<_> = added
         .into_iter()
-        .filter(|(_, (b, f))| *b != 0 || *f != 0)
-        .map(|(id, (b, f))| (id, b, f))
+        .filter(|(_, sums)| *sums != (0, 0))
         .collect();
-    updates.sort_unstable_by_key(|&(id, _, _)| id);
+    updates.sort_unstable_by_key(|&(id, _)| id);
 
     for chunk in updates.chunks(ROLLUP_BATCH_SIZE) {
         let tx = conn.transaction().map_err(map_db_err)?;
@@ -52,7 +51,7 @@ pub fn rollup_snapshot(conn: &mut Connection, snapshot_id: i64) -> Result<()> {
                     "UPDATE arkos_dirs SET bytes = bytes + ?2, files = files + ?3 WHERE id = ?1",
                 )
                 .map_err(map_db_err)?;
-            for &(id, add_bytes, add_files) in chunk {
+            for &(id, (add_bytes, add_files)) in chunk {
                 stmt.execute(params![id, add_bytes, add_files])
                     .map_err(map_db_err)?;
             }

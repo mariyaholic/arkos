@@ -1,8 +1,4 @@
-//! Nested squarified treemap (Bruls, Huizing and van Wijk) rendered as inline SVG.
-//!
-//! The layout is pure: it takes directory rows and returns rectangles, so it is testable without
-//! a database. Every label and title goes through `html_escape`, and the output has no script and
-//! no external reference.
+//! Squarified treemap layout and inline SVG rendering.
 
 use crate::fmt::format_size;
 use crate::tree::html_escape;
@@ -42,18 +38,26 @@ pub struct Rect {
     pub h: f64,
 }
 
+impl Rect {
+    fn new(x: f64, y: f64, w: f64, h: f64) -> Self {
+        Self { x, y, w, h }
+    }
+
+    fn transpose(self) -> Self {
+        Self::new(self.y, self.x, self.h, self.w)
+    }
+}
+
 /// Result of laying out and drawing a map.
 pub struct Rendered {
     pub svg: String,
     /// Rectangles emitted, headers and file blocks included.
     pub rects: usize,
-    /// Top-level folders in drawn order: `(row index, colour class)`.
+    /// Top-level folders in drawn order as (row index, colour class).
     pub top: Vec<(usize, usize)>,
 }
 
-/// Squarify `areas` (descending, all positive) into `rect`, returning one rectangle per area.
-///
-/// The areas must already be scaled so that they sum to the rectangle's area.
+/// Lay out descending positive areas scaled to fill the rectangle.
 pub fn squarify(areas: &[f64], rect: Rect) -> Vec<Rect> {
     let mut out = Vec::with_capacity(areas.len());
     let mut rest = rect;
@@ -61,16 +65,7 @@ pub fn squarify(areas: &[f64], rect: Rect) -> Vec<Rect> {
     while i < areas.len() {
         let short = rest.w.min(rest.h);
         if short <= 0.0 {
-            // No room left; give the remaining items empty rectangles at the corner.
-            out.extend(std::iter::repeat_n(
-                Rect {
-                    x: rest.x,
-                    y: rest.y,
-                    w: 0.0,
-                    h: 0.0,
-                },
-                areas.len() - i,
-            ));
+            out.resize(areas.len(), Rect::new(rest.x, rest.y, 0.0, 0.0));
             break;
         }
         let worst = |sum: f64, max: f64, min: f64| -> f64 {
@@ -91,39 +86,19 @@ pub fn squarify(areas: &[f64], rect: Rect) -> Vec<Rect> {
             sum = next_sum;
             end += 1;
         }
-        if rest.w >= rest.h {
-            // A column on the left, items stacked top to bottom.
-            let col_w = sum / rest.h;
-            let mut y = rest.y;
-            for &a in &areas[i..end] {
-                let h = a / col_w;
-                out.push(Rect {
-                    x: rest.x,
-                    y,
-                    w: col_w,
-                    h,
-                });
-                y += h;
-            }
-            rest.x += col_w;
-            rest.w -= col_w;
-        } else {
-            // A row along the top, items laid left to right.
-            let row_h = sum / rest.w;
-            let mut x = rest.x;
-            for &a in &areas[i..end] {
-                let w = a / row_h;
-                out.push(Rect {
-                    x,
-                    y: rest.y,
-                    w,
-                    h: row_h,
-                });
-                x += w;
-            }
-            rest.y += row_h;
-            rest.h -= row_h;
+        let horizontal = rest.w >= rest.h;
+        let mut band = if horizontal { rest } else { rest.transpose() };
+        let width = sum / band.h;
+        let mut y = band.y;
+        for &area in &areas[i..end] {
+            let height = area / width;
+            let tile = Rect::new(band.x, y, width, height);
+            out.push(if horizontal { tile } else { tile.transpose() });
+            y += height;
         }
+        band.x += width;
+        band.w -= width;
+        rest = if horizontal { band } else { band.transpose() };
         i = end;
     }
     out
@@ -131,7 +106,7 @@ pub fn squarify(areas: &[f64], rect: Rect) -> Vec<Rect> {
 
 enum Item {
     Dir(usize),
-    Files(i64),
+    Files,
 }
 
 struct Ctx<'a> {
@@ -158,20 +133,20 @@ impl Ctx<'_> {
         }
         let files_here = row.bytes - child_sum;
         if files_here > 0 {
-            items.push((files_here, Item::Files(files_here)));
+            items.push((files_here, Item::Files));
         }
         items.sort_by(|a, b| {
             b.0.cmp(&a.0).then_with(|| match (&a.1, &b.1) {
                 (Item::Dir(x), Item::Dir(y)) => self.rows[*x].path.cmp(&self.rows[*y].path),
-                (Item::Dir(_), Item::Files(_)) => std::cmp::Ordering::Less,
-                (Item::Files(_), Item::Dir(_)) => std::cmp::Ordering::Greater,
+                (Item::Dir(_), Item::Files) => std::cmp::Ordering::Less,
+                (Item::Files, Item::Dir(_)) => std::cmp::Ordering::Greater,
                 _ => std::cmp::Ordering::Equal,
             })
         });
         items
     }
 
-    fn tile(&self, items: &[(i64, Item)], inner: Rect) -> Vec<Rect> {
+    fn tile(items: &[(i64, Item)], inner: Rect) -> Vec<Rect> {
         let total: i64 = items.iter().map(|i| i.0).sum();
         if total <= 0 || inner.w <= 0.0 || inner.h <= 0.0 {
             return Vec::new();
@@ -213,6 +188,15 @@ impl Ctx<'_> {
         );
     }
 
+    fn emit_files(&mut self, idx: usize, rect: Rect, bytes: i64, class: &str) {
+        let title = format!(
+            "{} · files here · {}",
+            self.rows[idx].path,
+            format_size(bytes)
+        );
+        self.emit_rect(rect, class, &title);
+    }
+
     /// Draw directory `idx` in `r`, then its children inside it.
     fn place(&mut self, idx: usize, r: Rect, level: i32, color: usize) {
         let row = &self.rows[idx];
@@ -232,27 +216,17 @@ impl Ctx<'_> {
             return;
         }
         let top = if labelled { HEADER_H } else { PAD };
-        let inner = Rect {
-            x: r.x + PAD,
-            y: r.y + top,
-            w: r.w - 2.0 * PAD,
-            h: r.h - top - PAD,
-        };
-        let rects = self.tile(&items, inner);
-        for ((_, item), cr) in items.into_iter().zip(rects) {
+        let inner = Rect::new(r.x + PAD, r.y + top, r.w - 2.0 * PAD, r.h - top - PAD);
+        let rects = Self::tile(&items, inner);
+        for ((bytes, item), cr) in items.into_iter().zip(rects) {
             if cr.w < MIN_SIDE || cr.h < MIN_SIDE {
                 continue;
             }
             match item {
                 Item::Dir(k) => self.place(k, cr, level + 1, color),
-                Item::Files(bytes) => {
-                    let title = format!(
-                        "{} · files here · {}",
-                        self.rows[idx].path,
-                        format_size(bytes)
-                    );
+                Item::Files => {
                     let class = format!("c{color} f l{}", (level + 1).min(5));
-                    self.emit_rect(cr, &class, &title);
+                    self.emit_files(idx, cr, bytes, &class);
                 }
             }
         }
@@ -282,16 +256,11 @@ pub fn render(rows: &[DirRow], max_depth: i32) -> Option<Rendered> {
     if items.is_empty() {
         return None;
     }
-    let view = Rect {
-        x: 0.0,
-        y: 0.0,
-        w: VIEW_W,
-        h: VIEW_H,
-    };
-    let rects = ctx.tile(&items, view);
+    let view = Rect::new(0.0, 0.0, VIEW_W, VIEW_H);
+    let rects = Ctx::tile(&items, view);
     let mut top = Vec::new();
     let mut next_color = 0usize;
-    for ((_, item), r) in items.into_iter().zip(rects) {
+    for ((bytes, item), r) in items.into_iter().zip(rects) {
         // Colours go by rank among folders, so the legend and the map agree even when a folder
         // is too small to draw.
         match item {
@@ -303,16 +272,10 @@ pub fn render(rows: &[DirRow], max_depth: i32) -> Option<Rendered> {
                     ctx.place(k, r, 1, color);
                 }
             }
-            Item::Files(bytes) => {
-                if r.w >= MIN_SIDE && r.h >= MIN_SIDE {
-                    let title = format!(
-                        "{} · files here · {}",
-                        ctx.rows[root].path,
-                        format_size(bytes)
-                    );
-                    ctx.emit_rect(r, "cf f l1", &title);
-                }
+            Item::Files if r.w >= MIN_SIDE && r.h >= MIN_SIDE => {
+                ctx.emit_files(root, r, bytes, "cf f l1");
             }
+            Item::Files => {}
         }
     }
     Some(Rendered {
@@ -332,12 +295,7 @@ mod tests {
 
     #[test]
     fn squarify_tiles_the_rectangle_without_overlap() {
-        let bounds = Rect {
-            x: 10.0,
-            y: 20.0,
-            w: 600.0,
-            h: 400.0,
-        };
+        let bounds = Rect::new(10.0, 20.0, 600.0, 400.0);
         let weights = [6.0, 6.0, 4.0, 3.0, 2.0, 2.0, 1.0];
         let total: f64 = weights.iter().sum();
         let areas: Vec<f64> = weights
@@ -366,12 +324,7 @@ mod tests {
     #[test]
     fn squarify_keeps_aspect_ratios_moderate() {
         // The classic example from the paper: 6, 6, 4, 3, 2, 2, 1 in a 6 by 4 box.
-        let bounds = Rect {
-            x: 0.0,
-            y: 0.0,
-            w: 6.0,
-            h: 4.0,
-        };
+        let bounds = Rect::new(0.0, 0.0, 6.0, 4.0);
         let rects = squarify(&[6.0, 6.0, 4.0, 3.0, 2.0, 2.0, 1.0], bounds);
         for r in &rects {
             let ratio = (r.w / r.h).max(r.h / r.w);

@@ -24,11 +24,8 @@ pub fn window_icon() -> IconData {
 }
 
 pub fn logo_texture(ctx: &egui::Context) -> TextureHandle {
-    ctx.load_texture(
-        "arkos-logo",
-        ColorImage::from_rgba_unmultiplied([LARGE_SIZE; 2], &large_rgba()),
-        TextureOptions::LINEAR,
-    )
+    let image = ColorImage::from_rgba_unmultiplied([LARGE_SIZE; 2], &large_rgba());
+    ctx.load_texture("arkos-logo", image, TextureOptions::LINEAR)
 }
 
 fn rasterize(side: usize) -> Vec<u8> {
@@ -39,37 +36,38 @@ fn rasterize(side: usize) -> Vec<u8> {
         for x in 0..side {
             let mut sum = [0u32; 3];
             let mut covered = 0;
-            for sy in 0..SAMPLES {
-                for sx in 0..SAMPLES {
-                    let x = ((x * SAMPLES + sx) as f32 + 0.5) * step;
-                    let y = ((y * SAMPLES + sy) as f32 + 0.5) * step;
-                    let dx = x - x.clamp(7.0, 25.0);
-                    let dy = y - y.clamp(7.0, 25.0);
-                    if dx * dx + dy * dy > 49.0 {
-                        continue;
-                    }
-                    let color = if (18.0..24.0).contains(&x) && (8.0..15.0).contains(&y) {
-                        DARK.gold_bright
-                    } else if ((8.0..16.0).contains(&x) && (8.0..24.0).contains(&y))
-                        || ((18.0..24.0).contains(&x) && (17.0..24.0).contains(&y))
-                    {
-                        DARK.bg_ground
-                    } else if (6.0..26.0).contains(&x) && (6.0..26.0).contains(&y) {
-                        DARK.gold
-                    } else {
-                        DARK.bg_deepest
-                    };
-                    for (total, channel) in sum.iter_mut().zip(color.to_array()) {
-                        *total += u32::from(channel);
-                    }
-                    covered += 1;
+            for sample in 0..SAMPLES * SAMPLES {
+                let sample_extent =
+                    |pixel, offset| ((pixel * SAMPLES + offset) as f32 + 0.5) * step;
+                let x = sample_extent(x, sample % SAMPLES);
+                let y = sample_extent(y, sample / SAMPLES);
+                let dx = x - x.clamp(7.0, 25.0);
+                let dy = y - y.clamp(7.0, 25.0);
+                if dx * dx + dy * dy > 49.0 {
+                    continue;
                 }
+                let color = color_at(x, y);
+                for (total, channel) in sum.iter_mut().zip(color.to_array()) {
+                    *total += u32::from(channel);
+                }
+                covered += 1;
             }
             rgba.extend(sum.map(|total| (total / covered.max(1)) as u8));
             rgba.push((covered * 255 / (SAMPLES * SAMPLES) as u32) as u8);
         }
     }
     rgba
+}
+
+fn color_at(x: f32, y: f32) -> egui::Color32 {
+    let right = (18.0..24.0).contains(&x);
+    match y {
+        8.0..15.0 if right => DARK.gold_bright,
+        8.0..24.0 if (8.0..16.0).contains(&x) => DARK.bg_ground,
+        17.0..24.0 if right => DARK.bg_ground,
+        6.0..26.0 if (6.0..26.0).contains(&x) => DARK.gold,
+        _ => DARK.bg_deepest,
+    }
 }
 
 #[cfg(windows)]
@@ -116,11 +114,8 @@ mod windows {
             if hwnd.is_null() {
                 return None;
             }
-            let icons = [
-                (ICON_BIG, create_icon(LARGE_SIZE, large_rgba())),
-                (ICON_SMALL, create_icon(SMALL_SIZE, small_rgba())),
-            ]
-            .map(|(kind, icon)| {
+            let icons = [(ICON_BIG, LARGE_SIZE), (ICON_SMALL, SMALL_SIZE)].map(|(kind, size)| {
+                let icon = create_icon(size, rasterize(size));
                 let previous = if icon.is_null() {
                     null_mut()
                 } else {
@@ -138,17 +133,19 @@ mod windows {
     impl Drop for WindowIcons {
         fn drop(&mut self) {
             for (kind, icon, previous) in self.icons {
-                if !icon.is_null() {
-                    // Restore winit's icon when our handle is still installed.
-                    unsafe {
-                        if IsWindow(self.hwnd) != 0
-                            && SendMessageW(self.hwnd, WM_GETICON, kind as usize, 0) as HICON
-                                == icon
-                        {
-                            SendMessageW(self.hwnd, WM_SETICON, kind as usize, previous as LPARAM);
-                        }
-                        DestroyIcon(icon);
+                if icon.is_null() {
+                    continue;
+                }
+                // Restore winit's icon when our handle is still installed.
+                unsafe {
+                    let hwnd = self.hwnd;
+                    let kind = kind as usize;
+                    if IsWindow(hwnd) != 0
+                        && SendMessageW(hwnd, WM_GETICON, kind, 0) as HICON == icon
+                    {
+                        SendMessageW(hwnd, WM_SETICON, kind, previous as LPARAM);
                     }
+                    DestroyIcon(icon);
                 }
             }
         }

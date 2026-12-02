@@ -36,7 +36,4 @@ fn generator_is_deterministic_and_matches_its_spec() {
     // `dirs` counts the root, the walk below it does not.
     assert_eq!(count(&a), (500, 59));
     assert_eq!(ma.dirs, 60);
-    for d in [a, b, c] {
-        let _ = std::fs::remove_dir_all(d);
-    }
 }

@@ -1,9 +1,13 @@
 //! Standard probe document (§2) and registry `status --probe` check.
 
-use crate::db::map_db_err;
+use crate::db::{
+    map_db_err, read_tx,
+    retention::{running_rows, scan_is_running},
+};
 use crate::exit::{Exit, Result};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
+use std::path::Path;
 
 /// Compiled feature matrix exposed in `arkos probe`.
 #[derive(Debug, Serialize)]
@@ -53,28 +57,27 @@ pub struct ProbeDoc {
 
 /// Build the probe document reflecting compile-time features accurately.
 pub fn build_probe_doc() -> ProbeDoc {
-    let has_mft = cfg!(all(windows, feature = "mft"));
-    let mut features = vec!["walk"];
-    if has_mft {
-        features.push("mft");
-    }
-    if cfg!(feature = "panel") {
-        features.push("panel");
-    }
-    if cfg!(feature = "ipc") {
-        features.push("ipc");
-    }
+    let compiled = CompiledFeatures {
+        mft: cfg!(all(windows, feature = "mft")),
+        panel: cfg!(feature = "panel"),
+        ipc: cfg!(feature = "ipc"),
+    };
+    let features = [
+        ("walk", true),
+        ("mft", compiled.mft),
+        ("panel", compiled.panel),
+        ("ipc", compiled.ipc),
+    ]
+    .into_iter()
+    .filter_map(|(name, enabled)| enabled.then_some(name))
+    .collect();
     ProbeDoc {
         v: 1,
         app: "arkos",
         version: env!("CARGO_PKG_VERSION"),
         class: "on-demand",
         features,
-        compiled: CompiledFeatures {
-            mft: has_mft,
-            panel: cfg!(feature = "panel"),
-            ipc: cfg!(feature = "ipc"),
-        },
+        compiled,
         budgets: Budgets {
             mft_1m_ms: 10_000,
             walk_files_per_s: 200_000,
@@ -97,43 +100,29 @@ pub fn build_probe_doc() -> ProbeDoc {
     }
 }
 
-/// Registry probe evaluation (`arkos status --probe`):
-/// - exits 6 when a scan is running
-/// - exits 3 when the latest completed scan had denied directories
-/// - exits 0 otherwise (last scan completed cleanly or no scans yet)
+/// Return the registry exit code for the ledger's current scan state.
 pub fn status_probe_exit(conn: &Connection) -> Result<Exit> {
-    let running: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM arkos_snapshots WHERE state = 'running')",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(map_db_err)?;
-    probe_after_running(conn, running)
+    read_tx(conn, || {
+        let running = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM arkos_snapshots WHERE state = 'running')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(map_db_err)?;
+        probe_after_running(conn, running)
+    })
 }
 
-/// Like [`status_probe_exit`], for a read-only ledger that was not swept: a `running` row counts
-/// only when its volume lock is held (or, if the lock cannot be probed, it is under 24 hours old).
-pub fn status_probe_exit_with_locks(
-    conn: &Connection,
-    locks_dir: &std::path::Path,
-) -> Result<Exit> {
-    let now = crate::fmt::unix_now();
-    let mut stmt = conn
-        .prepare("SELECT volume, started_at FROM arkos_snapshots WHERE state = 'running'")
-        .map_err(map_db_err)?;
-    let rows: Vec<(String, i64)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-        .map_err(map_db_err)?
-        .collect::<std::result::Result<_, _>>()
-        .map_err(map_db_err)?;
-    let running = rows.iter().any(|(volume, started_at)| {
-        match crate::lock::VolumeLock::is_free(locks_dir, volume) {
-            Ok(free) => !free,
-            Err(_) => *started_at >= now - 24 * 3600,
-        }
-    });
-    probe_after_running(conn, running)
+/// Check the volume locks to distinguish live scans from abandoned rows.
+pub fn status_probe_exit_with_locks(conn: &Connection, locks_dir: &Path) -> Result<Exit> {
+    read_tx(conn, || {
+        let now = crate::fmt::unix_now();
+        let running = running_rows(conn)?
+            .iter()
+            .any(|(_, vol, started)| scan_is_running(locks_dir, vol, *started, now));
+        probe_after_running(conn, running)
+    })
 }
 
 /// One `running` snapshot as `arkos status` shows it.
@@ -145,35 +134,19 @@ pub struct RunningScan {
     pub health: String,
 }
 
-/// The `running` snapshots whose volume lock is held, with their heartbeat health. A row whose
-/// lock is free belongs to a dead scan, and a stale sidecar is ignored.
-pub fn running_scans(conn: &Connection, locks_dir: &std::path::Path) -> Result<Vec<RunningScan>> {
+/// List live scans and describe the health of each heartbeat.
+pub fn running_scans(conn: &Connection, locks_dir: &Path) -> Result<Vec<RunningScan>> {
     let now = crate::fmt::unix_now();
-    let mut stmt = conn
-        .prepare("SELECT id, volume FROM arkos_snapshots WHERE state = 'running' ORDER BY id")
-        .map_err(map_db_err)?;
-    let rows: Vec<(i64, String)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-        .map_err(map_db_err)?
-        .collect::<std::result::Result<_, _>>()
-        .map_err(map_db_err)?;
-    let mut out = Vec::new();
-    for (id, volume) in rows {
-        if matches!(
-            crate::lock::VolumeLock::is_free(locks_dir, &volume),
-            Ok(true)
-        ) {
-            continue;
+    let mut scans = Vec::new();
+    for (id, volume, started) in running_rows(conn)? {
+        if scan_is_running(locks_dir, &volume, started, now) {
+            let health = crate::lock::read_heartbeat_for(locks_dir, &volume)
+                .and_then(|hb| hb.stalled_for(now))
+                .map_or_else(|| "running".to_owned(), |age| format!("stalled ({age} s)"));
+            scans.push(RunningScan { id, volume, health });
         }
-        let health = match crate::lock::read_heartbeat_for(locks_dir, &volume)
-            .and_then(|hb| hb.stalled_for(now))
-        {
-            Some(age) => format!("stalled ({age} s)"),
-            None => "running".to_owned(),
-        };
-        out.push(RunningScan { id, volume, health });
     }
-    Ok(out)
+    Ok(scans)
 }
 
 fn probe_after_running(conn: &Connection, running: bool) -> Result<Exit> {
@@ -187,11 +160,12 @@ fn probe_after_running(conn: &Connection, running: bool) -> Result<Exit> {
             [],
             |r| r.get(0),
         )
-        .ok();
-    if denied.unwrap_or(0) > 0 {
-        return Ok(Exit::Input);
-    }
-    Ok(Exit::Ok)
+        .optional().map_err(map_db_err)?;
+    Ok(if denied.unwrap_or(0) > 0 {
+        Exit::Input
+    } else {
+        Exit::Ok
+    })
 }
 
 #[cfg(test)]
@@ -204,12 +178,8 @@ mod tests {
         assert!(doc.features.contains(&"walk"));
         assert_eq!(doc.compiled.panel, cfg!(feature = "panel"));
         assert_eq!(doc.features.contains(&"panel"), cfg!(feature = "panel"));
-        if !cfg!(all(windows, feature = "mft")) {
-            assert!(!doc.features.contains(&"mft"));
-            assert!(!doc.compiled.mft);
-        } else {
-            assert!(doc.features.contains(&"mft"));
-            assert!(doc.compiled.mft);
-        }
+        let has_mft = cfg!(all(windows, feature = "mft"));
+        assert_eq!(doc.features.contains(&"mft"), has_mft);
+        assert_eq!(doc.compiled.mft, has_mft);
     }
 }

@@ -5,28 +5,21 @@ use std::time::{Duration, Instant};
 
 const INTERVAL: Duration = Duration::from_millis(500);
 
-/// Prints `scanned N files, M dirs, X` on one overwritten line at most every 500 ms.
-///
-/// A reporter built with [`Reporter::auto`] is silent unless stderr is a terminal and the caller
-/// is not producing JSON. Silent reporters cost one boolean check per tick.
+/// Show throttled progress on a single line while updating the scan's heartbeat.
 pub struct Reporter {
     sink: Option<Box<dyn Write + Send>>,
     interval: Duration,
     last: Option<Instant>,
-    printed: bool,
-    /// Width of the line on screen, so the next line or the clear can overwrite all of it.
     width: usize,
     heartbeat: Option<crate::lock::Heartbeat>,
 }
 
 impl Reporter {
-    /// A reporter that never prints.
     pub fn off() -> Self {
         Self {
             sink: None,
             interval: INTERVAL,
             last: None,
-            printed: false,
             width: 0,
             heartbeat: None,
         }
@@ -41,15 +34,11 @@ impl Reporter {
         }
     }
 
-    /// Print to `sink`, at most once per `interval`.
     pub fn to_writer(sink: Box<dyn Write + Send>, interval: Duration) -> Self {
         Self {
             sink: Some(sink),
             interval,
-            last: None,
-            printed: false,
-            width: 0,
-            heartbeat: None,
+            ..Self::off()
         }
     }
 
@@ -68,47 +57,34 @@ impl Reporter {
         if let Some(hb) = self.heartbeat.as_mut() {
             hb.beat(files);
         }
-        if self.sink.is_none() {
+        let Some(sink) = self.sink.as_mut() else {
+            return;
+        };
+        let now = Instant::now();
+        if self
+            .last
+            .is_some_and(|last| now.duration_since(last) < self.interval)
+        {
             return;
         }
-        let now = Instant::now();
-        if let Some(last) = self.last {
-            if now.duration_since(last) < self.interval {
-                return;
-            }
-        }
         self.last = Some(now);
-        let mut line = format!(
+        let line = format!(
             "scanned {files} files, {dirs} dirs, {}",
             crate::fmt::format_size(bytes.min(i64::MAX as u64) as i64)
         );
-        let shown = line.chars().count();
-        // Pad with spaces over what a longer previous line left behind; no escape sequences, so
-        // consoles without virtual terminal processing draw it the same way.
-        if shown < self.width {
-            line.push_str(&" ".repeat(self.width - shown));
-        }
-        let out = format!("\r{line}");
-        if let Some(sink) = self.sink.as_mut() {
-            let _ = sink.write_all(out.as_bytes());
-            let _ = sink.flush();
-            self.printed = true;
-            self.width = self.width.max(shown);
-        }
+        self.width = self.width.max(line.len());
+        let out = format!("\r{line:<width$}", width = self.width);
+        let _ = sink.write_all(out.as_bytes()).and_then(|()| sink.flush());
     }
 
-    /// Clear the progress line, if one was printed.
+    /// Clear the progress line and reset the interval for the next scan.
     pub fn finish(&mut self) {
-        if !self.printed {
-            return;
+        self.last = None;
+        let width = std::mem::take(&mut self.width);
+        if let Some(sink) = self.sink.as_mut().filter(|_| width > 0) {
+            let clear = format!("\r{:width$}\r", "");
+            let _ = sink.write_all(clear.as_bytes()).and_then(|()| sink.flush());
         }
-        if let Some(sink) = self.sink.as_mut() {
-            let out = format!("\r{}\r", " ".repeat(self.width));
-            let _ = sink.write_all(out.as_bytes());
-            let _ = sink.flush();
-        }
-        self.width = 0;
-        self.printed = false;
     }
 }
 

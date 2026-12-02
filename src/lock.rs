@@ -2,17 +2,18 @@
 
 use crate::exit::{Error, Result};
 use std::fs::{File, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Most times `acquire` reopens the lock file after finding that it was replaced under the lock.
 const MAX_IDENTITY_RETRIES: usize = 5;
 
 /// Advisory volume lock held for the lifetime of a mutating scan.
 #[derive(Debug)]
 pub struct VolumeLock {
     file: File,
+    heartbeat: Heartbeat,
     pub path: PathBuf,
 }
 
@@ -24,71 +25,101 @@ impl VolumeLock {
             source,
         })?;
         let path = lock_path_for(locks_dir, volume);
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-        let mut file = None;
-        // A holder of an unlinked lock file does not conflict with a new file at the same path.
-        // After each successful lock, check that the handle still is the file at the path.
+        let started = Instant::now();
+        let timeout = Duration::from_millis(timeout_ms);
         for _ in 0..MAX_IDENTITY_RETRIES {
-            let candidate = OpenOptions::new()
-                .create(true)
-                .read(true)
-                .write(true)
-                .truncate(false)
-                .open(&path)
-                .map_err(|source| Error::Io {
-                    context: "open volume lock file",
-                    source,
-                })?;
+            let mut file = open_lock(&path, true)?;
             loop {
-                match try_lock_exclusive(&candidate) {
-                    Ok(true) => break,
-                    Ok(false) => {
-                        if Instant::now() >= deadline {
-                            return Err(Error::Busy(busy_message(&path, volume, timeout_ms)));
-                        }
-                        std::thread::sleep(Duration::from_millis(25));
-                    }
-                    Err(source) => {
-                        return Err(Error::Io {
-                            context: "lock volume file",
-                            source,
-                        })
-                    }
+                let acquired = try_lock(&file)?;
+                if !same_file_as_path(&file, &path).map_err(lock_identity_error)? {
+                    break;
                 }
+                if acquired {
+                    let diag = serde_json::json!({
+                        "holder": "arkos",
+                        "pid": std::process::id(),
+                        "volume": volume,
+                        "started_at": crate::fmt::unix_now(),
+                    });
+                    // Diagnostic metadata is optional. The open file holds the lock.
+                    let _ = file.set_len(0).and_then(|()| writeln!(file, "{diag}"));
+                    let mut heartbeat = Heartbeat {
+                        lock_path: Arc::new(Mutex::new(Some(path.clone()))),
+                        started: crate::fmt::unix_now(),
+                        last: None,
+                    };
+                    heartbeat.beat(0);
+                    return Ok(Self {
+                        file,
+                        heartbeat,
+                        path,
+                    });
+                }
+                let remaining = timeout.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    return Err(Error::Busy(busy_message(&path, volume, timeout_ms)));
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(25)));
             }
-            if same_file_as_path(&candidate, &path) {
-                file = Some(candidate);
-                break;
-            }
-            let _ = unlock_exclusive(&candidate);
         }
-        let Some(mut file) = file else {
-            return Err(Error::Busy(format!(
-                "volume lock for {volume} kept changing identity; the lock file was replaced {MAX_IDENTITY_RETRIES} times"
-            )));
-        };
-
-        // Write diagnostic holder metadata to offset 0 (advisory lock covers a high byte range on Windows).
-        let diag = serde_json::json!({
-            "holder": "arkos",
-            "pid": std::process::id(),
-            "volume": volume,
-            "started_at": crate::fmt::unix_now(),
-        });
-        let _ = file.set_len(0);
-        let _ = file.seek(SeekFrom::Start(0));
-        let _ = writeln!(file, "{diag}");
-        let _ = file.flush();
-
-        let mut heartbeat = Heartbeat::new(&path);
-        heartbeat.beat_now(0);
-        Ok(Self { file, path })
+        Err(Error::Busy(format!(
+            "volume lock for {volume} kept changing identity; the lock file was replaced {MAX_IDENTITY_RETRIES} times"
+        )))
     }
 
-    /// A heartbeat writer for the scan that holds this lock. The sidecar is removed when the
-    /// lock is dropped.
+    /// Write progress while this lock is held.
     pub fn heartbeat(&self) -> Heartbeat {
-        Heartbeat::new(&self.path)
+        Heartbeat {
+            lock_path: Arc::clone(&self.heartbeat.lock_path),
+            started: self.heartbeat.started,
+            last: None,
+        }
+    }
+
+    /// Probe the lock without waiting, creating a file, or writing holder metadata.
+    pub fn is_free(locks_dir: &Path, volume: &str) -> Result<bool> {
+        let path = lock_path_for(locks_dir, volume);
+        for _ in 0..MAX_IDENTITY_RETRIES {
+            let file = match open_lock(&path, false) {
+                Ok(file) => file,
+                Err(Error::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+                    return Ok(true);
+                }
+                Err(error) => return Err(error),
+            };
+            let acquired = try_lock(&file)?;
+            if same_file_as_path(&file, &path).map_err(lock_identity_error)? {
+                return Ok(acquired);
+            }
+        }
+        Ok(false)
+    }
+}
+
+fn open_lock(path: &Path, create: bool) -> Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(create)
+        .truncate(false)
+        .open(path)
+        .map_err(|source| Error::Io {
+            context: "open volume lock file",
+            source,
+        })
+}
+
+fn try_lock(file: &File) -> Result<bool> {
+    try_lock_exclusive(file).map_err(|source| Error::Io {
+        context: "lock volume file",
+        source,
+    })
+}
+
+fn lock_identity_error(source: io::Error) -> Error {
+    Error::Io {
+        context: "check volume lock identity",
+        source,
     }
 }
 
@@ -117,7 +148,7 @@ pub struct HeartbeatInfo {
 impl HeartbeatInfo {
     /// Seconds since the last beat when that is past [`STALL_SECS`], else `None`.
     pub fn stalled_for(&self, now: i64) -> Option<i64> {
-        let age = now - self.beat;
+        let age = now.saturating_sub(self.beat);
         (age > STALL_SECS).then_some(age)
     }
 
@@ -145,8 +176,7 @@ impl HeartbeatInfo {
 /// Read the sidecar for the lock file at `lock_path`. A missing, partial or unparsable file
 /// reads as `None` ("unknown"). Only trust the result while the lock is held.
 pub fn read_heartbeat(lock_path: &Path) -> Option<HeartbeatInfo> {
-    let text = std::fs::read_to_string(heartbeat_path(lock_path)).ok()?;
-    HeartbeatInfo::parse(&text)
+    HeartbeatInfo::parse(&std::fs::read_to_string(heartbeat_path(lock_path)).ok()?)
 }
 
 /// Heartbeat for a volume as `status` sees it, from the locks directory.
@@ -154,45 +184,36 @@ pub fn read_heartbeat_for(locks_dir: &Path, volume: &str) -> Option<HeartbeatInf
     read_heartbeat(&lock_path_for(locks_dir, volume))
 }
 
-/// Writes the sidecar from the scan's own loop, at most every 5 seconds. There is no timer
-/// thread: a thread would keep beating while the walk is stuck.
+/// Write a heartbeat from the scan loop at most once every five seconds.
 #[derive(Debug)]
 pub struct Heartbeat {
-    path: PathBuf,
+    lock_path: Arc<Mutex<Option<PathBuf>>>,
     started: i64,
     last: Option<Instant>,
 }
 
 impl Heartbeat {
-    fn new(lock_path: &Path) -> Self {
-        Self {
-            path: heartbeat_path(lock_path),
-            started: crate::fmt::unix_now(),
-            last: None,
-        }
-    }
-
-    /// Write a beat when 5 seconds have passed since the last one.
     pub fn beat(&mut self, files: u64) {
-        if let Some(last) = self.last {
-            if last.elapsed() < BEAT_INTERVAL {
-                return;
-            }
+        if self.last.is_some_and(|last| last.elapsed() < BEAT_INTERVAL) {
+            return;
         }
-        self.beat_now(files);
-    }
-
-    fn beat_now(&mut self, files: u64) {
+        let lock_path = self.lock_path.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(path) = lock_path.as_deref() else {
+            return;
+        };
         self.last = Some(Instant::now());
         let line = format!(
-            "pid={} started={} beat={} files={}\n",
+            "pid={} started={} beat={} files={files}\n",
             std::process::id(),
             self.started,
             crate::fmt::unix_now(),
-            files
         );
-        // Rewritten in place; a reader that catches it half written treats it as unknown.
-        let _ = std::fs::write(&self.path, line);
+        let _ = crate::paths::atomic_write(
+            &heartbeat_path(path),
+            line.as_bytes(),
+            "arkos-heartbeat",
+            "write heartbeat",
+        );
     }
 }
 
@@ -215,47 +236,26 @@ fn busy_message(path: &Path, volume: &str, timeout_ms: u64) -> String {
     msg
 }
 
-impl VolumeLock {
-    /// True when nobody holds the lock for `volume`. Tries the lock without waiting and releases
-    /// it at once; it creates nothing and never writes to the lock file.
-    pub fn is_free(locks_dir: &Path, volume: &str) -> Result<bool> {
-        let path = lock_path_for(locks_dir, volume);
-        let file = match OpenOptions::new().read(true).write(true).open(&path) {
-            Ok(f) => f,
-            // No lock file means no scan ever took this lock.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
-            Err(source) => {
-                return Err(Error::Io {
-                    context: "open volume lock file",
-                    source,
-                })
-            }
-        };
-        match try_lock_exclusive(&file) {
-            Ok(true) => {
-                let _ = unlock_exclusive(&file);
-                Ok(true)
-            }
-            Ok(false) => Ok(false),
-            Err(source) => Err(Error::Io {
-                context: "lock volume file",
-                source,
-            }),
-        }
-    }
-}
-
 impl Drop for VolumeLock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(heartbeat_path(&self.path));
-        let _ = unlock_exclusive(&self.file);
+        let mut path = self
+            .heartbeat
+            .lock_path
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(path) = path
+            .take()
+            .filter(|path| same_file_as_path(&self.file, path).unwrap_or(false))
+        {
+            let _ = std::fs::remove_file(heartbeat_path(&path));
+        }
     }
 }
 
 /// Compute the deterministic lock file path `volume-<hex12>.lock` for a volume identifier.
 pub fn lock_path_for(locks_dir: &Path, volume: &str) -> PathBuf {
-    let hex = fnv64_hex(&lock_key(volume));
-    locks_dir.join(format!("volume-{}.lock", &hex[..12]))
+    let hash = fnv64(&lock_key(volume));
+    locks_dir.join(format!("volume-{:012x}.lock", hash >> 16))
 }
 
 /// Case-fold drive letters and volume GUID paths, which Windows treats as case-insensitive. A
@@ -270,19 +270,19 @@ fn lock_key(volume: &str) -> String {
     }
 }
 
-fn fnv64_hex(input: &str) -> String {
+fn fnv64(input: &str) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for b in input.as_bytes() {
         hash ^= *b as u64;
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
-    format!("{hash:016x}")
+    hash
 }
 
 #[cfg(windows)]
 fn try_lock_exclusive(file: &File) -> std::io::Result<bool> {
     use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, HANDLE};
+    use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
     use windows_sys::Win32::Storage::FileSystem::{
         LockFileEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
     };
@@ -293,7 +293,7 @@ fn try_lock_exclusive(file: &File) -> std::io::Result<bool> {
     overlapped.Anonymous.Anonymous.Offset = 0x4000_0000;
     let ok = unsafe {
         LockFileEx(
-            file.as_raw_handle() as HANDLE,
+            file.as_raw_handle(),
             LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
             0,
             1,
@@ -312,26 +312,7 @@ fn try_lock_exclusive(file: &File) -> std::io::Result<bool> {
     }
 }
 
-#[cfg(windows)]
-fn unlock_exclusive(file: &File) -> std::io::Result<()> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Foundation::HANDLE;
-    use windows_sys::Win32::Storage::FileSystem::UnlockFileEx;
-    use windows_sys::Win32::System::IO::OVERLAPPED;
-
-    let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
-    overlapped.Anonymous.Anonymous.Offset = 0x4000_0000;
-    let ok = unsafe { UnlockFileEx(file.as_raw_handle() as HANDLE, 0, 1, 0, &mut overlapped) };
-    if ok != 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
-}
-
-// On Unix, std's `File::try_lock` takes `flock(LOCK_EX | LOCK_NB)` on the whole file. The lock
-// belongs to the open file description, so a second `open` of the same lock file conflicts even
-// inside one process, and the kernel releases it when the descriptor closes.
+// Unix releases the whole-file flock with the last descriptor for the open file.
 #[cfg(not(windows))]
 fn try_lock_exclusive(file: &File) -> std::io::Result<bool> {
     match file.try_lock() {
@@ -342,49 +323,38 @@ fn try_lock_exclusive(file: &File) -> std::io::Result<bool> {
 }
 
 #[cfg(not(windows))]
-fn unlock_exclusive(file: &File) -> std::io::Result<()> {
-    file.unlock()
-}
-
-/// True when the open handle and the file now at `path` are the same file.
-#[cfg(not(windows))]
-fn same_file_as_path(file: &File, path: &Path) -> bool {
+fn same_file_as_path(file: &File, path: &Path) -> io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
-    match (file.metadata(), std::fs::metadata(path)) {
-        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
-        _ => false,
-    }
-}
-
-#[cfg(windows)]
-fn same_file_as_path(file: &File, path: &Path) -> bool {
-    use std::os::windows::fs::OpenOptionsExt;
-    // Share read, write and delete so this open never blocks another holder or a delete.
-    const SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
-    let Ok(fresh) = OpenOptions::new()
-        .read(true)
-        .share_mode(SHARE_ALL)
-        .open(path)
-    else {
-        return false;
+    let current = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
     };
-    match (file_identity(file), file_identity(&fresh)) {
-        (Some(a), Some(b)) => a == b,
-        _ => false,
-    }
+    let opened = file.metadata()?;
+    Ok((opened.dev(), opened.ino()) == (current.dev(), current.ino()))
 }
 
-/// Volume serial number and file index from `GetFileInformationByHandle`.
 #[cfg(windows)]
-fn file_identity(file: &File) -> Option<(u32, u32, u32)> {
+fn same_file_as_path(file: &File, path: &Path) -> io::Result<bool> {
+    let fresh = match File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    Ok(file_identity(file)? == file_identity(&fresh)?)
+}
+
+#[cfg(windows)]
+fn file_identity(file: &File) -> io::Result<(u32, u32, u32)> {
     use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
     };
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) };
-    (ok != 0).then_some((
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((
         info.dwVolumeSerialNumber,
         info.nFileIndexHigh,
         info.nFileIndexLow,

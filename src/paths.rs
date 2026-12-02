@@ -3,7 +3,10 @@
 use crate::exit::{Error, Result};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Testable environment snapshot for deterministic path resolution.
 #[derive(Debug, Clone)]
@@ -26,16 +29,18 @@ impl PathEnvironment {
     }
 
     fn absolute(&self, key: &str) -> Result<Option<PathBuf>> {
-        match self.vars.get(key).filter(|v| !v.is_empty()) {
-            Some(v) => {
-                let p = PathBuf::from(v);
-                if !p.is_absolute() {
-                    return Err(Error::Cli(format!("{key} must be an absolute path")));
-                }
-                Ok(Some(p))
-            }
-            None => Ok(None),
+        let Some(path) = self
+            .vars
+            .get(key)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+        else {
+            return Ok(None);
+        };
+        if !path.is_absolute() {
+            return Err(Error::Cli(format!("{key} must be an absolute path")));
         }
+        Ok(Some(path))
     }
 }
 
@@ -84,7 +89,7 @@ impl Paths {
     /// Ensure required directories exist on disk.
     pub fn ensure_dirs(&self) -> Result<()> {
         for dir in [&self.home, &self.locks, &self.logs] {
-            std::fs::create_dir_all(dir).map_err(|source| Error::Io {
+            fs::create_dir_all(dir).map_err(|source| Error::Io {
                 context: "create arkos directory",
                 source,
             })?;
@@ -93,16 +98,7 @@ impl Paths {
     }
 }
 
-static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-struct TempGuard(Option<PathBuf>);
-impl Drop for TempGuard {
-    fn drop(&mut self) {
-        if let Some(p) = self.0.take() {
-            let _ = std::fs::remove_file(p);
-        }
-    }
-}
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn parent_dir(path: &Path) -> &Path {
     path.parent()
@@ -115,37 +111,35 @@ pub(crate) fn temp_name(prefix: &str) -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     format!("{prefix}-{}-{nanos}-{seq}", std::process::id())
 }
 
-/// Write `bytes` to `path` atomically via a sibling temp file, fsync, and rename.
+/// Sync a sibling temporary file before renaming it over `path`.
 pub(crate) fn atomic_write(
     path: &Path,
     bytes: &[u8],
     prefix: &str,
     context: &'static str,
 ) -> Result<()> {
-    use std::io::Write;
     let dir = parent_dir(path);
-    let write = || -> std::io::Result<()> {
-        std::fs::create_dir_all(dir)?;
-        let (mut guard, mut file) = loop {
-            let tmp = dir.join(temp_name(prefix));
-            match std::fs::File::create_new(&tmp) {
-                Ok(f) => break (TempGuard(Some(tmp)), f),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e),
-            }
-        };
-        let res = file.write_all(bytes).and_then(|()| file.sync_all());
-        drop(file);
-        res?;
-        std::fs::rename(guard.0.as_ref().expect("temp path"), path)?;
-        guard.0 = None;
-        Ok(())
+    let io_error = |source| Error::Io { context, source };
+    fs::create_dir_all(dir).map_err(io_error)?;
+    let (temp, mut file) = loop {
+        let temp = dir.join(temp_name(prefix));
+        match create_new_file(&temp, false, "temporary file exists", context) {
+            Ok(file) => break (temp, file),
+            Err(Error::Refused(_)) => continue,
+            Err(error) => return Err(error),
+        }
     };
-    write().map_err(|source| Error::Io { context, source })
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(source) = written.and_then(|()| fs::rename(&temp, path)) {
+        let _ = fs::remove_file(&temp);
+        return Err(io_error(source));
+    }
+    Ok(())
 }
 
 /// Create a new file at `path` (creating parent directories if `create_parent` is true),
@@ -157,15 +151,25 @@ pub(crate) fn create_new_file(
     context: &'static str,
 ) -> Result<std::fs::File> {
     if create_parent {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent).map_err(|source| Error::Io { context, source })?;
-        }
+        fs::create_dir_all(parent_dir(path)).map_err(|source| Error::Io { context, source })?;
     }
-    std::fs::File::create_new(path).map_err(|source| {
-        if source.kind() == std::io::ErrorKind::AlreadyExists {
+    File::create_new(path).map_err(|source| {
+        if source.kind() == io::ErrorKind::AlreadyExists {
             Error::Refused(format!("{exists_label}: {}", path.display()))
         } else {
             Error::Io { context, source }
         }
     })
+}
+
+/// Hold a stable lock file across an operation that replaces another file.
+pub(crate) fn lock_file(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    file.lock()?;
+    Ok(file)
 }

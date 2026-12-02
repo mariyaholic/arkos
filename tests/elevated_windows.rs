@@ -12,15 +12,17 @@ use arkos::exit::Error;
 use arkos::paths::{PathEnvironment, Paths};
 use arkos::volumes::is_elevated;
 use std::path::{Path, PathBuf};
-use support::temp_dir;
+use support::{temp_dir, TempDir};
 
 struct Setup {
     paths: Paths,
     chain: Vec<PathBuf>,
+    _dir: TempDir,
 }
 
 fn setup(name: &str) -> Setup {
-    let home = temp_dir(name).join("home");
+    let dir = temp_dir(name);
+    let home = dir.join("home");
     let paths = Paths::from_home(&home);
     let mut env = PathEnvironment {
         windows: true,
@@ -28,7 +30,11 @@ fn setup(name: &str) -> Setup {
     };
     env.vars.insert("ARKOS_HOME".into(), home.clone().into());
     let chain = data_chain(&paths, &env);
-    Setup { paths, chain }
+    Setup {
+        paths,
+        chain,
+        _dir: dir,
+    }
 }
 
 fn refused(result: arkos::exit::Result<arkos::elevated::PinnedDirs>) -> String {
@@ -177,21 +183,13 @@ fn elevated_scan_refuses_a_junction_and_a_hard_link() {
     std::fs::create_dir_all(&tree).unwrap();
     let target = s.paths.home.parent().unwrap().join("elsewhere");
     std::fs::create_dir_all(&target).unwrap();
-    let run = || {
-        std::process::Command::new(env!("CARGO_BIN_EXE_arkos"))
-            .env("ARKOS_HOME", &s.paths.home)
-            .args(["scan", "--volume"])
-            .arg(&tree)
-            .args(["--mode", "walk"])
-            .output()
-            .unwrap()
-    };
+    let run = || support::cli_scan(&s.paths.home, &tree, &[]);
     redirect(&s.paths.logs, &target);
-    assert_eq!(run().status.code(), Some(4));
+    support::code(&run(), 4);
     std::fs::remove_dir(&s.paths.logs).unwrap();
     std::fs::create_dir_all(&s.paths.logs).unwrap();
     let outside = s.paths.home.parent().unwrap().join("outside.txt");
     std::fs::write(&outside, b"x").unwrap();
     std::fs::hard_link(&outside, s.paths.logs.join("arkos.log")).unwrap();
-    assert_eq!(run().status.code(), Some(4));
+    support::code(&run(), 4);
 }

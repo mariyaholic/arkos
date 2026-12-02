@@ -3,19 +3,7 @@ mod support;
 use arkos::db::retention::{plan_prune, prune_completed};
 use arkos::fmt::SIZE_NOTE;
 use arkos::tree::render_tree_html;
-use rusqlite::{params, Connection};
-use std::process::Command;
-use support::{temp_dir, Env};
-
-fn insert(conn: &Connection, volume: &str, root: &str, state: &str, at: i64) -> i64 {
-    conn.execute(
-        "INSERT INTO arkos_snapshots(volume, root, mode, elevated, state, started_at)
-         VALUES(?1, ?2, 'walk', 0, ?3, ?4)",
-        params![volume, root, state, at],
-    )
-    .unwrap();
-    conn.last_insert_rowid()
-}
+use support::{cli_scan, insert_snapshot as insert, json, rows, scalar, temp_dir, tree, Env};
 
 #[test]
 fn retention_keeps_n_per_volume_and_root() {
@@ -37,13 +25,7 @@ fn retention_keeps_n_per_volume_and_root() {
 
     assert_eq!(prune_completed(c, None, 2).unwrap(), 1);
     for id in full.iter().chain(&sub[1..]).chain(&[running]) {
-        let n: i64 = c
-            .query_row(
-                "SELECT count(*) FROM arkos_snapshots WHERE id = ?1",
-                [id],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let n: i64 = scalar(c, "SELECT count(*) FROM arkos_snapshots WHERE id=?", [id]);
         assert_eq!(n, 1, "snapshot {id} should remain");
     }
 }
@@ -75,9 +57,7 @@ fn failed_and_abandoned_rows_are_always_candidates() {
 #[test]
 fn html_report_carries_the_size_note() {
     let mut env = Env::new("note");
-    let tree = env.root.join("tree");
-    std::fs::create_dir_all(&tree).unwrap();
-    std::fs::write(tree.join("a.bin"), b"abc").unwrap();
+    let tree = tree(&env.root, &[("a.bin", 3)]);
     let s = env.scan(&tree);
     let html = render_tree_html(&env.conn, s.snapshot_id, 4).unwrap();
     assert!(html.contains(SIZE_NOTE), "note missing");
@@ -89,44 +69,32 @@ fn html_report_carries_the_size_note() {
 fn scan_text_prints_the_note_and_json_names_the_basis() {
     let root = temp_dir("note-cli");
     let home = root.join("home");
-    let tree = root.join("tree");
-    std::fs::create_dir_all(&tree).unwrap();
-    std::fs::write(tree.join("x.tar.gz"), b"12345").unwrap();
-    let vol = tree.to_string_lossy().into_owned();
-    let run = |extra: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_arkos"))
-            .env("ARKOS_HOME", &home)
-            .args(["scan", "--volume", &vol, "--mode", "walk"])
-            .args(extra)
-            .output()
-            .unwrap()
-    };
+    let tree = tree(&root, &[("x.tar.gz", 5)]);
+    let run = |extra: &[&str]| cli_scan(&home, &tree, extra);
     let text = String::from_utf8(run(&[]).stdout).unwrap();
     assert!(text.contains(&format!("note: {SIZE_NOTE}")), "{text}");
-    let v: serde_json::Value = serde_json::from_slice(&run(&["--json"]).stdout).unwrap();
-    assert_eq!(v["size_basis"], "logical_per_name");
-    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(json(&run(&["--json"]))["size_basis"], "logical_per_name");
 }
 
 #[test]
 fn scan_stores_compound_archive_extensions_whole() {
     let mut env = Env::new("ext");
-    let tree = env.root.join("tree");
-    std::fs::create_dir_all(&tree).unwrap();
-    std::fs::write(tree.join("backup.tar.gz"), b"1").unwrap();
-    std::fs::write(tree.join("pack.TAR.ZST"), b"1").unwrap();
-    std::fs::write(tree.join("notes.txt"), b"1").unwrap();
-    std::fs::write(tree.join(".tar.gz"), b"1").unwrap();
-    let s = env.scan(&tree);
-    let mut stmt = env
-        .conn
-        .prepare("SELECT name, ext FROM arkos_files WHERE snapshot_id = ?1 ORDER BY name")
-        .unwrap();
-    let rows: Vec<(String, Option<String>)> = stmt
-        .query_map([s.snapshot_id], |r| Ok((r.get(0)?, r.get(1)?)))
-        .unwrap()
-        .map(|r| r.unwrap())
-        .collect();
+    let tree = tree(
+        &env.root,
+        &[
+            ("backup.tar.gz", 1),
+            ("pack.TAR.ZST", 1),
+            ("notes.txt", 1),
+            (".tar.gz", 1),
+        ],
+    );
+    let id = env.scan(&tree).snapshot_id;
+    let rows: Vec<(String, Option<String>)> = rows(
+        &env.conn,
+        "SELECT name, ext FROM arkos_files WHERE snapshot_id=? ORDER BY name",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    );
     let ext = |n: &str| rows.iter().find(|r| r.0 == n).unwrap().1.clone();
     assert_eq!(ext("backup.tar.gz").as_deref(), Some("tar.gz"));
     assert_eq!(ext("pack.TAR.ZST").as_deref(), Some("tar.zst"));

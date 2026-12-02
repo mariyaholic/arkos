@@ -10,7 +10,7 @@ use crate::db::{map_db_err, open_read, read_tx};
 use crate::exit::{Error, Result};
 use crate::fmt::{format_delta, format_size, SIZE_NOTE};
 use crate::heat::{heat_map, HeatMap, MapColor, TileHeat, TypeGroup};
-use crate::paths::Paths;
+use crate::paths::{parent_dir, Paths};
 use crate::search::{search_snapshot, SearchHit, SearchOptions};
 use crate::stats::{query_stats, SnapshotStats};
 use crate::top::require_complete_snapshot;
@@ -21,11 +21,12 @@ use eframe::egui::{
     ResizeDirection, Sense, Stroke, StrokeKind, TextStyle, TextWrapMode, Ui, ViewportCommand,
     WidgetText,
 };
+use eframe::icon_data::IconDataExt;
 use navbar::{NavbarLayout, NavbarState, Tab};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, Params, Row};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -35,13 +36,13 @@ use theme::Palette;
 const TITLE: &str = "Arkos";
 const MAP_DEPTH: i32 = 4;
 const MAP_DIR_LIMIT: usize = 2048;
-/// The treemap's folders: the largest first, at most `?3`, never a file row. Parameters are the
-/// snapshot id, the deepest level shown and the row limit.
+/// Reads the largest folders up to a depth and row limit within a snapshot.
 pub const MAP_QUERY: &str = "SELECT id, parent_id, path, name, depth, bytes FROM arkos_dirs
      WHERE snapshot_id = ?1 AND depth <= ?2 AND bytes > 0
      ORDER BY bytes DESC, depth ASC, id ASC LIMIT ?3";
 const SEARCH_LIMIT: usize = 200;
 const SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(10);
+const COLOR_TRANSITION: f64 = 0.12;
 
 #[derive(Default)]
 pub struct Options {
@@ -93,15 +94,13 @@ pub fn run(paths: Paths, config: Config, options: Options) -> Result<()> {
         source: io::Error::other(error.to_string()),
     })?;
 
-    if let Some(capture_result) = capture_result {
-        capture_result.take().unwrap_or_else(|| {
+    capture_result.map_or(Ok(()), |result| {
+        result.take().unwrap_or_else(|| {
             Err(Error::Input(
                 "the panel closed before the screenshot was captured".into(),
             ))
         })
-    } else {
-        Ok(())
-    }
+    })
 }
 
 fn size((width, height): (f32, f32)) -> egui::Vec2 {
@@ -116,13 +115,10 @@ pub struct Panel {
     logo: Option<egui::TextureHandle>,
     nav: NavbarState,
     snapshots: Result<Vec<Snapshot>>,
-    selected: Option<i64>,
-    map: Option<Result<Option<MapData>>>,
+    snapshot: SnapshotCache,
     map_color: MapColor,
-    /// Heat for the current map; loaded the first time a heat colour is picked.
-    heat: Option<Result<HeatMap>>,
-    stats: Option<Result<(SnapshotStats, Option<AlertReport>)>>,
-    search: Search,
+    query: String,
+    extension: String,
     preference_error: Option<Error>,
     update_state: Result<UpdateState>,
     capture: Option<Capture>,
@@ -151,20 +147,15 @@ impl Panel {
     pub fn new(paths: Paths, config: Config, options: Options) -> Result<Self> {
         let theme = options.theme.unwrap_or(config.panel_theme);
         let preset = options.preset.unwrap_or(config.window_preset);
-        let snapshots = read_snapshots(&paths, &config);
-        let (snapshots, selected) = if let Some(id) = options.snapshot {
+        let mut snapshots = read_snapshots(&paths, &config);
+        if let Some(id) = options.snapshot {
             let rows = snapshots?;
-            if !rows.iter().any(|snapshot| snapshot.id == id) {
-                return Err(Error::Input(format!("completed snapshot {id} not found")));
+            if !rows.iter().any(|row| row.id == id) {
+                return Err(missing_snapshot(id));
             }
-            (Ok(rows), Some(id))
-        } else {
-            let selected = snapshots
-                .as_ref()
-                .ok()
-                .and_then(|rows| rows.first().map(|s| s.id));
-            (snapshots, selected)
-        };
+            snapshots = Ok(rows);
+        }
+        let selected = options.snapshot.or_else(|| latest(&snapshots));
         let capture = options.screenshot.map(Capture::new).transpose()?;
         let update_state = UpdateState::load(UpdateState::path(&paths.home));
         Ok(Self {
@@ -175,12 +166,10 @@ impl Panel {
             logo: None,
             nav: NavbarState::new(options.tab, preset.starts_maximized()),
             snapshots,
-            selected,
-            map: None,
+            snapshot: SnapshotCache::new(selected),
             map_color: options.map_color,
-            heat: None,
-            stats: None,
-            search: Search::default(),
+            query: String::new(),
+            extension: String::new(),
             preference_error: None,
             update_state,
             capture,
@@ -200,26 +189,27 @@ impl Panel {
         let previous_tab = self.nav.tab;
         let layout = navbar::show(ctx, colors, logo.id(), &mut self.nav);
         let tab = self.nav.tab;
-        if previous_tab != tab && tab == Tab::Settings {
-            self.refresh_update_state();
-        }
-        let content = egui::CentralPanel::default()
-            .frame(Frame::NONE.fill(colors.bg_ground).inner_margin(16))
-            .show(ctx, |ui| {
-                let selected = if tab == Tab::Settings {
-                    None
-                } else {
-                    self.snapshot_picker(ui, colors)
-                };
-                match (tab, selected) {
-                    (Tab::Settings, _) => self.settings(ui, colors),
-                    (Tab::Treemap, Some(id)) => self.treemap(ui, colors, id),
-                    (Tab::Search, Some(id)) => self.search(ui, colors, id),
-                    (Tab::Stats, Some(id)) => self.stats(ui, colors, id),
-                    (_, None) => {}
+        let frame = Frame::NONE.fill(colors.bg_ground).inner_margin(16);
+        let content = egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
+            let selected = if tab == Tab::Settings {
+                None
+            } else {
+                self.snapshot_picker(ui, colors)
+            };
+            match (tab, selected) {
+                (Tab::Settings, _) => {
+                    if previous_tab != tab {
+                        self.refresh_update_state();
+                    }
+                    self.settings(ui, colors);
                 }
-                ui.min_rect()
-            });
+                (Tab::Treemap, Some(id)) => self.treemap(ui, colors, id),
+                (Tab::Search, Some(id)) => self.search(ui, colors, id),
+                (Tab::Stats, Some(id)) => self.stats(ui, colors, id),
+                _ => {}
+            }
+            ui.min_rect()
+        });
         resize_edges(ctx, &layout, &self.nav);
         if let Some(capture) = &mut self.capture {
             capture.update(ctx);
@@ -232,38 +222,49 @@ impl Panel {
     }
 
     fn snapshot_picker(&mut self, ui: &mut Ui, colors: &Palette) -> Option<i64> {
-        let mut selected = self.selected;
+        let mut selected = self.snapshot.id;
         let refresh = ui
             .horizontal(|ui| {
-                ui.label("Snapshot");
+                let height = ui.spacing().interact_size.y;
+                let label = ui.add_sized(
+                    [text_width(ui, "Snapshot", TextStyle::Body), height],
+                    egui::Label::new("Snapshot"),
+                );
                 if let Ok(rows) = &self.snapshots {
-                    let label = selected
-                        .and_then(|id| rows.iter().find(|row| row.id == id))
-                        .map_or_else(|| "No snapshots".to_owned(), Snapshot::label);
-                    let spacing = ui.spacing();
-                    let width = (ui.available_width()
-                        - button_width(ui, "Refresh")
-                        - spacing.item_spacing.x)
-                        .clamp(0.0, 340.0);
-                    ui.allocate_ui(vec2(width, 0.0), |ui| {
-                        egui::ComboBox::from_id_salt("snapshot")
-                            .width(width)
-                            .selected_text(label)
-                            .truncate()
-                            .show_ui(ui, |ui| {
-                                ui.set_max_width(width);
-                                for row in rows {
-                                    let response = ui.add(
-                                        egui::Button::new(row.label())
-                                            .selected(selected == Some(row.id))
-                                            .truncate(),
-                                    );
-                                    if response.on_hover_text(&row.root).clicked() {
-                                        selected = Some(row.id);
-                                    }
+                    let text = rows
+                        .iter()
+                        .find(|row| Some(row.id) == selected)
+                        .map_or_else(|| "No snapshots".into(), Snapshot::label)
+                        .replace(['\r', '\n'], " ");
+                    let width = width_before(ui, button_width(ui, "Refresh"), 340.0);
+                    let spacing = ui.spacing_mut();
+                    spacing.icon_width = height - spacing.button_padding.y * 2.0;
+                    let text_width = width
+                        - spacing.button_padding.x * 2.0
+                        - spacing.icon_width
+                        - spacing.icon_spacing;
+                    let text = WidgetText::from(text).into_galley(
+                        ui,
+                        Some(TextWrapMode::Truncate),
+                        text_width.max(0.0),
+                        TextStyle::Button,
+                    );
+                    let combo = egui::ComboBox::from_id_salt("snapshot")
+                        .width(width)
+                        .selected_text(text)
+                        .truncate()
+                        .show_ui(ui, |ui| {
+                            ui.set_max_width(width);
+                            for row in rows {
+                                let entry = egui::Button::new(row.label())
+                                    .selected(selected == Some(row.id))
+                                    .truncate();
+                                if ui.add(entry).on_hover_text(&row.root).clicked() {
+                                    selected = Some(row.id);
                                 }
-                            });
-                    });
+                            }
+                        });
+                    combo.response.labelled_by(label.id);
                 }
                 ui.button("Refresh").clicked()
             })
@@ -271,18 +272,12 @@ impl Panel {
         if refresh {
             self.snapshots = read_snapshots(&self.paths, &self.config);
             self.refresh_update_state();
-            selected = self.snapshots.as_ref().ok().and_then(|rows| {
-                selected
-                    .filter(|id| rows.iter().any(|row| row.id == *id))
-                    .or_else(|| rows.first().map(|row| row.id))
-            });
+            selected = selected
+                .filter(|&id| snapshot_by_id(&self.snapshots, id).is_some())
+                .or_else(|| latest(&self.snapshots));
         }
-        if refresh || selected != self.selected {
-            self.selected = selected;
-            self.map = None;
-            self.heat = None;
-            self.stats = None;
-            self.search.hits = None;
+        if refresh || selected != self.snapshot.id {
+            self.snapshot = SnapshotCache::new(selected);
         }
         ui.add_space(12.0);
         if let Err(error) = &self.snapshots {
@@ -295,97 +290,75 @@ impl Panel {
     }
 
     fn treemap(&mut self, ui: &mut Ui, colors: &Palette, id: i64) {
-        let Ok(snapshots) = &self.snapshots else {
-            return;
-        };
-        if let Some(snapshot) = snapshots.iter().find(|row| row.id == id) {
-            Frame::NONE
-                .fill(colors.bg_panel)
-                .inner_margin(12)
-                .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.strong(format_size(snapshot.bytes));
-                        ui.label(format!("{} files", snapshot.files));
-                        ui.label(format!("{} directories", snapshot.dirs));
-                    });
-                    ui.colored_label(colors.muted, SIZE_NOTE);
+        if let Some(snapshot) = snapshot_by_id(&self.snapshots, id) {
+            let frame = Frame::NONE.fill(colors.bg_panel).inner_margin(12);
+            frame.show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(format_size(snapshot.bytes));
+                    ui.label(format!("{} files", snapshot.files));
+                    ui.label(format!("{} directories", snapshot.dirs));
                 });
+                ui.colored_label(colors.muted, SIZE_NOTE);
+            });
             ui.add_space(12.0);
         }
-
-        self.map_color_picker(ui, colors);
-        ui.add_space(8.0);
-
-        let result = self.map.get_or_insert_with(|| {
-            with_snapshot(&self.paths, &self.config, id, |conn| load_map(conn, id))
-        });
-        match result {
-            Ok(Some(map)) => {
-                let color = self.map_color;
-                let heat = if color.needs_heat() {
-                    let heat = self.heat.get_or_insert_with(|| {
-                        let mapped: Vec<_> =
-                            map.rows.iter().map(|row| (row.id, row.parent_id)).collect();
-                        with_snapshot(&self.paths, &self.config, id, |conn| {
-                            heat_map(conn, id, &mapped)
-                        })
-                    });
-                    match heat {
-                        Ok(heat) => Some(&*heat),
-                        Err(error) => {
-                            show_error(ui, colors, error);
-                            return;
-                        }
-                    }
-                } else {
-                    None
-                };
-                let style = MapStyle { color, heat };
-                let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
-                map.paint(ui, colors, &style, rect, map.root);
+        let previous = self.map_color;
+        map_color_picker(ui, colors, &mut self.map_color);
+        let time = ui.input(|input| input.time);
+        let cache = &mut self.snapshot;
+        if self.capture.is_none() && previous != self.map_color {
+            cache.color_change = Some((previous, time));
+        }
+        let (previous, blend) = match cache.color_change {
+            Some((previous, started)) if time - started < COLOR_TRANSITION => {
+                ui.ctx().request_repaint();
+                (
+                    previous,
+                    egui::emath::easing::cubic_in_out(((time - started) / COLOR_TRANSITION) as f32),
+                )
             }
+            _ => (self.map_color, 1.0),
+        };
+        let map = match cache.map.get_or_insert_with(|| {
+            with_snapshot(&self.paths, &self.config, id, |conn| load_map(conn, id))
+        }) {
+            Ok(Some(map)) => map,
             Ok(None) => {
                 ui.colored_label(colors.muted, "This snapshot has no data to map.");
+                return;
             }
-            Err(error) => show_error(ui, colors, error),
+            Err(error) => return show_error(ui, colors, error),
+        };
+        let heat = if self.map_color.needs_heat() || previous.needs_heat() {
+            match cache.heat.get_or_insert_with(|| {
+                let mapped: Vec<_> = map.rows.iter().map(|r| (r.id, r.parent_id)).collect();
+                with_snapshot(&self.paths, &self.config, id, |conn| {
+                    heat_map(conn, id, &mapped)
+                })
+            }) {
+                Ok(heat) => Some(&*heat),
+                Err(error) => return show_error(ui, colors, error),
+            }
+        } else {
+            None
+        };
+        let index = map.breadcrumbs(ui, &mut cache.zoom_dir_id);
+        if map.truncated {
+            ui.colored_label(
+                colors.muted,
+                format!("Showing the {MAP_DIR_LIMIT} largest directories."),
+            );
         }
-    }
-
-    fn map_color_picker(&mut self, ui: &mut Ui, colors: &Palette) {
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Colour");
-            let current = self.map_color;
-            egui::ComboBox::from_id_salt("map-color")
-                .selected_text(current.label())
-                .show_ui(ui, |ui| {
-                    let choices = [MapColor::Depth, MapColor::Age]
-                        .into_iter()
-                        .chain(TypeGroup::ALL.into_iter().map(MapColor::Type));
-                    for choice in choices {
-                        let label = match choice {
-                            MapColor::Type(group) => format!("Type: {}", group.label()),
-                            other => other.label().to_owned(),
-                        };
-                        ui.selectable_value(&mut self.map_color, choice, label);
-                    }
-                });
-            match self.map_color {
-                MapColor::Depth => {
-                    ui.colored_label(colors.muted, "Shades alternate by folder depth.");
-                }
-                MapColor::Age => {
-                    heat_legend(ui, colors, "3 years or older", "changed today");
-                    ui.colored_label(colors.muted, "Byte-weighted age of the files.");
-                }
-                MapColor::Type(group) => {
-                    heat_legend(ui, colors, "none", "all");
-                    ui.colored_label(
-                        colors.muted,
-                        format!("Share of each tile's bytes in {}.", group.label()),
-                    );
-                }
-            }
-        });
+        ui.add_space(8.0);
+        let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+        let style = MapStyle {
+            colors,
+            color: self.map_color,
+            previous,
+            blend,
+            heat,
+        };
+        map.paint(ui, &style, rect, index, index, &mut cache.zoom_dir_id);
     }
 
     fn search(&mut self, ui: &mut Ui, colors: &Palette, id: i64) {
@@ -400,41 +373,41 @@ impl Panel {
                     - 2.0 * margin.sum().x;
                 let extension_width = (edit_width * 0.22).clamp(24.0, 82.0);
                 let query_width = (edit_width - extension_width).clamp(24.0, 360.0);
-                ui.label("Query");
-                let query = ui.add(
-                    egui::TextEdit::singleline(&mut self.search.query)
-                        .hint_text("Name, path, or glob")
-                        .margin(margin)
-                        .desired_width(query_width),
-                );
-                ui.label("Extension");
-                let ext = ui.add(
-                    egui::TextEdit::singleline(&mut self.search.extension)
-                        .hint_text("All")
-                        .margin(margin)
-                        .desired_width(extension_width),
-                );
+                let mut lost_focus = false;
+                for (label, text, hint, width) in [
+                    ("Query", &mut self.query, "Name, path, or glob", query_width),
+                    ("Extension", &mut self.extension, "All", extension_width),
+                ] {
+                    ui.label(label);
+                    lost_focus |= ui
+                        .add(
+                            egui::TextEdit::singleline(text)
+                                .hint_text(hint)
+                                .margin(margin)
+                                .desired_width(width),
+                        )
+                        .lost_focus();
+                }
                 ui.button("Search").clicked()
-                    || ((query.lost_focus() || ext.lost_focus())
-                        && ui.input(|input| input.key_pressed(Key::Enter)))
+                    || (lost_focus && ui.input(|input| input.key_pressed(Key::Enter)))
             })
             .inner;
         if run {
-            let ext = self.search.extension.trim();
+            let ext = self.extension.trim();
             let opts = SearchOptions {
-                pattern: self.search.query.clone(),
+                pattern: self.query.clone(),
                 dirs: false,
                 ext: (!ext.is_empty()).then(|| ext.to_owned()),
                 min_size: 0,
                 max_size: None,
                 limit: SEARCH_LIMIT,
             };
-            self.search.hits = Some(with_snapshot(&self.paths, &self.config, id, |conn| {
+            self.snapshot.hits = Some(with_snapshot(&self.paths, &self.config, id, |conn| {
                 search_snapshot(conn, id, &opts)
             }));
         }
         ui.add_space(8.0);
-        match &self.search.hits {
+        match &self.snapshot.hits {
             Some(Ok(hits)) if hits.is_empty() => {
                 ui.colored_label(colors.muted, "No matching files.");
             }
@@ -446,48 +419,23 @@ impl Panel {
                     );
                 }
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    let size_width = 92.0;
-                    let extension_width = 92.0;
-                    let path_width = (ui.available_width()
-                        - size_width
-                        - extension_width
-                        - 2.0 * ui.spacing().item_spacing.x)
-                        .max(0.0);
-                    egui::Grid::new("search-results")
-                        .striped(true)
-                        .min_col_width(0.0)
-                        .show(ui, |ui| {
-                            for (width, label) in [
-                                (size_width, "Size"),
-                                (extension_width, "Extension"),
-                                (path_width, "Path"),
-                            ] {
-                                ui.add_sized(
-                                    [width, 0.0],
-                                    egui::Label::new(egui::RichText::new(label).strong())
-                                        .truncate(),
-                                );
-                            }
+                    let width = 92.0;
+                    let path_width = remaining_width(ui, width, width);
+                    grid(ui, "search-results", |ui| {
+                        for (width, label) in
+                            [(width, "Size"), (width, "Extension"), (path_width, "Path")]
+                        {
+                            cell(ui, width, egui::RichText::new(label).strong());
+                        }
+                        ui.end_row();
+                        for hit in hits {
+                            let ext = hit.ext.as_deref().unwrap_or("(none)");
+                            cell(ui, width, format_size(hit.bytes));
+                            cell(ui, width, ext).on_hover_text(ext);
+                            cell(ui, path_width, &hit.path).on_hover_text(&hit.path);
                             ui.end_row();
-                            for hit in hits {
-                                ui.add_sized(
-                                    [size_width, 0.0],
-                                    egui::Label::new(format_size(hit.bytes)).truncate(),
-                                );
-                                let extension = hit.ext.as_deref().unwrap_or("(none)");
-                                ui.add_sized(
-                                    [extension_width, 0.0],
-                                    egui::Label::new(extension).truncate(),
-                                )
-                                .on_hover_text(extension);
-                                ui.add_sized(
-                                    [path_width, 0.0],
-                                    egui::Label::new(&hit.path).truncate(),
-                                )
-                                .on_hover_text(&hit.path);
-                                ui.end_row();
-                            }
-                        });
+                        }
+                    });
                 });
             }
             Some(Err(error)) => show_error(ui, colors, error),
@@ -497,28 +445,22 @@ impl Panel {
 
     fn stats(&mut self, ui: &mut Ui, colors: &Palette, id: i64) {
         let config = &self.config;
-        let stats = self.stats.get_or_insert_with(|| {
+        let stats = self.snapshot.stats.get_or_insert_with(|| {
+            let alerts = AlertOptions {
+                min_bytes: config.alert_min_bytes,
+                min_percent: config.alert_min_percent,
+                limit: 10,
+            };
             with_snapshot(&self.paths, config, id, |conn| {
                 let stats = query_stats(conn, id, 15)?;
                 let growth = previous_of(conn, id)?
-                    .map(|prev| {
-                        growth_alerts(
-                            conn,
-                            prev,
-                            id,
-                            AlertOptions {
-                                min_bytes: config.alert_min_bytes,
-                                min_percent: config.alert_min_percent,
-                                limit: 10,
-                            },
-                        )
-                    })
+                    .map(|prev| growth_alerts(conn, prev, id, alerts))
                     .transpose()?;
                 Ok((stats, growth))
             })
         });
         let (stats, growth) = match stats {
-            Ok(stats) => (&stats.0, &stats.1),
+            Ok(pair) => pair,
             Err(error) => return show_error(ui, colors, error),
         };
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -535,14 +477,15 @@ impl Panel {
                 if growth.alerts.is_empty() {
                     ui.label("No folder grew past the thresholds.");
                 }
-                egui::Grid::new("growth-alerts").striped(true).show(ui, |ui| {
+                let (delta_width, percent_width) = (92.0, 70.0);
+                let path_width = remaining_width(ui, delta_width, percent_width);
+                grid(ui, "growth-alerts", |ui| {
                     for alert in &growth.alerts {
-                        ui.colored_label(colors.gold, format_delta(alert.delta_bytes));
-                        ui.label(alert.percent.map_or_else(
-                            || "new".to_owned(),
-                            |p| format!("+{p:.0}%"),
-                        ));
-                        ui.add(egui::Label::new(&alert.path).truncate())
+                        let delta = egui::RichText::new(format_delta(alert.delta_bytes)).color(colors.gold);
+                        let percent = alert.percent.map_or_else(|| "new".into(), |p| format!("+{p:.0}%"));
+                        cell(ui, delta_width, delta);
+                        cell(ui, percent_width, percent);
+                        ui.add_sized([path_width, 0.0], egui::Label::new(&alert.path).truncate())
                             .on_hover_text(&alert.path);
                         ui.end_row();
                     }
@@ -567,24 +510,17 @@ impl Panel {
                     let share = format!("{:.1}% · {}", ext.share_pct, format_size(ext.bytes));
                     ui.add_sized([92.0, 18.0], egui::Label::new(&ext.ext).truncate())
                         .on_hover_text(&ext.ext);
-                    let width = (ui.available_width()
-                        - text_width(ui, &share, TextStyle::Body)
-                        - ui.spacing().item_spacing.x)
-                        .clamp(0.0, 360.0);
-                    ui.add(
-                        egui::ProgressBar::new((ext.share_pct / 100.0) as f32)
-                            .desired_width(width)
-                            .fill(colors.gold_dim),
-                    );
+                    let width = width_before(ui, text_width(ui, &share, TextStyle::Body), 360.0);
+                    share_bar(ui, colors, width, (ext.share_pct / 100.0) as f32);
                     ui.label(share);
                 });
             }
             ui.add_space(16.0);
             ui.heading("File age");
-            egui::Grid::new("age-buckets").striped(true).show(ui, |ui| {
-                ui.strong("Age");
-                ui.strong("Files");
-                ui.strong("Size");
+            grid(ui, "age-buckets", |ui| {
+                for label in ["Age", "Files", "Size"] {
+                    ui.strong(label);
+                }
                 ui.end_row();
                 for bucket in &stats.age_buckets {
                     ui.label(&bucket.label);
@@ -598,52 +534,40 @@ impl Panel {
 
     fn settings(&mut self, ui: &mut Ui, colors: &Palette) {
         ui.heading("Theme");
-        ui.horizontal_wrapped(|ui| {
-            for (theme, label) in [(PanelTheme::Dark, "Dark"), (PanelTheme::Light, "Light")] {
-                if ui.selectable_label(self.theme == theme, label).clicked() {
-                    self.preference_error = Config::set_panel_preferences(
-                        &self.paths.config,
-                        theme,
-                        self.config.window_preset,
-                    )
-                    .err();
-                    if self.preference_error.is_none() {
-                        self.config.panel_theme = theme;
-                        self.theme = theme;
-                        theme::apply(ui.ctx(), theme);
-                        ui.ctx().request_repaint();
-                    }
-                }
+        if let Some(theme) = choose(
+            ui,
+            self.theme,
+            [(PanelTheme::Dark, "Dark"), (PanelTheme::Light, "Light")],
+        ) {
+            self.preference_error = Config::set_panel_theme(&self.paths.config, theme).err();
+            if self.preference_error.is_none() {
+                self.theme = theme;
+                theme::apply(ui.ctx(), theme);
+                ui.ctx().request_repaint();
             }
-        });
+        }
         ui.add_space(12.0);
         ui.heading("Window size");
-        ui.horizontal_wrapped(|ui| {
-            for (preset, label) in [
+        if let Some(preset) = choose(
+            ui,
+            self.preset,
+            [
                 (WindowPreset::Compact, "Compact"),
                 (WindowPreset::Standard, "Standard"),
                 (WindowPreset::Wide, "Wide"),
                 (WindowPreset::Maximized, "Maximized"),
-            ] {
-                if ui.selectable_label(self.preset == preset, label).clicked() {
-                    self.preference_error = Config::set_panel_preferences(
-                        &self.paths.config,
-                        self.config.panel_theme,
-                        preset,
-                    )
-                    .err();
-                    if self.preference_error.is_none() {
-                        self.config.window_preset = preset;
-                        self.preset = preset;
-                        self.nav.set_preset(
-                            ui.ctx(),
-                            preset.starts_maximized(),
-                            size(preset.dimensions()),
-                        );
-                    }
-                }
+            ],
+        ) {
+            self.preference_error = Config::set_window_preset(&self.paths.config, preset).err();
+            if self.preference_error.is_none() {
+                self.preset = preset;
+                self.nav.set_preset(
+                    ui.ctx(),
+                    preset.starts_maximized(),
+                    size(preset.dimensions()),
+                );
             }
-        });
+        }
         if let Some(error) = &self.preference_error {
             show_error(ui, colors, error);
         }
@@ -681,6 +605,92 @@ impl Panel {
     }
 }
 
+fn width_before(ui: &Ui, trailing: f32, max: f32) -> f32 {
+    (ui.available_width() - trailing - ui.spacing().item_spacing.x).clamp(0.0, max)
+}
+
+fn remaining_width(ui: &Ui, first: f32, second: f32) -> f32 {
+    (ui.available_width() - first - second - 2.0 * ui.spacing().item_spacing.x).max(0.0)
+}
+
+fn cell(ui: &mut Ui, width: f32, text: impl Into<WidgetText>) -> egui::Response {
+    ui.add_sized([width, 0.0], egui::Label::new(text).truncate())
+}
+
+fn grid(ui: &mut Ui, id: &str, draw: impl FnOnce(&mut Ui)) {
+    egui::Grid::new(id)
+        .striped(true)
+        .min_col_width(0.0)
+        .show(ui, draw);
+}
+
+fn share_bar(ui: &mut Ui, colors: &Palette, width: f32, share: f32) {
+    let (track, _) = ui.allocate_exact_size(vec2(width, 18.0), Sense::hover());
+    let painter = ui.painter();
+    painter.rect(
+        track,
+        2,
+        colors.bg_input,
+        Stroke::new(1.0_f32, colors.line_subtle),
+        StrokeKind::Inside,
+    );
+    let inner = track.shrink(1.0);
+    let fill_w = inner.width() * share.clamp(0.0, 1.0);
+    if fill_w >= 1.0 {
+        let fill = Rect::from_min_size(inner.min, vec2(fill_w, inner.height()));
+        painter.rect_filled(fill, 2, colors.gold_dim);
+    }
+}
+
+fn choose<T: Copy + Eq>(
+    ui: &mut Ui,
+    current: T,
+    choices: impl IntoIterator<Item = (T, &'static str)>,
+) -> Option<T> {
+    ui.horizontal_wrapped(|ui| {
+        let mut selected = None;
+        for (value, label) in choices {
+            if ui.selectable_label(current == value, label).clicked() {
+                selected = Some(value);
+            }
+        }
+        selected
+    })
+    .inner
+}
+
+fn map_color_picker(ui: &mut Ui, colors: &Palette, color: &mut MapColor) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Colour");
+        egui::ComboBox::from_id_salt("map-color")
+            .selected_text(color.label())
+            .show_ui(ui, |ui| {
+                for choice in [MapColor::Depth, MapColor::Age]
+                    .into_iter()
+                    .chain(TypeGroup::ALL.map(MapColor::Type))
+                {
+                    let label = match choice {
+                        MapColor::Type(group) => format!("Type: {}", group.label()),
+                        other => other.label().to_owned(),
+                    };
+                    ui.selectable_value(color, choice, label);
+                }
+            });
+        let description = match *color {
+            MapColor::Depth => "Shades alternate by folder depth.".to_owned(),
+            MapColor::Age => {
+                heat_legend(ui, colors, "3 years or older", "changed today");
+                "Byte-weighted age of the files.".to_owned()
+            }
+            MapColor::Type(group) => {
+                heat_legend(ui, colors, "none", "all");
+                format!("Share of each tile's bytes in {}.", group.label())
+            }
+        };
+        ui.colored_label(colors.muted, description);
+    });
+}
+
 fn text_width(ui: &Ui, text: &str, style: TextStyle) -> f32 {
     WidgetText::from(text)
         .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, style)
@@ -693,19 +703,44 @@ fn button_width(ui: &Ui, text: &str) -> f32 {
 }
 
 fn show_error(ui: &mut Ui, colors: &Palette, error: &Error) {
-    Frame::NONE
+    let frame = Frame::NONE
         .stroke(Stroke::new(1.0_f32, colors.lining))
-        .inner_margin(8)
-        .show(ui, |ui| {
-            ui.colored_label(colors.text_bright, error.to_string());
-        });
+        .inner_margin(8);
+    frame.show(ui, |ui| {
+        ui.colored_label(colors.text_bright, error.to_string())
+    });
 }
 
 #[derive(Default)]
-struct Search {
-    query: String,
-    extension: String,
+struct SnapshotCache {
+    id: Option<i64>,
+    map: Option<Result<Option<MapData>>>,
+    heat: Option<Result<HeatMap>>,
+    stats: Option<Result<(SnapshotStats, Option<AlertReport>)>>,
     hits: Option<Result<Vec<SearchHit>>>,
+    zoom_dir_id: Option<i64>,
+    color_change: Option<(MapColor, f64)>,
+}
+
+impl SnapshotCache {
+    fn new(id: Option<i64>) -> Self {
+        Self {
+            id,
+            ..Self::default()
+        }
+    }
+}
+
+fn missing_snapshot(id: i64) -> Error {
+    Error::Input(format!("completed snapshot {id} not found"))
+}
+
+fn snapshot_by_id(snapshots: &Result<Vec<Snapshot>>, id: i64) -> Option<&Snapshot> {
+    snapshots.as_ref().ok()?.iter().find(|row| row.id == id)
+}
+
+fn latest(snapshots: &Result<Vec<Snapshot>>) -> Option<i64> {
+    snapshots.as_ref().ok()?.first().map(|row| row.id)
 }
 
 struct Snapshot {
@@ -727,58 +762,52 @@ impl Snapshot {
     }
 }
 
-fn with_ledger<T>(
-    paths: &Paths,
-    config: &Config,
-    read: impl FnOnce(Option<&Connection>) -> Result<T>,
-) -> Result<T> {
-    match open_read(&paths.db, config.busy_timeout_ms)? {
-        Some(conn) => read_tx(&conn, || read(Some(&conn))),
-        None => read(None),
-    }
-}
-
 fn with_snapshot<T>(
     paths: &Paths,
     config: &Config,
     id: i64,
     read: impl FnOnce(&Connection) -> Result<T>,
 ) -> Result<T> {
-    with_ledger(paths, config, |conn| {
-        let conn =
-            conn.ok_or_else(|| Error::Input(format!("completed snapshot {id} not found")))?;
-        read(conn)
-    })
+    let conn = open_read(&paths.db, config.busy_timeout_ms)?.ok_or_else(|| missing_snapshot(id))?;
+    read_tx(&conn, || read(&conn))
+}
+
+fn rows<T>(
+    conn: &Connection,
+    sql: &str,
+    params: impl Params,
+    map: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Vec<T>> {
+    conn.prepare(sql)
+        .map_err(map_db_err)?
+        .query_map(params, map)
+        .map_err(map_db_err)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(map_db_err)
 }
 
 fn read_snapshots(paths: &Paths, config: &Config) -> Result<Vec<Snapshot>> {
-    with_ledger(paths, config, |conn| {
-        conn.map(load_snapshots)
-            .transpose()
-            .map(Option::unwrap_or_default)
-    })
-}
-
-fn load_snapshots(conn: &Connection) -> Result<Vec<Snapshot>> {
-    let mut stmt = conn
-        .prepare(
+    let Some(conn) = open_read(&paths.db, config.busy_timeout_ms)? else {
+        return Ok(Vec::new());
+    };
+    read_tx(&conn, || {
+        rows(
+            &conn,
             "SELECT id, root, label, bytes, files, dirs FROM arkos_snapshots
-             WHERE state = 'complete' ORDER BY started_at DESC, id DESC",
+         WHERE state = 'complete' ORDER BY started_at DESC, id DESC",
+            [],
+            |row| {
+                Ok(Snapshot {
+                    id: row.get(0)?,
+                    root: row.get(1)?,
+                    label: row.get(2)?,
+                    bytes: row.get(3)?,
+                    files: row.get(4)?,
+                    dirs: row.get(5)?,
+                })
+            },
         )
-        .map_err(map_db_err)?;
-    let rows = stmt
-        .query_map([], |row| {
-            Ok(Snapshot {
-                id: row.get(0)?,
-                root: row.get(1)?,
-                label: row.get(2)?,
-                bytes: row.get(3)?,
-                files: row.get(4)?,
-                dirs: row.get(5)?,
-            })
-        })
-        .map_err(map_db_err)?;
-    rows.collect::<rusqlite::Result<_>>().map_err(map_db_err)
+    })
 }
 
 struct MapData {
@@ -790,9 +819,11 @@ struct MapData {
 
 fn load_map(conn: &Connection, id: i64) -> Result<Option<MapData>> {
     require_complete_snapshot(conn, id)?;
-    let mut stmt = conn.prepare(MAP_QUERY).map_err(map_db_err)?;
-    let mut rows = stmt
-        .query_map(params![id, MAP_DEPTH, MAP_DIR_LIMIT + 1], |row| {
+    let mut rows = rows(
+        conn,
+        MAP_QUERY,
+        params![id, MAP_DEPTH, MAP_DIR_LIMIT + 1],
+        |row| {
             Ok(DirRow {
                 id: row.get(0)?,
                 parent_id: row.get(1)?,
@@ -801,10 +832,8 @@ fn load_map(conn: &Connection, id: i64) -> Result<Option<MapData>> {
                 depth: row.get(4)?,
                 bytes: row.get(5)?,
             })
-        })
-        .map_err(map_db_err)?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(map_db_err)?;
+        },
+    )?;
     let truncated = rows.len() > MAP_DIR_LIMIT;
     rows.truncate(MAP_DIR_LIMIT);
     let Some(root) = rows.iter().position(|row| row.depth == 0) else {
@@ -825,15 +854,16 @@ fn load_map(conn: &Connection, id: i64) -> Result<Option<MapData>> {
 }
 
 struct MapStyle<'a> {
+    colors: &'a Palette,
     color: MapColor,
+    previous: MapColor,
+    blend: f32,
     heat: Option<&'a HeatMap>,
 }
 
 impl MapStyle<'_> {
-    /// The fill for a tile whose files are `tile`, starting from its depth shade, and a note for
-    /// its tooltip.
-    fn fill(&self, colors: &Palette, base: Color32, tile: Option<&TileHeat>) -> (Color32, String) {
-        let Some(tile) = tile.filter(|_| self.heat.is_some()) else {
+    fn fill(&self, base: Color32, tile: Option<&TileHeat>) -> (Color32, String) {
+        let Some(tile) = tile else {
             return (base, String::new());
         };
         let note = match self.color {
@@ -846,23 +876,15 @@ impl MapStyle<'_> {
                 format!(" · {} {:.0}%", group.label(), tile.share(group) * 100.0)
             }
         };
-        match self.color.heat(tile) {
-            Some(heat) => (heat_fill(base, colors.gold, heat), note),
-            None => (base, note),
-        }
+        let current = self.color.heat(tile).unwrap_or_default();
+        let previous = self.previous.heat(tile).unwrap_or_default();
+        let heat = egui::lerp(previous..=current, f64::from(self.blend));
+        (heat_fill(base, self.colors.gold, heat), note)
     }
 }
 
-const HEAT_MAX_BLEND: f64 = 0.85;
-
 fn heat_fill(base: Color32, gold: Color32, heat: f64) -> Color32 {
-    let t = (heat.clamp(0.0, 1.0) * HEAT_MAX_BLEND) as f32;
-    let mix = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round() as u8;
-    Color32::from_rgb(
-        mix(base.r(), gold.r()),
-        mix(base.g(), gold.g()),
-        mix(base.b(), gold.b()),
-    )
+    base.lerp_to_gamma(gold, (heat.clamp(0.0, 1.0) * 0.85) as f32)
 }
 
 fn luminance(color: Color32) -> f32 {
@@ -916,13 +938,49 @@ fn heat_legend(ui: &mut Ui, colors: &Palette, low: &str, high: &str) {
 }
 
 impl MapData {
-    fn paint(&self, ui: &Ui, colors: &Palette, style: &MapStyle, area: Rect, index: usize) {
+    fn breadcrumbs(&self, ui: &mut Ui, zoom: &mut Option<i64>) -> usize {
+        let find = |id| self.rows.iter().position(|row| row.id == id);
+        let index = zoom.and_then(find).unwrap_or(self.root);
+        let parents = |&i: &usize| self.rows[i].parent_id.and_then(find);
+        let crumbs: Vec<_> = std::iter::successors(Some(index), parents)
+            .take((MAP_DEPTH + 1) as usize)
+            .collect();
+        let mut next = index;
+        ui.horizontal_wrapped(|ui| {
+            for crumb in crumbs.into_iter().rev() {
+                let dir = &self.rows[crumb];
+                let name = if crumb == self.root {
+                    "Root"
+                } else {
+                    ui.label("/");
+                    &dir.name
+                };
+                let button = egui::Button::new(name).small().truncate();
+                if ui.add(button).on_hover_text(&dir.path).clicked() {
+                    next = crumb;
+                }
+            }
+        });
+        *zoom = (next != self.root).then_some(self.rows[next].id);
+        next
+    }
+
+    fn paint(
+        &self,
+        ui: &Ui,
+        style: &MapStyle,
+        area: Rect,
+        index: usize,
+        root: usize,
+        zoom: &mut Option<i64>,
+    ) {
+        let colors = style.colors;
         if area.width() < 4.0 || area.height() < 4.0 {
             return;
         }
         let dir = &self.rows[index];
         let children = self.children.get(&dir.id).map_or(&[][..], Vec::as_slice);
-        let inner = if index == self.root {
+        let inner = if index == root {
             area
         } else {
             let base = if dir.depth % 2 == 0 {
@@ -931,7 +989,6 @@ impl MapData {
                 colors.bg_panel_2
             };
             let (fill, note) = style.fill(
-                colors,
                 base,
                 style.heat.and_then(|heat| heat.cumulative.get(&dir.id)),
             );
@@ -942,14 +999,20 @@ impl MapData {
             };
             let tooltip = format!("{} · {}{note}", dir.path, format_size(dir.bytes));
             paint_tile(ui, colors, area, fill, border, &dir.name);
-            ui.interact(area, ui.id().with(dir.id), Sense::hover())
-                .on_hover_text(tooltip);
+            let tile = ui
+                .interact(area, ui.id().with(dir.id), Sense::click())
+                .on_hover_text(tooltip)
+                .on_hover_cursor(CursorIcon::PointingHand);
+            tile.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &dir.name)
+            });
+            if tile.clicked() {
+                *zoom = Some(dir.id);
+                ui.ctx().request_repaint();
+            }
             Rect::from_min_max(area.min + vec2(2.0, 20.0), area.max - vec2(2.0, 2.0))
         };
-        if (children.is_empty() && index != self.root)
-            || inner.width() < 4.0
-            || inner.height() < 4.0
-        {
+        if (children.is_empty() && index != root) || inner.width() < 4.0 || inner.height() < 4.0 {
             return;
         }
 
@@ -985,7 +1048,7 @@ impl MapData {
             .intersect(inner)
             .shrink(1.0);
             if let Some(child) = child {
-                self.paint(ui, colors, style, rect, child);
+                self.paint(ui, style, rect, child, root, zoom);
             } else if rect.width() >= 4.0 && rect.height() >= 4.0 {
                 let label = if self.truncated {
                     "Other files and folders"
@@ -993,7 +1056,6 @@ impl MapData {
                     "Files here"
                 };
                 let (fill, note) = style.fill(
-                    colors,
                     colors.bg_input,
                     style.heat.and_then(|heat| heat.own.get(&dir.id)),
                 );
@@ -1094,7 +1156,7 @@ struct Capture {
 
 impl Capture {
     fn new(path: PathBuf) -> Result<Self> {
-        let parent = screenshot_parent(&path);
+        let parent = parent_dir(&path);
         match fs::symlink_metadata(&path) {
             Ok(_) => return Err(screenshot_exists(&path)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -1128,19 +1190,17 @@ impl Capture {
                     _ => None,
                 })
             });
-            let result = if let Some(image) = image {
-                Some(save_screenshot(&self.path, &image))
-            } else if requested_at.elapsed() >= SCREENSHOT_TIMEOUT {
-                Some(Err(screenshot_io(
-                    "capture panel screenshot",
-                    io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "the renderer did not return a screenshot",
-                    ),
-                )))
-            } else {
-                None
-            };
+            let result = image
+                .map(|image| save_screenshot(&self.path, &image))
+                .or_else(|| {
+                    (requested_at.elapsed() >= SCREENSHOT_TIMEOUT).then(|| {
+                        let error = io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "the renderer did not return a screenshot",
+                        );
+                        Err(screenshot_io("capture panel screenshot", error))
+                    })
+                });
             if let Some(result) = result {
                 self.result.replace(Some(result));
                 ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -1165,12 +1225,6 @@ impl Capture {
     }
 }
 
-fn screenshot_parent(path: &Path) -> &Path {
-    path.parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-}
-
 fn screenshot_exists(path: &Path) -> Error {
     Error::Refused(format!(
         "screenshot output already exists: {}",
@@ -1186,8 +1240,22 @@ fn save_screenshot(path: &Path, image: &egui::ColorImage) -> Result<()> {
     let save = || -> io::Result<()> {
         let mut temporary = tempfile::Builder::new()
             .prefix(".arkos-screenshot-")
-            .tempfile_in(screenshot_parent(path))?;
-        write_png(temporary.as_file_mut(), image)?;
+            .tempfile_in(parent_dir(path))?;
+        let [width, height] = image.size;
+        let width = u32::try_from(width).map_err(io::Error::other)?;
+        let height = u32::try_from(height).map_err(io::Error::other)?;
+        let rgba = image
+            .pixels
+            .iter()
+            .flat_map(|pixel| pixel.to_array())
+            .collect();
+        let icon = egui::IconData {
+            width,
+            height,
+            rgba,
+        };
+        let png = icon.to_png_bytes().map_err(io::Error::other)?;
+        temporary.write_all(&png)?;
         temporary.flush()?;
         temporary.as_file().sync_all()?;
         temporary.persist_noclobber(path)?;
@@ -1200,61 +1268,6 @@ fn save_screenshot(path: &Path, image: &egui::ColorImage) -> Result<()> {
             screenshot_io("save panel screenshot", source)
         }
     })
-}
-
-fn write_png(file: &mut File, image: &egui::ColorImage) -> io::Result<()> {
-    let [width, height] = image.size;
-    if width == 0 || height == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "screenshot image has zero width or height",
-        ));
-    }
-    file.write_all(b"\x89PNG\r\n\x1a\n")?;
-    let mut header = [0, 0, 0, 0, 0, 0, 0, 0, 8, 6, 0, 0, 0];
-    header[..4].copy_from_slice(&(width as u32).to_be_bytes());
-    header[4..8].copy_from_slice(&(height as u32).to_be_bytes());
-    png_chunk(file, b"IHDR", &header)?;
-
-    let mut scanlines = Vec::with_capacity(height * (1 + 4 * width));
-    for row in image.pixels.chunks_exact(width) {
-        scanlines.push(0);
-        for pixel in row {
-            scanlines.extend_from_slice(&pixel.to_array());
-        }
-    }
-    let mut zlib = vec![0x78, 0x01];
-    let (mut a, mut b) = (1u32, 0u32);
-    let mut blocks = scanlines.chunks(u16::MAX as usize).peekable();
-    while let Some(block) = blocks.next() {
-        let length = block.len() as u16;
-        zlib.push(u8::from(blocks.peek().is_none()));
-        zlib.extend(length.to_le_bytes());
-        zlib.extend((!length).to_le_bytes());
-        zlib.extend_from_slice(block);
-        for &byte in block {
-            a = (a + u32::from(byte)) % 65521;
-            b = (b + a) % 65521;
-        }
-    }
-    zlib.extend(((b << 16) | a).to_be_bytes());
-    png_chunk(file, b"IDAT", &zlib)?;
-    png_chunk(file, b"IEND", &[])
-}
-
-fn png_chunk(file: &mut File, kind: &[u8; 4], bytes: &[u8]) -> io::Result<()> {
-    let len = u32::try_from(bytes.len()).map_err(io::Error::other)?;
-    let mut crc = u32::MAX;
-    for &byte in kind.iter().chain(bytes) {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ (0xedb8_8320 & (0u32.wrapping_sub(crc & 1)));
-        }
-    }
-    file.write_all(&len.to_be_bytes())?;
-    file.write_all(kind)?;
-    file.write_all(bytes)?;
-    file.write_all(&(!crc).to_be_bytes())
 }
 
 #[cfg(test)]

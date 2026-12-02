@@ -1,13 +1,7 @@
-//! Scheduled quiet snapshots (spec section 8, H2).
-//!
-//! `arkos schedule install` registers one Windows Task Scheduler task for the current user. The
-//! task runs `arkos schedule run`, unelevated (`LeastPrivilege`), only after the machine has been
-//! idle for a few minutes and only on AC power. `schedule run` checks again before it scans and
-//! every few seconds while it scans: it skips or stops on battery and while a fullscreen game,
-//! video or presentation holds the screen, and it scans in background mode (low I/O and memory
-//! priority). It always uses the walk, so the task can never need elevation.
+//! Quiet snapshots scheduled for idle time on AC power.
 
 use crate::exit::{Error, Result};
+use crate::paths::atomic_write;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -18,7 +12,6 @@ pub const TASK_NAME: &str = r"\mariyaholic\Arkos quiet snapshot";
 pub const IDLE_MINUTES: u32 = 5;
 /// Seconds between quiet checks while a scheduled scan runs.
 pub const WATCH_SECONDS: u64 = 10;
-const STATE_FILE: &str = "schedule.json";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
@@ -106,18 +99,17 @@ pub fn quote_arg(arg: &str) -> String {
     let mut out = String::from('"');
     let mut backslashes = 0;
     for c in arg.chars() {
-        match c {
-            '\\' => backslashes += 1,
-            '"' => {
-                out.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
-                out.push('"');
-                backslashes = 0;
-            }
-            c => {
-                out.extend(std::iter::repeat_n('\\', backslashes));
-                out.push(c);
-                backslashes = 0;
-            }
+        if c == '\\' {
+            backslashes += 1;
+        } else {
+            let escapes = if c == '"' {
+                backslashes * 2 + 1
+            } else {
+                backslashes
+            };
+            out.extend(std::iter::repeat_n('\\', escapes));
+            out.push(c);
+            backslashes = 0;
         }
     }
     out.extend(std::iter::repeat_n('\\', backslashes * 2));
@@ -127,20 +119,18 @@ pub fn quote_arg(arg: &str) -> String {
 
 /// The arguments the task passes to `arkos.exe`.
 pub fn run_arguments(plan: &Plan) -> Vec<String> {
-    let mut args = vec![
-        "schedule".to_owned(),
-        "run".to_owned(),
-        "--volume".to_owned(),
-        plan.volume.clone(),
-    ];
+    let mut args = ["schedule", "run", "--volume", &plan.volume]
+        .map(str::to_owned)
+        .to_vec();
     if let Some(path) = &plan.path {
-        args.push("--path".to_owned());
-        args.push(path.clone());
+        args.extend(["--path".to_owned(), path.clone()]);
     }
-    args.push("--keep".to_owned());
-    args.push(plan.keep.to_string());
-    args.push("--home".to_owned());
-    args.push(plan.home.to_string_lossy().into_owned());
+    args.extend([
+        "--keep".into(),
+        plan.keep.to_string(),
+        "--home".into(),
+        plan.home.to_string_lossy().into_owned(),
+    ]);
     args
 }
 
@@ -167,19 +157,15 @@ pub fn task_xml(plan: &Plan) -> String {
     <Description>Arkos: one read-only snapshot of {volume}, only when the machine is idle, on AC power and not in a fullscreen game. Remove with: arkos schedule remove</Description>
     <URI>{uri}</URI>
   </RegistrationInfo>
-  <Triggers>
-    <CalendarTrigger>
+  <Triggers><CalendarTrigger>
       <StartBoundary>2026-01-01T{at}:00</StartBoundary>
       <Enabled>true</Enabled>
       {schedule}
-    </CalendarTrigger>
-  </Triggers>
-  <Principals>
-    <Principal id="Author">
+  </CalendarTrigger></Triggers>
+  <Principals><Principal id="Author">
       <LogonType>InteractiveToken</LogonType>
       <RunLevel>LeastPrivilege</RunLevel>
-    </Principal>
-  </Principals>
+  </Principal></Principals>
   <Settings>
     <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
     <DisallowStartIfOnBatteries>true</DisallowStartIfOnBatteries>
@@ -201,17 +187,15 @@ pub fn task_xml(plan: &Plan) -> String {
     <ExecutionTimeLimit>PT2H</ExecutionTimeLimit>
     <Priority>7</Priority>
   </Settings>
-  <Actions Context="Author">
-    <Exec>
+  <Actions Context="Author"><Exec>
       <Command>%SystemRoot%\System32\conhost.exe</Command>
       <Arguments>{arguments}</Arguments>
-    </Exec>
-  </Actions>
+  </Exec></Actions>
 </Task>
 "#,
         volume = xml_escape(&plan.volume),
         uri = xml_escape(TASK_NAME),
-        at = plan.at,
+        at = xml_escape(&plan.at),
         schedule = schedule,
         idle = IDLE_MINUTES,
         arguments = xml_escape(&arguments.join(" ")),
@@ -252,7 +236,7 @@ pub struct State {
 
 impl State {
     pub fn path(home: &Path) -> PathBuf {
-        home.join(STATE_FILE)
+        home.join("schedule.json")
     }
 
     /// Read the state; a missing or unreadable file reads as empty.
@@ -264,17 +248,13 @@ impl State {
     }
 
     pub fn save(&self, home: &Path) -> Result<()> {
-        let path = Self::path(home);
-        let tmp = path.with_extension("json.tmp");
         let bytes = serde_json::to_vec_pretty(self).map_err(|e| Error::Cli(e.to_string()))?;
-        fs::write(&tmp, bytes).map_err(|source| Error::Io {
-            context: "write schedule state",
-            source,
-        })?;
-        fs::rename(&tmp, &path).map_err(|source| Error::Io {
-            context: "write schedule state",
-            source,
-        })
+        atomic_write(
+            &Self::path(home),
+            &bytes,
+            "arkos-schedule",
+            "write schedule state",
+        )
     }
 }
 
@@ -406,60 +386,48 @@ pub fn enter_background_mode() -> bool {
 }
 
 #[cfg(windows)]
-fn schtasks() -> PathBuf {
+fn run_schtasks(action: &str, extra: &[&std::ffi::OsStr]) -> Result<std::process::Output> {
     let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-    PathBuf::from(root).join("System32").join("schtasks.exe")
-}
-
-#[cfg(windows)]
-fn run_schtasks(args: &[&std::ffi::OsStr], context: &'static str) -> Result<std::process::Output> {
-    std::process::Command::new(schtasks())
-        .args(args)
+    std::process::Command::new(PathBuf::from(root).join(r"System32\schtasks.exe"))
+        .args([action, "/TN", TASK_NAME])
+        .args(extra)
         .output()
-        .map_err(|source| Error::Io { context, source })
+        .map_err(|source| Error::Io {
+            context: "run schtasks",
+            source,
+        })
 }
 
 #[cfg(windows)]
-fn schtasks_error(what: &str, out: &std::process::Output) -> Error {
-    let text = String::from_utf8_lossy(&out.stderr);
-    Error::Refused(format!(
+fn require_task_success(what: &str, out: &std::process::Output) -> Result<()> {
+    if out.status.success() {
+        return Ok(());
+    }
+    Err(Error::Refused(format!(
         "Task Scheduler refused to {what} (schtasks exit {}): {}",
         out.status.code().unwrap_or(-1),
-        text.trim()
-    ))
+        String::from_utf8_lossy(&out.stderr).trim()
+    )))
 }
 
-/// Register (or replace) the task for the current user.
 #[cfg(windows)]
 pub fn install(plan: &Plan) -> Result<()> {
     use std::ffi::OsStr;
-    let xml = task_xml(plan);
-    let mut bytes = vec![0xFF, 0xFE];
-    for unit in xml.encode_utf16() {
-        bytes.extend_from_slice(&unit.to_le_bytes());
-    }
-    let file = plan.home.join("schedule-task.xml");
-    fs::write(&file, bytes).map_err(|source| Error::Io {
-        context: "write the task definition",
-        source,
-    })?;
-    let out = run_schtasks(
-        &[
-            OsStr::new("/Create"),
-            OsStr::new("/TN"),
-            OsStr::new(TASK_NAME),
-            OsStr::new("/XML"),
-            file.as_os_str(),
-            OsStr::new("/F"),
-        ],
-        "run schtasks",
+    let bytes: Vec<_> = [0xff, 0xfe]
+        .into_iter()
+        .chain(task_xml(plan).encode_utf16().flat_map(u16::to_le_bytes))
+        .collect();
+    let file = plan
+        .home
+        .join(crate::paths::temp_name("arkos-schedule-task"))
+        .with_extension("xml");
+    atomic_write(&file, &bytes, "arkos-task-xml", "write the task definition")?;
+    let output = run_schtasks(
+        "/Create",
+        &[OsStr::new("/XML"), file.as_os_str(), OsStr::new("/F")],
     );
-    let _ = fs::remove_file(&file);
-    let out = out?;
-    if !out.status.success() {
-        return Err(schtasks_error("create the task", &out));
-    }
-    Ok(())
+    let _ = fs::remove_file(file);
+    require_task_success("create the task", &output?)
 }
 
 #[cfg(not(windows))]
@@ -471,25 +439,13 @@ pub fn install(_plan: &Plan) -> Result<()> {
     ))
 }
 
-/// Delete the task. Returns whether a task was there.
 #[cfg(windows)]
 pub fn remove() -> Result<bool> {
-    use std::ffi::OsStr;
     if task_exists()? != Some(true) {
         return Ok(false);
     }
-    let out = run_schtasks(
-        &[
-            OsStr::new("/Delete"),
-            OsStr::new("/TN"),
-            OsStr::new(TASK_NAME),
-            OsStr::new("/F"),
-        ],
-        "run schtasks",
-    )?;
-    if !out.status.success() {
-        return Err(schtasks_error("delete the task", &out));
-    }
+    let output = run_schtasks("/Delete", &[std::ffi::OsStr::new("/F")])?;
+    require_task_success("delete the task", &output)?;
     Ok(true)
 }
 
@@ -498,22 +454,11 @@ pub fn remove() -> Result<bool> {
     Ok(false)
 }
 
-/// Whether the task is registered.
 #[cfg(windows)]
 pub fn task_exists() -> Result<Option<bool>> {
-    use std::ffi::OsStr;
-    let out = run_schtasks(
-        &[
-            OsStr::new("/Query"),
-            OsStr::new("/TN"),
-            OsStr::new(TASK_NAME),
-        ],
-        "run schtasks",
-    )?;
-    Ok(Some(out.status.success()))
+    Ok(Some(run_schtasks("/Query", &[])?.status.success()))
 }
 
-/// Whether the task is registered; `None` where there is no Task Scheduler.
 #[cfg(not(windows))]
 pub fn task_exists() -> Result<Option<bool>> {
     Ok(None)
@@ -538,8 +483,9 @@ mod tests {
 
     #[test]
     fn times_are_normalised_and_checked() {
-        assert_eq!(parse_time("3:05").unwrap(), "03:05");
-        assert_eq!(parse_time("23:59").unwrap(), "23:59");
+        for (time, expected) in [("3:05", "03:05"), ("23:59", "23:59")] {
+            assert_eq!(parse_time(time).unwrap(), expected);
+        }
         for bad in ["24:00", "12:60", "noon", "12", ":30", "-1:00"] {
             assert!(parse_time(bad).is_err(), "{bad}");
         }
@@ -547,11 +493,15 @@ mod tests {
 
     #[test]
     fn arguments_quote_like_windows_expects() {
-        assert_eq!(quote_arg("C:"), "C:");
-        assert_eq!(quote_arg(r"C:\Program Files\x"), r#""C:\Program Files\x""#);
-        assert_eq!(quote_arg(r"C:\a b\"), r#""C:\a b\\""#);
-        assert_eq!(quote_arg(r#"say "hi""#), r#""say \"hi\"""#);
-        assert_eq!(quote_arg(""), r#""""#);
+        for (arg, expected) in [
+            ("C:", "C:"),
+            (r"C:\Program Files\x", r#""C:\Program Files\x""#),
+            (r"C:\a b\", r#""C:\a b\\""#),
+            (r#"say "hi""#, r#""say \"hi\"""#),
+            ("", r#""""#),
+        ] {
+            assert_eq!(quote_arg(arg), expected);
+        }
     }
 
     #[test]
@@ -599,8 +549,7 @@ mod tests {
 
     #[test]
     fn state_round_trips_and_a_missing_file_reads_empty() {
-        let dir = std::env::temp_dir().join(format!("arkos-schedule-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = std::env::temp_dir().join(crate::paths::temp_name("arkos-schedule-test"));
         assert_eq!(State::load(&dir), State::default());
         let state = State {
             plan: Some(plan()),

@@ -1,23 +1,21 @@
 //! Release checks and verified Windows installer updates.
 
 use crate::exit::{Error, Result};
+use crate::paths::atomic_write;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
+use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 const RELEASES_URL: &str = "https://github.com/mariyaholic/arkos/releases";
 const RELEASE_TAG_PATH: &str = "/mariyaholic/arkos/releases/tag/";
 const CHECKSUMS_FILE: &str = "SHA256SUMS.txt";
 const HOUR: u64 = 60 * 60;
 const CLOCK_SKEW_TOLERANCE: u64 = 5 * 60;
-static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// Semantic version precedence. Build metadata is validated and discarded.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,24 +63,20 @@ impl FromStr for SemVer {
             Some(_) => return Err(invalid()),
             None => (value, None),
         };
-        let mut parts = core.split('.');
-        let mut component = || {
-            let part = parts.next().ok_or_else(invalid)?;
+        let (major, rest) = core.split_once('.').ok_or_else(invalid)?;
+        let (minor, patch) = rest.split_once('.').ok_or_else(invalid)?;
+        let component = |part: &str| {
             if !numeric(part) || (part.len() > 1 && part.starts_with('0')) {
                 return Err(invalid());
             }
             part.parse::<u64>().map_err(|_| invalid())
         };
-        let version = Self {
-            major: component()?,
-            minor: component()?,
-            patch: component()?,
+        Ok(Self {
+            major: component(major)?,
+            minor: component(minor)?,
+            patch: component(patch)?,
             prerelease,
-        };
-        if parts.next().is_some() {
-            return Err(invalid());
-        }
-        Ok(version)
+        })
     }
 }
 
@@ -165,30 +159,31 @@ impl UpdateCheckMode {
             Self::Off | Self::Manual | Self::Daily => 6 * HOUR,
         }
     }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Manual => "manual",
+            Self::Daily => "daily",
+            Self::Weekly => "weekly",
+        }
+    }
 }
 
 impl FromStr for UpdateCheckMode {
     type Err = Error;
 
     fn from_str(mode: &str) -> Result<Self> {
-        match mode {
-            "off" => Ok(Self::Off),
-            "manual" => Ok(Self::Manual),
-            "daily" => Ok(Self::Daily),
-            "weekly" => Ok(Self::Weekly),
-            _ => Err(Error::Cli(format!("invalid update check mode {mode:?}"))),
-        }
+        [Self::Off, Self::Manual, Self::Daily, Self::Weekly]
+            .into_iter()
+            .find(|value| value.as_str() == mode)
+            .ok_or_else(|| Error::Cli(format!("invalid update check mode {mode:?}")))
     }
 }
 
 impl fmt::Display for UpdateCheckMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Off => "off",
-            Self::Manual => "manual",
-            Self::Daily => "daily",
-            Self::Weekly => "weekly",
-        })
+        f.write_str(self.as_str())
     }
 }
 
@@ -250,63 +245,10 @@ impl UpdateState {
 
     pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
         let path = path.as_ref();
-        let directory = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
         let bytes = serde_json::to_vec_pretty(self)
             .map_err(|error| Error::Input(format!("could not encode update state: {error}")))?;
-        let save = || -> io::Result<()> {
-            fs::create_dir_all(directory)?;
-            let (mut temporary, mut file) = loop {
-                let temporary = directory.join(temporary_name("arkos-update-state"));
-                match OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&temporary)
-                {
-                    Ok(file) => break (TemporaryFile(Some(temporary)), file),
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                    Err(error) => return Err(error),
-                }
-            };
-            let written = file.write_all(&bytes).and_then(|()| file.sync_all());
-            drop(file);
-            written?;
-            fs::rename(temporary.0.as_ref().unwrap(), path)?;
-            temporary.0 = None;
-            Ok(())
-        };
-        save().map_err(|source| Error::Io {
-            context: "save update state",
-            source,
-        })
+        atomic_write(path, &bytes, "arkos-update-state", "save update state")
     }
-}
-
-struct TemporaryFile(Option<PathBuf>);
-
-impl Drop for TemporaryFile {
-    fn drop(&mut self) {
-        if let Some(path) = &self.0 {
-            let _ = fs::remove_file(path);
-        }
-    }
-}
-
-fn since_epoch() -> std::time::Duration {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-}
-
-fn temporary_name(prefix: &str) -> String {
-    format!(
-        "{prefix}-{}-{}-{}",
-        std::process::id(),
-        since_epoch().as_nanos(),
-        TEMP_SEQUENCE.fetch_add(1, Relaxed)
-    )
 }
 
 pub fn should_auto_check(mode: UpdateCheckMode, state: &UpdateState, now_epoch: u64) -> bool {
@@ -360,13 +302,13 @@ pub(crate) fn run_manual_check_with_prerelease(
     let effective_allow = allow_prerelease.unwrap_or(initial.allow_prerelease);
     let current = SemVer::parse(env!("CARGO_PKG_VERSION"))?;
     let checked = check_latest_release_with_prerelease(effective_allow);
-    let now = since_epoch().as_secs();
+    let now = crate::fmt::unix_now() as u64;
     // Reload before saving so concurrent preference updates are preserved.
     let mut state = UpdateState::load(state_path)?;
     if let Some(allow) = allow_prerelease {
         state.allow_prerelease = allow;
     }
-    match checked {
+    let outcome = match checked {
         Ok((version, release_url)) => {
             state.last_checked_epoch = Some(now);
             state.retry_after_epoch = None;
@@ -375,11 +317,10 @@ pub(crate) fn run_manual_check_with_prerelease(
                 version,
                 release_url,
             });
-            state.save(state_path)?;
-            Ok(match available_update(&current, &state) {
-                Some(update) => UpdateCheckOutcome::UpdateAvailable(update),
-                None => UpdateCheckOutcome::UpToDate,
-            })
+            Ok(available_update(&current, &state).map_or(
+                UpdateCheckOutcome::UpToDate,
+                UpdateCheckOutcome::UpdateAvailable,
+            ))
         }
         Err(error) => {
             if state
@@ -390,10 +331,11 @@ pub(crate) fn run_manual_check_with_prerelease(
             }
             state.retry_after_epoch = Some(now.saturating_add(mode.error_backoff()));
             state.last_error = Some(error.to_string());
-            state.save(state_path)?;
             Err(error)
         }
-    }
+    };
+    state.save(state_path)?;
+    outcome
 }
 
 pub fn installer_asset_name(version: &SemVer) -> String {
@@ -666,14 +608,7 @@ impl Sha256 {
             let sum0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let majority = (a & b) ^ (a & c) ^ (b & c);
             let t2 = sum0.wrapping_add(majority);
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
+            [a, b, c, d, e, f, g, h] = [t1.wrapping_add(t2), a, b, c, d.wrapping_add(t1), e, f, g];
         }
         for (word, result) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
             *word = word.wrapping_add(result);
@@ -708,7 +643,7 @@ pub fn verify_sha256(mut reader: impl Read, expected: &str) -> Result<bool> {
     let mut buffer = [0; 16 * 1024];
     loop {
         match reader.read(&mut buffer) {
-            Ok(0) => return Ok(hash.finalize_hex().eq_ignore_ascii_case(expected)),
+            Ok(0) => break,
             Ok(length) => hash.update(&buffer[..length]),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(source) => {
@@ -719,6 +654,7 @@ pub fn verify_sha256(mut reader: impl Read, expected: &str) -> Result<bool> {
             }
         }
     }
+    Ok(hash.finalize_hex().eq_ignore_ascii_case(expected))
 }
 
 pub fn check_latest_release() -> Result<(SemVer, String)> {
@@ -727,16 +663,17 @@ pub fn check_latest_release() -> Result<(SemVer, String)> {
 
 #[cfg(not(windows))]
 pub fn check_latest_release_with_prerelease(_allow_prerelease: bool) -> Result<(SemVer, String)> {
-    Err(Error::Unsupported(
-        "update check/install is only available on Windows".into(),
-    ))
+    Err(unsupported())
 }
 
 #[cfg(not(windows))]
 pub fn install_update(_version: &SemVer, _on_phase: impl FnMut(UpdateInstallPhase)) -> Result<()> {
-    Err(Error::Unsupported(
-        "update check/install is only available on Windows".into(),
-    ))
+    Err(unsupported())
+}
+
+#[cfg(not(windows))]
+fn unsupported() -> Error {
+    Error::Unsupported("update check/install is only available on Windows".into())
 }
 
 #[cfg(windows)]
@@ -745,14 +682,16 @@ pub use windows::{check_latest_release_with_prerelease, install_update};
 #[cfg(windows)]
 mod windows {
     use super::*;
+    use crate::paths::temp_name;
     use std::ffi::{c_void, OsStr};
-    use std::fs::File;
+    use std::fs::{File, OpenOptions};
+    use std::io::Write;
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::os::windows::process::CommandExt;
     use std::process::Command;
     use std::ptr::{null, null_mut};
-    use std::time::Duration;
+    use std::time::{Duration, SystemTime};
     use windows_sys::Win32::Foundation::{LocalFree, ERROR_INSUFFICIENT_BUFFER};
     use windows_sys::Win32::Networking::WinHttp::*;
     use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
@@ -780,7 +719,6 @@ mod windows {
 
     impl Drop for HttpHandle {
         fn drop(&mut self) {
-            // A successfully opened handle is owned by exactly one wrapper.
             unsafe { WinHttpCloseHandle(self.0) };
         }
     }
@@ -796,8 +734,14 @@ mod windows {
         value.as_ref().encode_wide().chain(Some(0)).collect()
     }
 
+    fn check(ok: i32, context: &'static str) -> Result<()> {
+        if ok == 0 {
+            return Err(last_error(context));
+        }
+        Ok(())
+    }
+
     fn session() -> Result<HttpHandle> {
-        // The UTF-16 agent lives through the call. Null arguments select automatic proxy settings.
         let session = HttpHandle::new(
             unsafe {
                 WinHttpOpen(
@@ -810,9 +754,10 @@ mod windows {
             },
             "open WinHTTP session",
         )?;
-        if unsafe { WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, 15_000) } == 0 {
-            return Err(last_error("set WinHTTP timeouts"));
-        }
+        check(
+            unsafe { WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, 15_000) },
+            "set WinHTTP timeouts",
+        )?;
         Ok(session)
     }
 
@@ -833,7 +778,6 @@ mod windows {
                 wide(format!("/{target}"))
             };
 
-            // The connection and request own their handles. WinHTTP copies the method and object.
             let connection = HttpHandle::new(
                 unsafe { WinHttpConnect(session.0, wide(host).as_ptr(), 443, 0) },
                 "open WinHTTP connection",
@@ -855,23 +799,24 @@ mod windows {
             let disable = WINHTTP_DISABLE_REDIRECTS
                 | WINHTTP_DISABLE_COOKIES
                 | WINHTTP_DISABLE_AUTHENTICATION;
-            // The option buffer is a DWORD, and both operations use a synchronous request.
             unsafe {
-                if WinHttpSetOption(
-                    request.0,
-                    WINHTTP_OPTION_DISABLE_FEATURE,
-                    (&disable as *const u32).cast(),
-                    size_of::<u32>() as u32,
-                ) == 0
-                {
-                    return Err(last_error("disable automatic WinHTTP redirects"));
-                }
-                if WinHttpSendRequest(request.0, null(), 0, null(), 0, 0, 0) == 0 {
-                    return Err(last_error("send WinHTTP request"));
-                }
-                if WinHttpReceiveResponse(request.0, null_mut()) == 0 {
-                    return Err(last_error("receive WinHTTP response"));
-                }
+                check(
+                    WinHttpSetOption(
+                        request.0,
+                        WINHTTP_OPTION_DISABLE_FEATURE,
+                        std::ptr::from_ref(&disable).cast(),
+                        size_of_val(&disable) as u32,
+                    ),
+                    "disable automatic WinHTTP redirects",
+                )?;
+                check(
+                    WinHttpSendRequest(request.0, null(), 0, null(), 0, 0, 0),
+                    "send WinHTTP request",
+                )?;
+                check(
+                    WinHttpReceiveResponse(request.0, null_mut()),
+                    "receive WinHTTP response",
+                )?;
             }
             Ok(Self {
                 request,
@@ -882,20 +827,19 @@ mod windows {
         fn status(&self) -> Result<u32> {
             let mut status = 0u32;
             let mut bytes = size_of::<u32>() as u32;
-            // The numeric flag requests a DWORD and the buffer matches its size.
-            if unsafe {
-                WinHttpQueryHeaders(
-                    self.request.0,
-                    WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                    null(),
-                    (&mut status as *mut u32).cast(),
-                    &mut bytes,
-                    null_mut(),
-                )
-            } == 0
-            {
-                return Err(last_error("read HTTP status"));
-            }
+            check(
+                unsafe {
+                    WinHttpQueryHeaders(
+                        self.request.0,
+                        WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                        null(),
+                        std::ptr::from_mut(&mut status).cast(),
+                        &mut bytes,
+                        null_mut(),
+                    )
+                },
+                "read HTTP status",
+            )?;
             Ok(status)
         }
 
@@ -925,27 +869,27 @@ mod windows {
                 });
             }
             let mut value = vec![0u16; (bytes as usize).div_ceil(size_of::<u16>())];
-            if query(value.as_mut_ptr().cast(), &mut bytes) == 0 {
-                return Err(last_error("read HTTP Location header"));
-            }
+            check(
+                query(value.as_mut_ptr().cast(), &mut bytes),
+                "read HTTP Location header",
+            )?;
             String::from_utf16(&value[..bytes as usize / size_of::<u16>()])
                 .map_err(|_| Error::Input("release redirect Location is not valid UTF-16".into()))
         }
 
         fn read(&self, buffer: &mut [u8]) -> Result<usize> {
             let mut read = 0;
-            // WinHTTP writes at most the supplied buffer length and reports the number received.
-            if unsafe {
-                WinHttpReadData(
-                    self.request.0,
-                    buffer.as_mut_ptr().cast(),
-                    buffer.len() as u32,
-                    &mut read,
-                )
-            } == 0
-            {
-                return Err(last_error("read WinHTTP download"));
-            }
+            check(
+                unsafe {
+                    WinHttpReadData(
+                        self.request.0,
+                        buffer.as_mut_ptr().cast(),
+                        buffer.len() as u32,
+                        &mut read,
+                    )
+                },
+                "read WinHTTP download",
+            )?;
             Ok(read as usize)
         }
     }
@@ -981,14 +925,17 @@ mod windows {
         if !allow_prerelease {
             return head_latest_release();
         }
-        let mut feed = Vec::new();
-        download(RELEASES_ATOM_URL, MAX_CHECKSUMS_BYTES, |chunk| {
-            feed.extend_from_slice(chunk);
+        let feed = download_text(RELEASES_ATOM_URL, "Arkos releases feed")?;
+        parse_releases_atom(&feed)
+    }
+
+    fn download_text(url: &str, label: &str) -> Result<String> {
+        let mut bytes = Vec::new();
+        download(url, MAX_CHECKSUMS_BYTES, |chunk| {
+            bytes.extend_from_slice(chunk);
             Ok(())
         })?;
-        let feed = std::str::from_utf8(&feed)
-            .map_err(|_| Error::Input("Arkos releases feed is not valid UTF-8".into()))?;
-        parse_releases_atom(feed)
+        String::from_utf8(bytes).map_err(|_| Error::Input(format!("{label} is not valid UTF-8")))
     }
 
     fn download(
@@ -1033,7 +980,7 @@ mod windows {
         unreachable!("redirect limit returns in the final iteration")
     }
 
-    // The SDDL conversion is in the Authorization submodule, which Arkos does not enable.
+    // The SDDL conversion is exported by advapi32.
     #[link(name = "advapi32")]
     extern "system" {
         fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -1086,7 +1033,7 @@ mod windows {
                 bInheritHandle: 0,
             };
             loop {
-                let path = root.join(temporary_name("arkos-update"));
+                let path = root.join(temp_name("arkos-update"));
                 // The descriptor and UTF-16 path remain live for the call.
                 if unsafe { CreateDirectoryW(wide(&path).as_ptr(), &attributes) } != 0 {
                     return Ok(Self { path, keep: false });
@@ -1114,7 +1061,12 @@ mod windows {
         let now = SystemTime::now();
         for entry in entries.flatten() {
             let name = entry.file_name();
-            if !name.to_string_lossy().starts_with("arkos-update-") {
+            let name = name.to_string_lossy();
+            let Some(suffix) = name.strip_prefix("arkos-update-") else {
+                continue;
+            };
+            let mut parts = suffix.split('-');
+            if parts.clone().count() != 3 || !parts.all(numeric) {
                 continue;
             }
             let Ok(metadata) = entry.metadata() else {
@@ -1155,18 +1107,8 @@ mod windows {
         let installer = temporary.path.join(&asset);
 
         on_phase(UpdateInstallPhase::Downloading);
-        let mut checksums = Vec::new();
-        download(
-            &checksums_download_url(version),
-            MAX_CHECKSUMS_BYTES,
-            |chunk| {
-                checksums.extend_from_slice(chunk);
-                Ok(())
-            },
-        )?;
-        let checksums = std::str::from_utf8(&checksums)
-            .map_err(|_| Error::Input("update checksums are not valid UTF-8".into()))?;
-        let checksums = parse_sha256sums(checksums);
+        let checksums = download_text(&checksums_download_url(version), "update checksums")?;
+        let checksums = parse_sha256sums(&checksums);
         let expected = checksums
             .get(&asset)
             .ok_or_else(|| Error::Input(format!("missing SHA-256 for {asset}")))?;

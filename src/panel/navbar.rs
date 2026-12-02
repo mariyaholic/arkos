@@ -141,10 +141,8 @@ fn draw(ui: &Ui, p: &Palette, logo: TextureId, state: &mut NavbarState) -> Navba
     let navbar_rect = ui.max_rect();
     let center = navbar_rect.center().y;
     let start = navbar_rect.left() + HORIZONTAL_PADDING;
-    let logo_rect = Rect::from_min_size(
-        pos2(start, center - LOGO_SIZE * 0.5),
-        vec2(LOGO_SIZE, LOGO_SIZE),
-    );
+    let bounds = |x, size: Vec2| Rect::from_min_size(pos2(x, center - size.y * 0.5), size);
+    let logo_rect = bounds(start, Vec2::splat(LOGO_SIZE));
     let painter = ui.painter();
     painter.image(
         logo,
@@ -153,22 +151,14 @@ fn draw(ui: &Ui, p: &Palette, logo: TextureId, state: &mut NavbarState) -> Navba
         Color32::WHITE,
     );
     let name = painter.layout_no_wrap(NAME.into(), FontId::proportional(15.0), p.text_bright);
-    let name_rect = Rect::from_min_size(
-        pos2(logo_rect.right() + BRAND_GAP, center - name.size().y * 0.5),
-        name.size(),
-    );
+    let name_rect = bounds(logo_rect.right() + BRAND_GAP, name.size());
     painter.galley(name_rect.min, name, p.text_bright);
 
     let right = navbar_rect.right() - HORIZONTAL_PADDING;
     let controls_start = right - 3.0 * CONTROL_WIDTH - 2.0 * GAP;
     let control_rects = std::array::from_fn(|index| {
-        Rect::from_min_size(
-            pos2(
-                controls_start + index as f32 * (CONTROL_WIDTH + GAP),
-                center - CONTROL_HEIGHT * 0.5,
-            ),
-            vec2(CONTROL_WIDTH, CONTROL_HEIGHT),
-        )
+        let x = controls_start + index as f32 * (CONTROL_WIDTH + GAP);
+        bounds(x, vec2(CONTROL_WIDTH, CONTROL_HEIGHT))
     });
 
     let tabs_start = name_rect.right() + TAB_GAP;
@@ -191,8 +181,8 @@ fn draw(ui: &Ui, p: &Palette, logo: TextureId, state: &mut NavbarState) -> Navba
     let tabs = std::array::from_fn(|index| {
         let tab = Tab::ALL[index];
         let width = label_widths[index] * label_scale + 2.0 * padding;
-        let rect = Rect::from_min_size(
-            pos2(x, center - TAB_HEIGHT * 0.5),
+        let rect = bounds(
+            x,
             vec2(width.min((controls_start - x).max(0.0)), TAB_HEIGHT),
         );
         x = (rect.right() + tab_gap).min(controls_start);
@@ -229,7 +219,7 @@ fn draw(ui: &Ui, p: &Palette, logo: TextureId, state: &mut NavbarState) -> Navba
             );
             p.gold_bright
         } else {
-            hover_background(ui, p, &response, RADIUS_SM);
+            hover_background(ui, p, &response);
             p.text
         };
         painter.with_clip_rect(rect).galley(
@@ -257,25 +247,23 @@ fn draw(ui: &Ui, p: &Palette, logo: TextureId, state: &mut NavbarState) -> Navba
         }
     }
 
-    let (maximize_label, maximize_tip) = if state.maximized {
+    let maximize = if state.maximized {
         ("Restore", "Restore (F11)")
     } else {
         ("Maximize", "Maximize (F11)")
     };
-    let tooltips = ["Minimize", maximize_tip, "Close (Ctrl+Q)"];
-    let labels = ["Minimize", maximize_label, "Close"];
-    for (index, ((rect, label), tooltip)) in control_rects
-        .into_iter()
-        .zip(labels)
-        .zip(tooltips)
-        .enumerate()
-    {
+    let controls = [
+        ("Minimize", "Minimize"),
+        maximize,
+        ("Close", "Close (Ctrl+Q)"),
+    ];
+    for (index, (rect, (label, tooltip))) in control_rects.into_iter().zip(controls).enumerate() {
         let response = ui
             .interact(rect, ui.id().with(("control", index)), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand)
             .on_hover_text(tooltip);
         response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
-        hover_background(ui, p, &response, RADIUS_SM);
+        hover_background(ui, p, &response);
         draw_control(ui, rect, index, state.maximized, p.text_bright);
         if response.clicked() {
             match index {
@@ -286,11 +274,9 @@ fn draw(ui: &Ui, p: &Palette, logo: TextureId, state: &mut NavbarState) -> Navba
         }
     }
 
+    let thickness = 1.0 / ui.pixels_per_point();
     let separator_rect = Rect::from_min_max(
-        pos2(
-            navbar_rect.left(),
-            navbar_rect.bottom() - 1.0 / ui.pixels_per_point(),
-        ),
+        navbar_rect.left_bottom() - vec2(0.0, thickness),
         navbar_rect.max,
     );
     painter.rect_filled(separator_rect, 0, p.line);
@@ -316,11 +302,11 @@ fn draw(ui: &Ui, p: &Palette, logo: TextureId, state: &mut NavbarState) -> Navba
     }
 }
 
-fn hover_background(ui: &Ui, p: &Palette, response: &egui::Response, radius: u8) {
+fn hover_background(ui: &Ui, p: &Palette, response: &egui::Response) {
     if response.hovered() || response.has_focus() || response.is_pointer_button_down_on() {
         ui.painter().rect(
             response.rect,
-            radius,
+            RADIUS_SM,
             p.bg_panel_2,
             Stroke::new(1.0_f32, p.line_strong),
             StrokeKind::Inside,
@@ -360,31 +346,30 @@ fn draw_control(ui: &Ui, rect: Rect, index: usize, maximized: bool, color: Color
 fn shortcuts(ctx: &egui::Context, state: &mut NavbarState) {
     let (mut maximize, mut close) = (false, false);
     ctx.input_mut(|input| {
-        input.events.retain(|event| match *event {
-            Event::Key {
-                key: Key::F11,
+        input.events.retain(|event| {
+            let Event::Key {
+                key,
                 pressed: true,
                 repeat,
                 modifiers,
                 ..
-            } if modifiers.is_none() => {
-                maximize |= !repeat;
-                false
-            }
-            Event::Key {
-                key: Key::Q,
-                pressed: true,
-                repeat,
-                modifiers,
-                ..
-            } if modifiers.matches_exact(CLOSE.modifiers)
-                || modifiers.matches_exact(Modifiers::CTRL)
-                || modifiers.matches_exact(Modifiers::MAC_CMD) =>
-            {
-                close |= !repeat;
-                false
-            }
-            _ => true,
+            } = *event
+            else {
+                return true;
+            };
+            let action = match key {
+                Key::F11 if modifiers.is_none() => &mut maximize,
+                Key::Q
+                    if [CLOSE.modifiers, Modifiers::CTRL, Modifiers::MAC_CMD]
+                        .into_iter()
+                        .any(|binding| modifiers.matches_exact(binding)) =>
+                {
+                    &mut close
+                }
+                _ => return true,
+            };
+            *action |= !repeat;
+            false
         });
     });
     if maximize {

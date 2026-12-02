@@ -66,67 +66,55 @@ fn query_top_inner(
 ) -> Result<Vec<TopItem>> {
     require_complete_snapshot(conn, snapshot_id)?;
 
-    if dirs {
+    let (sql, extension) = if dirs {
         let order = match by {
             TopBy::Size => "bytes DESC, path ASC",
             TopBy::Count => "files DESC, bytes DESC",
             TopBy::Mtime => "mtime ASC, bytes DESC",
         };
-        let sql = format!(
-            "SELECT path, bytes, files, mtime FROM arkos_dirs WHERE snapshot_id = ?1 ORDER BY {order} LIMIT ?2"
-        );
-        let mut stmt = conn.prepare(&sql).map_err(map_db_err)?;
-        let rows = stmt
-            .query_map(params![snapshot_id, limit], |r| {
-                Ok(TopItem {
-                    path: r.get(0)?,
-                    bytes: r.get(1)?,
-                    files: Some(r.get(2)?),
-                    mtime: r.get(3)?,
-                    ext: None,
-                })
-            })
-            .map_err(map_db_err)?;
-        let mut out = Vec::new();
-        for item in rows {
-            out.push(item.map_err(map_db_err)?);
-        }
-        Ok(out)
+        (
+            format!(
+                "SELECT path, NULL, bytes, files, mtime, NULL FROM arkos_dirs
+             WHERE snapshot_id = ?1 ORDER BY {order} LIMIT ?2"
+            ),
+            None,
+        )
     } else {
         let order = match by {
             TopBy::Size | TopBy::Count => "f.size DESC, d.path ASC, f.name ASC",
             TopBy::Mtime => "f.mtime ASC, f.size DESC",
         };
-        let extension_clause = if ext.is_some() { "AND f.ext IS ?2" } else { "" };
-        let sql = format!(
-            "SELECT d.path, f.name, f.size, f.mtime, f.ext
-             FROM arkos_files f
-             JOIN arkos_dirs d ON d.id = f.dir_id
-             WHERE f.snapshot_id = ?1 {extension_clause}
-             ORDER BY {order}
-             LIMIT ?3"
-        );
-        let mut stmt = conn.prepare(&sql).map_err(map_db_err)?;
-        let extension = ext.and_then(normalize_extension_filter);
-        let rows = stmt
-            .query_map(params![snapshot_id, extension, limit], |r| {
-                let dir_path: String = r.get(0)?;
-                let name: String = r.get(1)?;
-                Ok(TopItem {
-                    path: join_display(&dir_path, &name),
-                    bytes: r.get(2)?,
-                    files: None,
-                    mtime: Some(r.get(3)?),
-                    ext: r.get(4)?,
-                })
-            })
-            .map_err(map_db_err)?;
-        let mut out = Vec::new();
-        for item in rows {
-            out.push(item.map_err(map_db_err)?);
+        let filter = if ext.is_some() { "AND f.ext IS ?3" } else { "" };
+        (
+            format!(
+                "SELECT d.path, f.name, f.size, NULL, f.mtime, f.ext FROM arkos_files f
+             JOIN arkos_dirs d ON d.id = f.dir_id WHERE f.snapshot_id = ?1 {filter}
+             ORDER BY {order} LIMIT ?2"
+            ),
+            ext.map(normalize_extension_filter),
+        )
+    };
+
+    let mut stmt = conn.prepare(&sql).map_err(map_db_err)?;
+    let map = |row: &rusqlite::Row<'_>| {
+        let mut path: String = row.get(0)?;
+        if let Some(name) = row.get::<_, Option<String>>(1)? {
+            path = join_display(&path, &name);
         }
-        Ok(out)
+        Ok(TopItem {
+            path,
+            bytes: row.get(2)?,
+            files: row.get(3)?,
+            mtime: row.get(4)?,
+            ext: row.get(5)?,
+        })
+    };
+    let rows = match extension {
+        Some(ext) => stmt.query_map(params![snapshot_id, limit, ext], map),
+        None => stmt.query_map(params![snapshot_id, limit], map),
     }
+    .map_err(map_db_err)?;
+    rows.collect::<rusqlite::Result<_>>().map_err(map_db_err)
 }
 
 pub(crate) fn require_complete_snapshot(conn: &Connection, snapshot_id: i64) -> Result<()> {

@@ -1,50 +1,24 @@
 mod support;
 
-use arkos::config::Config;
 use arkos::db::retention::{plan_prune, prune_completed};
 use arkos::diff::diff_snapshots;
-use arkos::logging::Logger;
-use arkos::scan::{run_scan, ScanMode};
+use arkos::scan::ScanMode;
 use arkos::top::{query_top, TopBy};
-use std::process::Command;
-use support::{temp_dir, Env};
-
-fn arkos(home: &std::path::Path, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_arkos"))
-        .env("ARKOS_HOME", home)
-        .args(args)
-        .output()
-        .unwrap()
-}
+use support::{
+    arkos, cli_scan, code, insert_snapshot, json, scalar, scan, stderr, stdout, temp_dir, tree,
+    write_files, Env,
+};
 
 #[test]
 fn auto_mode_records_the_path_that_ran() {
     let mut env = Env::new("mode");
-    let tree = env.root.join("tree");
-    std::fs::create_dir_all(&tree).unwrap();
-    std::fs::write(tree.join("a"), b"1").unwrap();
-    let cfg = Config::default();
-    let log = Logger::new(&env.paths.logs);
-    let rep = run_scan(
-        &mut env.conn,
-        &env.paths,
-        &cfg,
-        &log,
-        &tree.to_string_lossy(),
-        None,
-        None,
-        ScanMode::Auto,
-        &[],
-    )
-    .unwrap();
-    let stored: String = env
-        .conn
-        .query_row(
-            "SELECT mode FROM arkos_snapshots WHERE id = ?1",
-            [rep.snapshot_id],
-            |r| r.get(0),
-        )
-        .unwrap();
+    let tree = tree(&env.root, &[("a", 1)]);
+    let rep = scan(&mut env.conn, &env.paths, &tree, ScanMode::Auto, &[]).unwrap();
+    let stored: String = scalar(
+        &env.conn,
+        "SELECT mode FROM arkos_snapshots WHERE id=?",
+        [rep.snapshot_id],
+    );
     assert_eq!(rep.mode, "walk");
     assert_eq!(stored, "walk");
 }
@@ -52,15 +26,15 @@ fn auto_mode_records_the_path_that_ran() {
 #[test]
 fn diff_top_is_one_ranked_list_across_dirs_and_files() {
     let mut env = Env::new("difftop");
-    let tree = env.root.join("tree");
-    for d in ["a", "b", "c"] {
-        std::fs::create_dir_all(tree.join(d)).unwrap();
-        std::fs::write(tree.join(d).join("f.bin"), vec![0u8; 10]).unwrap();
-    }
+    let tree = tree(
+        &env.root,
+        &[("a/f.bin", 10), ("b/f.bin", 10), ("c/f.bin", 10)],
+    );
     let s1 = env.scan(&tree);
-    for (d, n) in [("a", 1000), ("b", 2000), ("c", 3000)] {
-        std::fs::write(tree.join(d).join("f.bin"), vec![0u8; n]).unwrap();
-    }
+    write_files(
+        &tree,
+        &[("a/f.bin", 1000), ("b/f.bin", 2000), ("c/f.bin", 3000)],
+    );
     let s2 = env.scan(&tree);
     let all = diff_snapshots(&env.conn, s1.snapshot_id, s2.snapshot_id, 0, 100).unwrap();
     assert!(all.dirs.len() + all.files.len() > 4);
@@ -86,9 +60,7 @@ fn diff_top_is_one_ranked_list_across_dirs_and_files() {
 #[test]
 fn file_paths_use_the_platform_separator() {
     let mut env = Env::new("sep");
-    let tree = env.root.join("tree");
-    std::fs::create_dir_all(tree.join("sub")).unwrap();
-    std::fs::write(tree.join("sub").join("f.bin"), vec![0u8; 5]).unwrap();
+    let tree = tree(&env.root, &[("sub/f.bin", 5)]);
     let s = env.scan(&tree);
     let items = query_top(&env.conn, s.snapshot_id, false, TopBy::Size, 5).unwrap();
     let expected = tree.join("sub").join("f.bin");
@@ -101,28 +73,19 @@ fn file_paths_use_the_platform_separator() {
 #[test]
 fn plan_matches_what_prune_deletes() {
     let env = Env::new("plan");
-    for i in 1..=5i64 {
-        env.conn
-            .execute(
-                "INSERT INTO arkos_snapshots(volume, root, mode, elevated, state, started_at)
-                 VALUES('Z:', 'Z:\\', 'walk', 0, 'complete', ?1)",
-                [1000 + i],
-            )
-            .unwrap();
+    for i in 1001..=1005 {
+        insert_snapshot(&env.conn, "Z:", "Z:\\", "complete", i);
     }
     let plan = plan_prune(&env.conn, Some("Z:"), 2).unwrap();
     let ids: Vec<i64> = plan.iter().map(|c| c.id).collect();
     assert_eq!(ids.len(), 3);
     assert_eq!(prune_completed(&env.conn, Some("Z:"), 2).unwrap(), 3);
     for id in ids {
-        let n: i64 = env
-            .conn
-            .query_row(
-                "SELECT count(*) FROM arkos_snapshots WHERE id = ?1",
-                [id],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let n: i64 = scalar(
+            &env.conn,
+            "SELECT count(*) FROM arkos_snapshots WHERE id=?",
+            [id],
+        );
         assert_eq!(n, 0);
     }
 }
@@ -131,88 +94,70 @@ fn plan_matches_what_prune_deletes() {
 fn prune_cli_dry_run_yes_and_neither() {
     let root = temp_dir("prune-cli");
     let home = root.join("home");
-    let tree = root.join("tree");
-    std::fs::create_dir_all(&tree).unwrap();
-    std::fs::write(tree.join("f"), b"x").unwrap();
-    let vol = tree.to_string_lossy().into_owned();
+    let tree = tree(&root, &[("f", 1)]);
     for _ in 0..3 {
-        let out = arkos(&home, &["scan", "--volume", &vol, "--mode", "walk"]);
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        code(&cli_scan(&home, &tree, &[]), 0);
     }
-    let count = || -> usize {
-        let out = arkos(&home, &["list", "--json"]);
-        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-        v.as_array().unwrap().len()
+    let count = || {
+        json(&arkos(&home, &["list", "--json"]))
+            .as_array()
+            .unwrap()
+            .len()
     };
     assert_eq!(count(), 3);
 
     let out = arkos(&home, &["prune", "--keep", "1", "--dry-run"]);
-    assert_eq!(out.status.code(), Some(0));
-    assert!(String::from_utf8_lossy(&out.stdout).contains("would delete 2"));
+    code(&out, 0);
+    assert!(stdout(&out).contains("would delete 2"));
     assert_eq!(count(), 3);
 
     let out = arkos(&home, &["prune", "--keep", "1"]);
-    assert_eq!(out.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&out.stdout).contains("would delete 2"));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("--yes"));
+    code(&out, 2);
+    assert!(stdout(&out).contains("would delete 2"));
+    assert!(stderr(&out).contains("--yes"));
     assert_eq!(count(), 3);
 
     let out = arkos(&home, &["prune", "--keep", "1", "--yes"]);
-    assert_eq!(out.status.code(), Some(0));
+    code(&out, 0);
     assert_eq!(count(), 1);
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
 fn text_output_uses_human_sizes_and_json_keeps_raw_bytes() {
     let root = temp_dir("human");
     let home = root.join("home");
-    let tree = root.join("tree");
-    std::fs::create_dir_all(&tree).unwrap();
-    std::fs::write(tree.join("big.bin"), vec![0u8; 3 * 1024 * 1024]).unwrap();
-    let vol = tree.to_string_lossy().into_owned();
-
-    let out = arkos(&home, &["scan", "--volume", &vol, "--mode", "walk"]);
-    let text = String::from_utf8_lossy(&out.stdout);
+    let tree = tree(&root, &[("big.bin", 3 * 1024 * 1024)]);
+    let out = cli_scan(&home, &tree, &[]);
+    let text = stdout(&out);
     assert!(text.contains("size=3.0 MiB"), "{text}");
     assert!(!text.contains("3145728"));
-
-    let out = arkos(
-        &home,
-        &["scan", "--volume", &vol, "--mode", "walk", "--json"],
+    assert_eq!(
+        json(&cli_scan(&home, &tree, &["--json"]))["bytes"],
+        3 * 1024 * 1024
     );
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(v["bytes"], 3 * 1024 * 1024);
 
     let out = arkos(&home, &["top", "--snapshot", "1"]);
-    assert!(String::from_utf8_lossy(&out.stdout).contains("3.0 MiB"));
+    assert!(stdout(&out).contains("3.0 MiB"));
     let out = arkos(&home, &["top", "--snapshot", "1", "--json"]);
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(v[0]["bytes"], 3 * 1024 * 1024);
-    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(json(&out)[0]["bytes"], 3 * 1024 * 1024);
 }
 
 #[test]
 fn mode_mft_needs_the_experimental_flag() {
     let env = Env::new("mftflag");
-    let tree = env.root.join("tree");
-    std::fs::create_dir_all(&tree).unwrap();
+    let tree = tree(&env.root, &[]);
     let vol = tree.to_string_lossy().into_owned();
 
     let out = arkos(
         &env.paths.home,
         &["scan", "--volume", &vol, "--mode", "mft"],
     );
-    assert_eq!(out.status.code(), Some(2));
-    let err = String::from_utf8_lossy(&out.stderr);
+    code(&out, 2);
+    let err = stderr(&out);
     assert!(err.contains("--experimental"), "{err}");
     // A refused flag combination must not create a snapshot.
     let list = arkos(&env.paths.home, &["list", "--json"]);
-    assert_eq!(String::from_utf8_lossy(&list.stdout).trim(), "[]");
+    assert_eq!(stdout(&list).trim(), "[]");
 
     // With the flag the request gets past the gate, prints the warning, and then fails for the
     // platform: this build cannot read the MFT here (exit 5, unsupported).
@@ -220,25 +165,23 @@ fn mode_mft_needs_the_experimental_flag() {
         &env.paths.home,
         &["scan", "--volume", &vol, "--mode", "mft", "--experimental"],
     );
-    let err = String::from_utf8_lossy(&out.stderr);
+    let err = stderr(&out);
     assert!(err.contains("experimental and untested"), "{err}");
     if !cfg!(windows) {
-        assert_eq!(out.status.code(), Some(5), "{err}");
+        code(&out, 5);
     }
 }
 
 #[test]
 fn scan_output_reports_placeholders() {
     let env = Env::new("placeholders");
-    let tree = env.root.join("tree");
-    std::fs::create_dir_all(&tree).unwrap();
-    std::fs::write(tree.join("a"), b"1").unwrap();
+    let tree = tree(&env.root, &[("a", 1)]);
     let vol = tree.to_string_lossy().into_owned();
 
     let json = arkos(&env.paths.home, &["scan", "--volume", &vol, "--json"]);
-    let text = String::from_utf8_lossy(&json.stdout);
+    let text = stdout(&json);
     assert!(text.contains("\"placeholders\": 0"), "{text}");
     let plain = arkos(&env.paths.home, &["scan", "--volume", &vol]);
-    let text = String::from_utf8_lossy(&plain.stdout);
+    let text = stdout(&plain);
     assert!(text.contains("placeholders=0"), "{text}");
 }

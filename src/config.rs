@@ -1,14 +1,13 @@
 //! Restricted TOML subset configuration loader for `arkos.toml`.
 
 use crate::exit::{Error, Result};
-use crate::paths::atomic_write;
+use crate::paths::{atomic_write, lock_file, parent_dir};
 use crate::update::UpdateCheckMode;
 use std::fmt;
 use std::fs;
 use std::io;
 use std::path::Path;
 
-/// Color face for the desktop panel (Uika canon: Doloris dark, Sumimi light).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PanelTheme {
     #[default]
@@ -39,7 +38,6 @@ impl fmt::Display for PanelTheme {
     }
 }
 
-/// Window size presets persisted in `arkos.toml` for the desktop panel.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum WindowPreset {
     Compact,
@@ -92,7 +90,6 @@ impl fmt::Display for WindowPreset {
     }
 }
 
-/// Runtime configuration loaded from `arkos.toml` or defaults.
 #[derive(Debug, Clone)]
 pub struct Config {
     pub snapshots_keep: u32,
@@ -131,19 +128,12 @@ impl Default for Config {
 impl Config {
     /// Load configuration from `path`, returning defaults when absent.
     pub fn load(path: &Path) -> Result<Self> {
-        match fs::read_to_string(path) {
-            Ok(s) => Self::parse(&s),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(source) => Err(Error::Io {
-                context: "read config",
-                source,
-            }),
-        }
+        Self::parse(&read_config(path)?)
     }
 
     /// Update or insert `update_check = "<mode>"` in `arkos.toml` atomically.
     pub fn set_update_check_policy(path: &Path, mode: UpdateCheckMode) -> Result<()> {
-        Self::set_keys(path, &[("update_check", format!("\"{mode}\""))])
+        Self::set_keys(path, &[("update_check", mode.as_str())])
     }
 
     /// Update or insert `panel_theme` and `window_preset` in `arkos.toml` atomically.
@@ -155,55 +145,51 @@ impl Config {
         Self::set_keys(
             path,
             &[
-                ("panel_theme", format!("\"{theme}\"")),
-                ("window_preset", format!("\"{preset}\"")),
+                ("panel_theme", theme.as_str()),
+                ("window_preset", preset.as_str()),
             ],
         )
     }
 
     /// Update or insert only `panel_theme` in `arkos.toml` atomically.
     pub fn set_panel_theme(path: &Path, theme: PanelTheme) -> Result<()> {
-        Self::set_keys(path, &[("panel_theme", format!("\"{theme}\""))])
+        Self::set_keys(path, &[("panel_theme", theme.as_str())])
     }
 
     /// Update or insert only `window_preset` in `arkos.toml` atomically.
     pub fn set_window_preset(path: &Path, preset: WindowPreset) -> Result<()> {
-        Self::set_keys(path, &[("window_preset", format!("\"{preset}\""))])
+        Self::set_keys(path, &[("window_preset", preset.as_str())])
     }
 
-    fn set_keys(path: &Path, updates: &[(&str, String)]) -> Result<()> {
-        let existing = match fs::read_to_string(path) {
-            Ok(s) => s,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
-            Err(source) => {
-                return Err(Error::Io {
-                    context: "read config",
-                    source,
-                })
-            }
+    fn set_keys(path: &Path, updates: &[(&str, &str)]) -> Result<()> {
+        let io_error = |source| Error::Io {
+            context: "replace config",
+            source,
         };
+        fs::create_dir_all(parent_dir(path)).map_err(io_error)?;
+        let _lock = lock_file(&path.with_extension("toml.lock")).map_err(io_error)?;
         let mut seen = vec![false; updates.len()];
-        let mut lines = Vec::new();
-        for raw in existing.lines() {
-            let trimmed = raw.split('#').next().unwrap_or("").trim();
-            if let Some((key, _)) = trimmed.split_once('=') {
-                if let Some(pos) = updates.iter().position(|(k, _)| *k == key.trim()) {
-                    if !seen[pos] {
-                        lines.push(format!("{} = {}", updates[pos].0, updates[pos].1));
-                        seen[pos] = true;
-                    }
-                    continue;
+        let mut content = String::new();
+        use fmt::Write as _;
+        for raw in read_config(path)?.lines() {
+            let updated = uncomment(raw)
+                .split_once('=')
+                .and_then(|(key, _)| updates.iter().position(|(k, _)| *k == key.trim()));
+            match updated {
+                Some(pos) if !seen[pos] => {
+                    let (key, value) = updates[pos];
+                    writeln!(content, "{key} = \"{value}\"").unwrap();
+                    seen[pos] = true;
                 }
+                Some(_) => {}
+                None => writeln!(content, "{raw}").unwrap(),
             }
-            lines.push(raw.to_owned());
         }
-        for ((k, v), done) in updates.iter().zip(seen) {
+        for ((key, value), done) in updates.iter().zip(seen) {
             if !done {
-                lines.push(format!("{k} = {v}"));
+                writeln!(content, "{key} = \"{value}\"").unwrap();
             }
         }
-        let mut content = lines.join("\n");
-        content.push('\n');
         Self::parse(&content)?;
         atomic_write(
             path,
@@ -217,7 +203,7 @@ impl Config {
     pub fn parse(text: &str) -> Result<Self> {
         let mut cfg = Self::default();
         for (idx, raw) in text.lines().enumerate() {
-            let line = raw.split('#').next().unwrap_or("").trim();
+            let line = uncomment(raw).trim();
             if line.is_empty() || line.starts_with('[') {
                 continue;
             }
@@ -234,14 +220,12 @@ impl Config {
                     cfg.detail_retention_days = parse_range(key, val, 7, 365)?;
                 }
                 "prefer_mft" => cfg.prefer_mft = parse_bool(key, val)?,
-                "follow_junctions" => {
-                    if parse_bool(key, val)? {
-                        return Err(Error::Refused(
-                            "follow_junctions=true is refused in M0".into(),
-                        ));
-                    }
-                    cfg.follow_junctions = false;
+                "follow_junctions" if parse_bool(key, val)? => {
+                    return Err(Error::Refused(
+                        "follow_junctions=true is refused in M0".into(),
+                    ));
                 }
+                "follow_junctions" => {}
                 "busy_timeout_ms" => cfg.busy_timeout_ms = parse_int(key, val)?,
                 "detail_over_bytes" => cfg.detail_over_bytes = parse_int(key, val)?,
                 "excludes" => cfg.excludes = parse_string_array(val)?,
@@ -263,6 +247,33 @@ impl Config {
     }
 }
 
+fn read_config(path: &Path) -> Result<String> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(text),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        Err(source) => Err(Error::Io {
+            context: "read config",
+            source,
+        }),
+    }
+}
+
+fn split_unquoted(text: &str, delimiter: char) -> impl Iterator<Item = &str> {
+    let mut quote = None;
+    text.split(move |c| {
+        if quote == Some(c) {
+            quote = None;
+        } else if quote.is_none() && matches!(c, '\'' | '"') {
+            quote = Some(c);
+        }
+        c == delimiter && quote.is_none()
+    })
+}
+
+fn uncomment(line: &str) -> &str {
+    split_unquoted(line, '#').next().unwrap_or_default()
+}
+
 fn parse_int<T: std::str::FromStr>(key: &str, val: &str) -> Result<T> {
     val.parse()
         .map_err(|_| Error::Cli(format!("{key} must be an integer")))
@@ -277,16 +288,15 @@ fn parse_range(key: &str, val: &str, min: u32, max: u32) -> Result<u32> {
 }
 
 fn strip_quotes(val: &str) -> Result<&str> {
-    let s = val.trim();
-    if s.len() >= 2
-        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
-    {
-        Ok(&s[1..s.len() - 1])
-    } else if !s.contains(['"', '\'']) {
-        Ok(s)
-    } else {
-        Err(Error::Cli(format!("invalid string literal: {val}")))
-    }
+    quoted(val)
+        .or_else(|| (!val.contains(['"', '\''])).then_some(val))
+        .ok_or_else(|| Error::Cli(format!("invalid string literal: {val}")))
+}
+
+fn quoted(val: &str) -> Option<&str> {
+    ['"', '\'']
+        .into_iter()
+        .find_map(|quote| val.strip_prefix(quote)?.strip_suffix(quote))
 }
 
 fn parse_bool(key: &str, val: &str) -> Result<bool> {
@@ -298,29 +308,20 @@ fn parse_bool(key: &str, val: &str) -> Result<bool> {
 }
 
 fn parse_string_array(val: &str) -> Result<Vec<String>> {
-    let trimmed = val.trim();
-    let Some(inner) = trimmed
+    let inner = val
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .map(str::trim)
-    else {
-        return Err(Error::Cli("excludes must be a string array".into()));
-    };
+        .ok_or_else(|| Error::Cli("excludes must be a string array".into()))?;
     if inner.is_empty() {
         return Ok(Vec::new());
     }
-    inner
-        .split(',')
-        .map(|item| {
-            let s = item.trim();
-            if s.len() >= 2
-                && ((s.starts_with('"') && s.ends_with('"'))
-                    || (s.starts_with('\'') && s.ends_with('\'')))
-            {
-                Ok(s[1..s.len() - 1].to_owned())
-            } else {
-                Err(Error::Cli(format!("invalid exclude glob literal: {s}")))
-            }
+    split_unquoted(inner, ',')
+        .map(str::trim)
+        .map(|s| {
+            quoted(s)
+                .map(str::to_owned)
+                .ok_or_else(|| Error::Cli(format!("invalid exclude glob literal: {s}")))
         })
         .collect()
 }
