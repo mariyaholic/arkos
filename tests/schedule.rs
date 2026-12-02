@@ -156,6 +156,41 @@ fn bad_times_and_keep_values_are_refused() {
 }
 
 #[test]
+fn install_validates_target_paths_and_rejects_network_shares() {
+    let root = temp_dir("schedule-target");
+    let home = root.join("home");
+    let tree = support::tree(&root, &[("file.txt", 4)]);
+    let volume = tree.to_string_lossy().into_owned();
+    for bad_path in ["missing", "file.txt"] {
+        let out = arkos(
+            &home,
+            &[
+                "schedule", "install", "--volume", &volume, "--path", bad_path,
+            ],
+            None,
+        );
+        assert_eq!(out.status.code(), Some(3), "{}", text(&out));
+    }
+    #[cfg(windows)]
+    {
+        let unc = arkos(
+            &home,
+            &[
+                "schedule",
+                "install",
+                "--volume",
+                "C:",
+                "--path",
+                r"\\server\share",
+            ],
+            None,
+        );
+        assert_eq!(unc.status.code(), Some(5), "{}", text(&unc));
+        assert!(text(&unc).contains("network share"), "{}", text(&unc));
+    }
+}
+
+#[test]
 fn corrupt_schedule_state_blocks_updates_and_preserves_the_file() {
     use arkos::{exit::Error, schedule::State};
     let home = temp_dir("schedule-corrupt");
@@ -165,6 +200,8 @@ fn corrupt_schedule_state_blocks_updates_and_preserves_the_file() {
     assert!(matches!(State::load(&home), Err(Error::Input(_))));
     let update = State::update::<()>(&home, |_| panic!("mutated corrupt schedule state"));
     assert!(matches!(update, Err(Error::Input(_))));
+    let remove = arkos(&home, &["schedule", "remove"], None);
+    assert_eq!(remove.status.code(), Some(3), "{}", text(&remove));
     assert_eq!(support::read_text(path), invalid);
 }
 

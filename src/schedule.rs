@@ -248,12 +248,17 @@ impl State {
 
     /// Atomically load, mutate, and save `schedule.json` under a dedicated lock file.
     pub fn update<T>(home: &Path, f: impl FnOnce(&mut State) -> T) -> Result<T> {
+        Self::try_update(home, |state| Ok(f(state)))
+    }
+
+    /// Load `schedule.json` under its lock, run fallible work, and save only if that work succeeds.
+    pub fn try_update<T>(home: &Path, f: impl FnOnce(&mut State) -> Result<T>) -> Result<T> {
         let path = Self::path(home);
         fs::create_dir_all(home).map_err(Error::io("create schedule directory"))?;
         let _lock = crate::paths::lock_file(&path.with_extension("json.lock"))
             .map_err(Error::io("lock schedule state"))?;
         let mut state = Self::load(home)?;
-        let out = f(&mut state);
+        let out = f(&mut state)?;
         state.save(home)?;
         Ok(out)
     }
@@ -558,11 +563,20 @@ mod tests {
         fs::write(State::path(&dir.path), malformed).unwrap();
         assert!(matches!(State::load(&dir.path), Err(Error::Input(_))));
         assert!(matches!(
-            State::update(&dir.path, |_| unreachable!()),
+            State::try_update(&dir.path, |_| -> Result<()> { unreachable!() }),
             Err(Error::Input(_))
         ));
         assert_eq!(fs::read(State::path(&dir.path)).unwrap(), malformed);
         fs::remove_file(State::path(&dir.path)).unwrap();
+
+        assert!(matches!(
+            State::try_update(&dir.path, |s| -> Result<()> {
+                s.plan = Some(plan());
+                Err(Error::Refused("schtasks failed".into()))
+            }),
+            Err(Error::Refused(_))
+        ));
+        assert_eq!(State::load(&dir.path).unwrap(), State::default());
 
         let barrier = std::sync::Barrier::new(2);
         std::thread::scope(|scope| {

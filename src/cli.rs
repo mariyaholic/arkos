@@ -820,7 +820,7 @@ fn schedule_command(
                 path: args
                     .path
                     .as_ref()
-                    .map(|_| crate::scan::paths::normalize_display_path(&target.root)),
+                    .map(|_| target.root.to_string_lossy().into_owned()),
                 every: args.every,
                 day: args.day,
                 at,
@@ -828,8 +828,11 @@ fn schedule_command(
                 home: home.clone(),
                 exe: std::env::current_exe().map_err(Error::io("find the arkos executable"))?,
             };
-            schedule::install(&plan)?;
-            State::update(home, |state| state.plan = Some(plan.clone()))?;
+            State::try_update(home, |state| {
+                schedule::install(&plan)?;
+                state.plan = Some(plan.clone());
+                Ok(())
+            })?;
             schedule_log(&format!("installed {task}"));
             let when = match plan.every {
                 schedule::Every::Daily => format!("daily after {}", plan.at),
@@ -846,8 +849,11 @@ fn schedule_command(
             );
         }
         ScheduleAction::Remove => {
-            let removed = schedule::remove()?;
-            let had_plan = State::update(home, |state| state.plan.take().is_some())?;
+            let (removed, had_plan) = State::try_update(home, |state| {
+                let removed = schedule::remove()?;
+                let had_plan = state.plan.take().is_some();
+                Ok((removed, had_plan))
+            })?;
             if removed {
                 schedule_log(&format!("removed {task}"));
                 println!("removed task {task}; its snapshots stay");
