@@ -3,74 +3,50 @@
 use crate::exit::{Error, Result};
 use crate::scan::paths::normalize_display_path;
 use std::path::{Path, PathBuf};
+use std::{fs, io};
 
-/// Normalized scan target describing volume key (`C:`) and concrete root path.
 #[derive(Debug, Clone)]
 pub struct ScanTarget {
     pub volume: String,
     pub root: PathBuf,
 }
 
-/// Normalize `--volume` and optional `--path` into a canonical scan target.
 pub fn resolve_target(volume: &str, subpath: Option<&Path>) -> Result<ScanTarget> {
-    let trimmed = volume.trim();
-    if trimmed.is_empty() {
-        return Err(Error::Cli("--volume must not be empty".into()));
-    }
-
-    let (norm_vol, base_root) = parse_volume(trimmed)?;
+    let (volume, base_root) = parse_volume(volume.trim())?;
     let root = match subpath {
-        Some(sub) => {
-            if sub.is_absolute() {
-                sub.to_path_buf()
-            } else {
-                base_root.join(sub)
-            }
-        }
+        Some(sub) => base_root.join(sub),
         None => base_root,
     };
-
-    if !root.exists() {
-        return Err(Error::Input(format!(
-            "scan root does not exist: {}",
-            root.display()
-        )));
-    }
-    if !root.is_dir() {
-        return Err(Error::Input(format!(
-            "scan root is not a directory: {}",
-            root.display()
-        )));
-    }
     if is_network_path(&root) {
         return Err(Error::Unsupported(format!(
             "lock.unsupported_fs: network share not supported: {}",
             root.display()
         )));
     }
-
-    Ok(ScanTarget {
-        volume: norm_vol,
-        root,
-    })
+    let meta = fs::metadata(&root).map_err(|source| {
+        if source.kind() == io::ErrorKind::NotFound {
+            Error::Input(format!("scan root does not exist: {}", root.display()))
+        } else {
+            Error::io("read scan root")(source)
+        }
+    })?;
+    if !meta.is_dir() {
+        return Err(Error::Input(format!(
+            "scan root is not a directory: {}",
+            root.display()
+        )));
+    }
+    Ok(ScanTarget { volume, root })
 }
 
-/// The canonical volume key for a `--volume` argument, shared by `scan`, `list --volume` and
-/// `prune --volume` so the same input always names the same ledger rows.
-///
-/// A drive letter becomes `C:`, a volume GUID path keeps its form, and a directory becomes
-/// `dir:<absolute path>` using the canonical path (without the `\\?\` prefix on Windows) when the
-/// directory exists, or the lexically cleaned absolute path when it no longer does. A stored key
-/// (`dir:/x`) is accepted as input too.
 pub fn volume_key(input: &str) -> Result<String> {
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
-        return Err(Error::Cli("--volume must not be empty".into()));
-    }
-    parse_volume(trimmed).map(|(key, _)| key)
+    parse_volume(input.trim()).map(|(key, _)| key)
 }
 
 fn parse_volume(input: &str) -> Result<(String, PathBuf)> {
+    if input.is_empty() {
+        return Err(Error::Cli("--volume must not be empty".into()));
+    }
     let cleaned = input.trim_end_matches(['\\', '/']);
     let bytes = cleaned.as_bytes();
     if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
@@ -85,89 +61,83 @@ fn parse_volume(input: &str) -> Result<(String, PathBuf)> {
         return Ok((vol, root));
     }
     let path_text = input.strip_prefix("dir:").unwrap_or(input);
-    let p = PathBuf::from(path_text);
-    if let Ok(canon) = std::fs::canonicalize(&p) {
-        if canon.is_dir() {
-            let root = PathBuf::from(normalize_display_path(&canon));
-            return Ok((format!("dir:{}", root.to_string_lossy()), root));
+    let path = Path::new(path_text);
+    let root = match fs::canonicalize(path) {
+        Ok(canonical) if canonical.is_dir() => {
+            Some(PathBuf::from(normalize_display_path(&canonical)))
         }
-    }
-    if p.is_absolute() {
-        let root = lexical_clean(&p);
-        return Ok((format!("dir:{}", root.to_string_lossy()), root));
+        _ if path.is_absolute() => Some(path.components().collect()),
+        Err(source)
+            if !matches!(
+                source.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Err(Error::io("resolve scan volume")(source));
+        }
+        _ => None,
+    };
+    if let Some(root) = root {
+        return Ok((format!("dir:{}", root.display()), root));
     }
     Err(Error::Cli(format!(
         "unsupported --volume format (expected e.g. C: or an existing directory): {input}"
     )))
 }
 
-/// Drop `.` parts and trailing separators without touching the filesystem.
-fn lexical_clean(p: &Path) -> PathBuf {
-    p.components()
-        .filter(|c| !matches!(c, std::path::Component::CurDir))
-        .collect()
-}
-
 fn is_network_path(path: &Path) -> bool {
+    #[cfg(windows)]
+    if let Some(std::path::Component::Prefix(prefix)) = path.components().next() {
+        return matches!(
+            prefix.kind(),
+            std::path::Prefix::UNC(..) | std::path::Prefix::VerbatimUNC(..)
+        );
+    }
     let s = path.to_string_lossy();
     s.starts_with(r"\\") && !s.starts_with(r"\\?\") && !s.starts_with(r"\\.\")
 }
 
-/// Return true when the current process is elevated on Windows.
+#[cfg(not(windows))]
 pub fn is_elevated() -> bool {
-    #[cfg(all(windows, feature = "mft"))]
-    {
-        win_is_elevated()
-    }
-    #[cfg(not(all(windows, feature = "mft")))]
-    {
-        false
-    }
+    false
 }
 
-/// Return true when `root` appears to reside on an NTFS volume.
-pub fn is_ntfs(root: &Path) -> bool {
-    #[cfg(all(windows, feature = "mft"))]
-    {
-        win_is_ntfs(root)
-    }
-    #[cfg(not(all(windows, feature = "mft")))]
-    {
-        let _ = root;
-        false
-    }
+#[cfg(not(all(windows, feature = "mft")))]
+pub fn is_ntfs(_root: &Path) -> bool {
+    false
 }
 
-#[cfg(all(windows, feature = "mft"))]
-fn win_is_elevated() -> bool {
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+#[cfg(windows)]
+pub fn is_elevated() -> bool {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::ptr::{from_mut, null_mut};
     use windows_sys::Win32::Security::{
         GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-    unsafe {
-        let mut token: HANDLE = std::ptr::null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-            return false;
-        }
-        let mut elevation: TOKEN_ELEVATION = std::mem::zeroed();
-        let mut returned = 0u32;
-        let ok = GetTokenInformation(
-            token,
-            TokenElevation,
-            (&mut elevation as *mut TOKEN_ELEVATION).cast(),
-            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
-            &mut returned,
-        );
-        CloseHandle(token);
-        ok != 0 && elevation.TokenIsElevated != 0
+    let mut raw = null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) } == 0 {
+        return false;
     }
+    // OpenProcessToken transfers ownership of the returned handle.
+    let token = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+    let mut returned = 0;
+    let ok = unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenElevation,
+            from_mut(&mut elevation).cast(),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut returned,
+        )
+    };
+    ok != 0 && elevation.TokenIsElevated != 0
 }
 
 #[cfg(all(windows, feature = "mft"))]
-fn win_is_ntfs(root: &Path) -> bool {
-    use std::os::windows::ffi::OsStrExt;
+pub fn is_ntfs(root: &Path) -> bool {
     use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW;
 
     let Some(first) = root.components().next() else {
@@ -177,10 +147,7 @@ fn win_is_ntfs(root: &Path) -> bool {
     if !vol_str.ends_with('\\') {
         vol_str.push('\\');
     }
-    let wide: Vec<u16> = std::ffi::OsStr::new(&vol_str)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    let wide = crate::paths::wide(vol_str);
     let mut fs_name = [0u16; 32];
     let ok = unsafe {
         GetVolumeInformationW(
@@ -194,12 +161,6 @@ fn win_is_ntfs(root: &Path) -> bool {
             fs_name.len() as u32,
         )
     };
-    if ok == 0 {
-        return false;
-    }
-    let end = fs_name
-        .iter()
-        .position(|&c| c == 0)
-        .unwrap_or(fs_name.len());
-    String::from_utf16_lossy(&fs_name[..end]).eq_ignore_ascii_case("NTFS")
+    let name = fs_name.split(|&c| c == 0).next().unwrap_or_default();
+    ok != 0 && String::from_utf16_lossy(name).eq_ignore_ascii_case("NTFS")
 }

@@ -34,14 +34,11 @@ fn the_walk_reaches_a_path_over_300_characters() {
     assert_eq!(report.dirs, 9);
     assert_eq!(report.denied, 0);
 
-    let stored: String = env
-        .conn
-        .query_row(
-            "SELECT d.path FROM arkos_files f JOIN arkos_dirs d ON d.id = f.dir_id",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
+    let stored: String = support::scalar(
+        &env.conn,
+        "SELECT d.path FROM arkos_files f JOIN arkos_dirs d ON d.id = f.dir_id",
+        [],
+    );
     assert!(
         stored.len() > 260,
         "stored path is {} characters",

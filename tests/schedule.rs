@@ -3,48 +3,43 @@
 mod support;
 
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
 use support::temp_dir;
 
 fn arkos(home: &Path, args: &[&str], quiet_test: Option<&str>) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_arkos"));
-    cmd.env("ARKOS_HOME", home).env_remove("ARKOS_QUIET_TEST");
-    if let Some(value) = quiet_test {
-        cmd.env("ARKOS_QUIET_TEST", value);
+    let mut cmd = support::cli(home);
+    match quiet_test {
+        Some(value) => cmd.env("ARKOS_QUIET_TEST", value),
+        None => cmd.env_remove("ARKOS_QUIET_TEST"),
     }
-    cmd.args(args).output().unwrap()
+    .args(args)
+    .output()
+    .unwrap()
 }
 
 fn text(out: &Output) -> String {
-    format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    )
+    format!("{}{}", support::stdout(out), support::stderr(out))
 }
 
 fn state(home: &Path) -> serde_json::Value {
-    serde_json::from_slice(&std::fs::read(home.join("schedule.json")).unwrap()).unwrap()
+    support::read_json(home.join("schedule.json"))
 }
 
 fn snapshots(home: &Path) -> Vec<(i64, Option<String>)> {
     let conn = rusqlite::Connection::open(home.join("shimatsu.sqlite")).unwrap();
-    let mut stmt = conn
-        .prepare("SELECT id, label FROM arkos_snapshots WHERE state = 'complete' ORDER BY id")
-        .unwrap();
-    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap()
+    support::rows(
+        &conn,
+        "SELECT id, label FROM arkos_snapshots WHERE state = 'complete' ORDER BY id",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
 }
 
 #[test]
 fn a_run_takes_a_labelled_snapshot_and_prunes_to_keep() {
     let root = temp_dir("schedule-run");
     let home = root.join("home");
-    let tree = root.join("tree");
-    std::fs::create_dir_all(tree.join("a")).unwrap();
-    std::fs::write(tree.join("a/f.bin"), vec![0u8; 4096]).unwrap();
+    let tree = support::tree(&root, &[("a/f.bin", 4096)]);
     let volume = tree.to_string_lossy().into_owned();
 
     for _ in 0..3 {
@@ -53,8 +48,9 @@ fn a_run_takes_a_labelled_snapshot_and_prunes_to_keep() {
             &["schedule", "run", "--volume", &volume, "--keep", "2"],
             None,
         );
-        assert!(out.status.success(), "{}", text(&out));
-        assert!(text(&out).contains("snapshot="), "{}", text(&out));
+        let text = text(&out);
+        assert!(out.status.success(), "{text}");
+        assert!(text.contains("snapshot="), "{text}");
     }
     let rows = snapshots(&home);
     assert_eq!(rows.len(), 2, "keep 2: {rows:?}");
@@ -69,19 +65,15 @@ fn a_run_takes_a_labelled_snapshot_and_prunes_to_keep() {
 
     let status = arkos(&home, &["schedule", "status"], None);
     assert!(status.status.success());
-    assert!(
-        text(&status).contains("last run: Scanned"),
-        "{}",
-        text(&status)
-    );
+    let status = text(&status);
+    assert!(status.contains("last run: Scanned"), "{status}");
 }
 
 #[test]
 fn battery_or_a_fullscreen_game_skips_the_run_without_scanning() {
     let root = temp_dir("schedule-skip");
     let home = root.join("home");
-    let tree = root.join("tree");
-    std::fs::create_dir_all(&tree).unwrap();
+    let tree = support::tree(&root, &[]);
     let volume = tree.to_string_lossy().into_owned();
 
     for (probe, reason) in [
@@ -111,24 +103,19 @@ fn the_run_uses_the_home_the_task_recorded() {
     let root = temp_dir("schedule-home");
     let shell_home = root.join("shell-home");
     let task_home = root.join("task-home");
-    let tree = root.join("tree");
-    std::fs::create_dir_all(&tree).unwrap();
-    std::fs::write(tree.join("f"), b"x").unwrap();
+    let tree = support::tree(&root, &[("f", 1)]);
     let volume = tree.to_string_lossy().into_owned();
     let task_home_arg = task_home.to_string_lossy().into_owned();
 
-    let out = arkos(
-        &shell_home,
-        &[
-            "schedule",
-            "run",
-            "--volume",
-            &volume,
-            "--home",
-            &task_home_arg,
-        ],
-        None,
-    );
+    let args = [
+        "schedule",
+        "run",
+        "--volume",
+        &volume,
+        "--home",
+        &task_home_arg,
+    ];
+    let out = arkos(&shell_home, &args, None);
     assert!(out.status.success(), "{}", text(&out));
     assert_eq!(snapshots(&task_home).len(), 1);
     assert!(!shell_home.join("shimatsu.sqlite").exists());
@@ -145,9 +132,10 @@ fn install_is_windows_only_and_status_says_so() {
 
     let status = arkos(&home, &["schedule", "status", "--json"], None);
     assert!(status.status.success(), "{}", text(&status));
-    let json: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
-    assert_eq!(json["registered"], serde_json::Value::Null);
-    assert_eq!(json["plan"], serde_json::Value::Null);
+    let json = support::json(&status);
+    for field in ["registered", "plan"] {
+        assert_eq!(json[field], serde_json::Value::Null, "{field}");
+    }
 
     let removed = arkos(&home, &["schedule", "remove"], None);
     assert!(removed.status.success());
@@ -158,18 +146,63 @@ fn install_is_windows_only_and_status_says_so() {
 fn bad_times_and_keep_values_are_refused() {
     let root = temp_dir("schedule-args");
     let home = root.join("home");
-    let out = arkos(
-        &home,
-        &["schedule", "install", "--volume", "C:", "--at", "25:00"],
-        None,
-    );
-    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
-    let out = arkos(
-        &home,
-        &["schedule", "run", "--volume", "C:", "--keep", "0"],
-        None,
-    );
-    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    for args in [
+        ["schedule", "install", "--volume", "C:", "--at", "25:00"],
+        ["schedule", "run", "--volume", "C:", "--keep", "0"],
+    ] {
+        let out = arkos(&home, &args, None);
+        assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    }
+}
+
+#[test]
+fn install_validates_target_paths_and_rejects_network_shares() {
+    let root = temp_dir("schedule-target");
+    let home = root.join("home");
+    let tree = support::tree(&root, &[("file.txt", 4)]);
+    let volume = tree.to_string_lossy().into_owned();
+    for bad_path in ["missing", "file.txt"] {
+        let out = arkos(
+            &home,
+            &[
+                "schedule", "install", "--volume", &volume, "--path", bad_path,
+            ],
+            None,
+        );
+        assert_eq!(out.status.code(), Some(3), "{}", text(&out));
+    }
+    #[cfg(windows)]
+    {
+        let unc = arkos(
+            &home,
+            &[
+                "schedule",
+                "install",
+                "--volume",
+                "C:",
+                "--path",
+                r"\\server\share",
+            ],
+            None,
+        );
+        assert_eq!(unc.status.code(), Some(5), "{}", text(&unc));
+        assert!(text(&unc).contains("network share"), "{}", text(&unc));
+    }
+}
+
+#[test]
+fn corrupt_schedule_state_blocks_updates_and_preserves_the_file() {
+    use arkos::{exit::Error, schedule::State};
+    let home = temp_dir("schedule-corrupt");
+    let path = State::path(&home);
+    let invalid = "{";
+    support::write(&path, invalid);
+    assert!(matches!(State::load(&home), Err(Error::Input(_))));
+    let update = State::update::<()>(&home, |_| panic!("mutated corrupt schedule state"));
+    assert!(matches!(update, Err(Error::Input(_))));
+    let remove = arkos(&home, &["schedule", "remove"], None);
+    assert_eq!(remove.status.code(), Some(3), "{}", text(&remove));
+    assert_eq!(support::read_text(path), invalid);
 }
 
 #[test]

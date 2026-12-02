@@ -1,21 +1,17 @@
-//! Static self-contained HTML + SVG treemap renderer (§3, zero network/JS dependencies).
-//!
-//! Styling follows the estate canon (`design/uika-canonical.css`, ADR-0011): Doloris-face night
-//! grounds, gold as the one accent, red lining for warnings, canon font stacks with system
-//! fallbacks and no webfont request.
+//! Static HTML and SVG treemap with the canon styles inlined from design/uika-canonical.css.
 
 use crate::db::map_db_err;
 use crate::exit::{Error, Result};
 pub use crate::fmt::format_size;
 use crate::fmt::{join_display, SIZE_NOTE};
+use crate::paths::create_new_file;
+use crate::top::collect_rows;
 use crate::treemap::{self, DirRow};
 use rusqlite::{params, Connection};
 use std::fmt::Write;
-use std::fs::{self, File};
-use std::io::{self, Write as _};
+use std::io::Write as _;
 use std::path::Path;
 
-/// Canon tokens inlined into every report, so the file opens offline with no external sheet.
 const STYLE: &str = r#":root{
 --bg-deepest:#060509;--bg-ground:#0b0913;--bg-panel:#14101c;--bg-panel-2:#1a1424;
 --line:#2e2440;--line-subtle:#221a30;--line-strong:#3c2f52;
@@ -58,9 +54,6 @@ td.num,th.num{text-align:right;font-family:var(--font-mono);font-variant-numeric
 td.dim{color:var(--slate)}
 "#;
 
-/// Fill ramp for top-level folders, drawn from canon roles. The map uses the matching `.c0` to
-/// `.c5` classes; the legend swatches use these values. Red lining is left out on purpose:
-/// it is reserved for warnings.
 const FILLS: [&str; 6] = [
     "var(--gold)",
     "var(--lavender)",
@@ -94,20 +87,20 @@ pub fn html_escape(input: &str) -> String {
 /// Show `path` relative to the snapshot root (`.` for the root itself); paths outside the root
 /// come back unchanged.
 pub fn relative(path: &str, root: &str) -> String {
-    match path.strip_prefix(root.trim_end_matches(['\\', '/'])) {
-        Some(rest) if rest.is_empty() || rest.starts_with(['\\', '/']) => {
-            let rest = rest.trim_start_matches(['\\', '/']);
-            if rest.is_empty() {
-                ".".to_string()
-            } else {
-                rest.to_string()
-            }
-        }
-        _ => path.to_string(),
+    let Some(rest) = path
+        .strip_prefix(root.trim_end_matches(['\\', '/']))
+        .filter(|r| r.is_empty() || r.starts_with(['\\', '/']))
+    else {
+        return path.to_owned();
+    };
+    let rest = rest.trim_start_matches(['\\', '/']);
+    if rest.is_empty() {
+        ".".into()
+    } else {
+        rest.into()
     }
 }
 
-/// Render a static HTML + SVG report for `snapshot_id` up to `max_depth`.
 pub fn render_tree_html(conn: &Connection, snapshot_id: i64, max_depth: i32) -> Result<String> {
     crate::db::read_tx(conn, || {
         render_tree_html_inner(conn, snapshot_id, max_depth)
@@ -128,67 +121,37 @@ fn render_tree_html_inner(conn: &Connection, snapshot_id: i64, max_depth: i32) -
             other => map_db_err(other),
         })?;
 
-    let mut stmt = conn
-        .prepare(
-            "SELECT path, name, depth, bytes, files
-             FROM arkos_dirs
-             WHERE snapshot_id = ?1 AND depth <= ?2
-             ORDER BY bytes DESC, depth ASC, path ASC
-             LIMIT 200",
-        )
-        .map_err(map_db_err)?;
+    let rows: Vec<(String, i32, i64, i64)> = collect_rows(
+        conn,
+        "SELECT path, depth, bytes, files FROM arkos_dirs
+               WHERE snapshot_id = ?1 AND depth <= ?2
+               ORDER BY bytes DESC, depth, path LIMIT 200",
+        params![snapshot_id, max_depth],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    let files: Vec<(String, String, i64)> = collect_rows(
+        conn,
+        "SELECT d.path, f.name, f.size FROM arkos_files f JOIN arkos_dirs d ON d.id = f.dir_id
+               WHERE f.snapshot_id = ?1 ORDER BY f.size DESC, f.name LIMIT 50",
+        [snapshot_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
 
-    let rows: Vec<(String, String, i32, i64, i64)> = stmt
-        .query_map(params![snapshot_id, max_depth], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-        })
-        .map_err(map_db_err)?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(map_db_err)?;
-
-    // Also include largest leaf files up to 50 rows so tricky file names appear and stay escaped.
-    let mut fstmt = conn
-        .prepare(
-            "SELECT d.path, f.name, f.size
-             FROM arkos_files f
-             JOIN arkos_dirs d ON d.id = f.dir_id
-             WHERE f.snapshot_id = ?1
-             ORDER BY f.size DESC, f.name ASC
-             LIMIT 50",
-        )
-        .map_err(map_db_err)?;
-    let files: Vec<(String, String, i64)> = fstmt
-        .query_map([snapshot_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .map_err(map_db_err)?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(map_db_err)?;
-
-    let total_files: i64 = rows.iter().filter(|r| r.2 == 0).map(|r| r.4).sum();
+    let total_files: i64 = rows.iter().filter(|r| r.1 == 0).map(|r| r.3).sum();
     let vol = html_escape(&volume);
     let root_e = html_escape(&root);
 
     let mut html = String::with_capacity(16384);
-    writeln!(
+    let size = format_size(total_bytes);
+    let _ = writeln!(
         html,
-        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\
-         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
-         <meta name=\"color-scheme\" content=\"dark\">"
-    )
-    .ok();
-    writeln!(html, "<title>Arkos · {vol} · #{snapshot_id}</title>").ok();
-    writeln!(html, "<style>{STYLE}</style></head><body><main>").ok();
-    writeln!(
-        html,
-        "<p class=\"kicker\">Arkos · snapshot #{snapshot_id}</p>"
-    )
-    .ok();
-    writeln!(html, "<h1>{vol}</h1>").ok();
-    writeln!(
-        html,
-        "<ul class=\"meta\"><li>root <b>{root_e}</b></li><li>size <b>{}</b></li>",
-        format_size(total_bytes)
-    )
-    .ok();
+        r#"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark">
+<title>Arkos · {vol} · #{snapshot_id}</title>
+<style>{STYLE}</style></head><body><main>
+<p class="kicker">Arkos · snapshot #{snapshot_id}</p>
+<h1>{vol}</h1>
+<ul class="meta"><li>root <b>{root_e}</b></li><li>size <b>{size}</b></li>"#
+    );
     if total_files > 0 {
         writeln!(html, "<li>files <b>{total_files}</b></li>").ok();
     }
@@ -203,49 +166,39 @@ fn render_tree_html_inner(conn: &Connection, snapshot_id: i64, max_depth: i32) -
 
     writeln!(html, "<p class=\"note\">{}</p>", html_escape(SIZE_NOTE)).ok();
 
-    // Nested squarified treemap over every directory down to `max_depth`.
-    let dir_rows: Vec<DirRow> = {
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, parent_id, path, name, depth, bytes
-                 FROM arkos_dirs WHERE snapshot_id = ?1 AND depth <= ?2
-                 ORDER BY depth ASC, id ASC",
-            )
-            .map_err(map_db_err)?;
-        let mapped = stmt
-            .query_map(params![snapshot_id, max_depth], |r| {
-                Ok(DirRow {
-                    id: r.get(0)?,
-                    parent_id: r.get(1)?,
-                    path: r.get(2)?,
-                    name: r.get(3)?,
-                    depth: r.get(4)?,
-                    bytes: r.get(5)?,
-                })
+    let dir_rows: Vec<_> = collect_rows(
+        conn,
+        "SELECT id, parent_id, path, name, depth, bytes FROM arkos_dirs
+               WHERE snapshot_id = ?1 AND depth <= ?2 ORDER BY depth, id",
+        params![snapshot_id, max_depth],
+        |r| {
+            Ok(DirRow {
+                id: r.get(0)?,
+                parent_id: r.get(1)?,
+                path: r.get(2)?,
+                name: r.get(3)?,
+                depth: r.get(4)?,
+                bytes: r.get(5)?,
             })
-            .map_err(map_db_err)?
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(map_db_err)?;
-        mapped
-    };
+        },
+    )?;
     let map = treemap::render(&dir_rows, max_depth);
     writeln!(html, "<h2>Treemap</h2><section class=\"panel\">").ok();
     let denom = total_bytes.max(1) as f64;
-    match &map {
-        Some(map) => {
-            writeln!(
+    if let Some(map) = map {
+        writeln!(
                 html,
                 "<svg viewBox=\"0 0 {} {}\" role=\"img\" aria-label=\"Nested treemap of folder sizes\">",
                 treemap::VIEW_W,
                 treemap::VIEW_H
             )
             .ok();
-            html.push_str(&map.svg);
-            writeln!(html, "</svg><ul class=\"legend\">").ok();
-            for (idx, color) in map.top.iter().take(12) {
-                let row = &dir_rows[*idx];
-                let pct = row.bytes as f64 * 100.0 / denom;
-                writeln!(
+        html.push_str(&map.svg);
+        writeln!(html, "</svg><ul class=\"legend\">").ok();
+        for (idx, color) in map.top.iter().take(12) {
+            let row = &dir_rows[*idx];
+            let pct = row.bytes as f64 * 100.0 / denom;
+            writeln!(
                     html,
                     "<li><span class=\"sw\" style=\"background:{}\"></span><span class=\"p\" title=\"{}\">{}</span><span class=\"n\">{} · {pct:.1}%</span></li>",
                     FILLS[*color % FILLS.len()],
@@ -254,11 +207,9 @@ fn render_tree_html_inner(conn: &Connection, snapshot_id: i64, max_depth: i32) -
                     format_size(row.bytes)
                 )
                 .ok();
-            }
         }
-        None => {
-            writeln!(html, "<p class=\"note\">Nothing to draw: the snapshot holds no bytes.</p><ul class=\"legend\">").ok();
-        }
+    } else {
+        writeln!(html, "<p class=\"note\">Nothing to draw: the snapshot holds no bytes.</p><ul class=\"legend\">").ok();
     }
     writeln!(html, "</ul></section>").ok();
 
@@ -268,15 +219,10 @@ fn render_tree_html_inner(conn: &Connection, snapshot_id: i64, max_depth: i32) -
          <thead><tr><th class=\"num\">Depth</th><th>Path</th><th class=\"num\">Size</th><th class=\"num\">Files</th></tr></thead><tbody>"
     )
     .ok();
-    for (path, _, depth, bytes, count) in &rows {
-        writeln!(
-            html,
-            "<tr><td class=\"num dim\">{depth}</td><td class=\"path\" title=\"{}\">{}</td><td class=\"num\" title=\"{bytes} B\">{}</td><td class=\"num\">{count}</td></tr>",
-            html_escape(path),
-            html_escape(&relative(path, &root)),
-            format_size(*bytes)
-        )
-        .ok();
+    for (path, depth, bytes, count) in &rows {
+        write!(html, r#"<tr><td class="num dim">{depth}</td>"#).ok();
+        path_cells(&mut html, path, &root, *bytes);
+        writeln!(html, r#"<td class="num">{count}</td></tr>"#).ok();
     }
     writeln!(
         html,
@@ -285,18 +231,19 @@ fn render_tree_html_inner(conn: &Connection, snapshot_id: i64, max_depth: i32) -
     )
     .ok();
     for (dir_path, name, size) in &files {
-        let full = join_display(dir_path, name);
-        writeln!(
-            html,
-            "<tr><td class=\"path\" title=\"{}\">{}</td><td class=\"num\" title=\"{size} B\">{}</td></tr>",
-            html_escape(&full),
-            html_escape(&relative(&full, &root)),
-            format_size(*size)
-        )
-        .ok();
+        html.push_str("<tr>");
+        path_cells(&mut html, &join_display(dir_path, name), &root, *size);
+        writeln!(html, "</tr>").ok();
     }
     writeln!(html, "</tbody></table></div></main></body></html>").ok();
     Ok(html)
+}
+
+fn path_cells(html: &mut String, path: &str, root: &str, bytes: i64) {
+    let title = html_escape(path);
+    let label = html_escape(&relative(path, root));
+    let size = format_size(bytes);
+    write!(html, r#"<td class="path" title="{title}">{label}</td><td class="num" title="{bytes} B">{size}</td>"#).ok();
 }
 
 /// Write treemap HTML to `out_path`, refusing to overwrite an existing file (exit 4).
@@ -307,31 +254,14 @@ pub fn write_tree_file(
     max_depth: i32,
 ) -> Result<()> {
     let html = render_tree_html(conn, snapshot_id, max_depth)?;
-    if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).map_err(|source| Error::Io {
-            context: "create tree output directory",
-            source,
-        })?;
-    }
-    let mut file = File::create_new(out_path).map_err(|source| {
-        if source.kind() == io::ErrorKind::AlreadyExists {
-            Error::Refused(format!(
-                "output file already exists: {}",
-                out_path.display()
-            ))
-        } else {
-            Error::Io {
-                context: "create treemap html",
-                source,
-            }
-        }
-    })?;
-    file.write_all(html.as_bytes())
-        .map_err(|source| Error::Io {
-            context: "write treemap html",
-            source,
-        })?;
-    Ok(())
+    create_new_file(
+        out_path,
+        true,
+        "output file already exists",
+        "create treemap html",
+    )?
+    .write_all(html.as_bytes())
+    .map_err(Error::io("write treemap html"))
 }
 
 #[cfg(test)]
@@ -340,29 +270,28 @@ mod tests {
 
     #[test]
     fn html_escape_shows_bidi_controls_as_visible_text() {
-        assert_eq!(html_escape("a\u{202E}b"), "a&lt;U+202E&gt;b");
-        assert_eq!(
-            html_escape("\u{2066}x\u{2069}"),
-            "&lt;U+2066&gt;x&lt;U+2069&gt;"
-        );
-        assert_eq!(
-            html_escape("\u{200E}\u{200F}"),
-            "&lt;U+200E&gt;&lt;U+200F&gt;"
-        );
-        assert_eq!(
-            html_escape("\u{202A}\u{202D}"),
-            "&lt;U+202A&gt;&lt;U+202D&gt;"
-        );
-        assert_eq!(html_escape("plain <b> é"), "plain &lt;b&gt; é");
+        for (text, escaped) in [
+            ("a\u{202E}b", "a&lt;U+202E&gt;b"),
+            ("\u{2066}x\u{2069}", "&lt;U+2066&gt;x&lt;U+2069&gt;"),
+            ("\u{200E}\u{200F}", "&lt;U+200E&gt;&lt;U+200F&gt;"),
+            ("\u{202A}\u{202D}", "&lt;U+202A&gt;&lt;U+202D&gt;"),
+            ("plain <b> é", "plain &lt;b&gt; é"),
+        ] {
+            assert_eq!(html_escape(text), escaped);
+        }
     }
 
     #[test]
     fn relative_strips_the_root_only_at_a_separator() {
-        assert_eq!(relative(r"C:\a\b", r"C:\a"), "b");
-        assert_eq!(relative(r"C:\", r"C:\"), ".");
-        assert_eq!(relative(r"C:\a", r"C:\a\"), ".");
-        assert_eq!(relative(r"C:\ab\c", r"C:\a"), r"C:\ab\c");
-        assert_eq!(relative(r"C:\x\y.txt", r"C:\"), r"x\y.txt");
+        for (path, root, label) in [
+            (r"C:\a\b", r"C:\a", "b"),
+            (r"C:\", r"C:\", "."),
+            (r"C:\a", r"C:\a\", "."),
+            (r"C:\ab\c", r"C:\a", r"C:\ab\c"),
+            (r"C:\x\y.txt", r"C:\", r"x\y.txt"),
+        ] {
+            assert_eq!(relative(path, root), label);
+        }
     }
 
     #[test]

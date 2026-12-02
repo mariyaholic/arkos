@@ -1,112 +1,69 @@
-//! Age and type heat for treemap tiles.
-//!
-//! A treemap shows a bounded set of folders (the "mapped" folders). Every file in the snapshot
-//! belongs to the nearest mapped folder at or above it, so one pass over `arkos_files` gives each
-//! mapped folder the bytes, the byte-weighted age and the bytes per file type of everything it
-//! holds that no mapped subfolder shows. [`HeatMap::cumulative`] adds those up the mapped tree.
+//! Byte-weighted age and file type for treemap tiles.
+//! Each file contributes to its nearest mapped ancestor. Cumulative heat includes mapped children.
 
 use crate::db::map_db_err;
 use crate::exit::Result;
+use crate::top::collect_rows;
 use rusqlite::Connection;
 use std::collections::{HashMap, HashSet};
 
-/// A coarse file type, from the extension Arkos stores (lowercase, no dot).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum TypeGroup {
-    Video,
-    Images,
-    Audio,
-    Archives,
-    Documents,
-    Code,
-    Programs,
-    #[default]
-    Other,
+macro_rules! file_types {
+    ($($(#[$attr:meta])* $name:ident => $key:literal, $label:literal [$($ext:literal),*];)*) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+        pub enum TypeGroup { $($(#[$attr])* $name),* }
+
+        impl TypeGroup {
+            pub const ALL: [Self; 8] = [$(Self::$name),*];
+
+            pub fn label(self) -> &'static str {
+                match self { $(Self::$name => $label),* }
+            }
+
+            pub fn key(self) -> &'static str {
+                match self { $(Self::$name => $key),* }
+            }
+
+            fn index(self) -> usize {
+                self as usize
+            }
+
+            pub fn from_ext(ext: Option<&str>) -> Self {
+                match ext.unwrap_or_default() {
+                    $($($ext => Self::$name,)*)*
+                    _ => Self::Other,
+                }
+            }
+        }
+    };
 }
 
-impl TypeGroup {
-    pub const ALL: [TypeGroup; 8] = [
-        TypeGroup::Video,
-        TypeGroup::Images,
-        TypeGroup::Audio,
-        TypeGroup::Archives,
-        TypeGroup::Documents,
-        TypeGroup::Code,
-        TypeGroup::Programs,
-        TypeGroup::Other,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            TypeGroup::Video => "Video",
-            TypeGroup::Images => "Images",
-            TypeGroup::Audio => "Audio",
-            TypeGroup::Archives => "Archives and disk images",
-            TypeGroup::Documents => "Documents",
-            TypeGroup::Code => "Code and data",
-            TypeGroup::Programs => "Programs",
-            TypeGroup::Other => "Other",
-        }
-    }
-
-    /// The short name used on the command line.
-    pub fn key(self) -> &'static str {
-        match self {
-            TypeGroup::Video => "video",
-            TypeGroup::Images => "images",
-            TypeGroup::Audio => "audio",
-            TypeGroup::Archives => "archives",
-            TypeGroup::Documents => "documents",
-            TypeGroup::Code => "code",
-            TypeGroup::Programs => "programs",
-            TypeGroup::Other => "other",
-        }
-    }
-
-    fn index(self) -> usize {
-        self as usize
-    }
-
-    pub fn from_ext(ext: Option<&str>) -> TypeGroup {
-        let Some(ext) = ext else {
-            return TypeGroup::Other;
-        };
-        match ext {
-            "mp4" | "mkv" | "mov" | "avi" | "webm" | "wmv" | "m4v" | "flv" | "mpg" | "mpeg"
-            | "ts" | "m2ts" | "vob" => TypeGroup::Video,
-            "jpg" | "jpeg" | "png" | "gif" | "bmp" | "webp" | "heic" | "heif" | "tif" | "tiff"
-            | "raw" | "cr2" | "cr3" | "nef" | "arw" | "dng" | "psd" | "svg" | "ico" | "avif" => {
-                TypeGroup::Images
-            }
-            "mp3" | "flac" | "wav" | "aac" | "ogg" | "opus" | "m4a" | "wma" | "aiff" | "alac" => {
-                TypeGroup::Audio
-            }
-            "zip" | "7z" | "rar" | "gz" | "bz2" | "xz" | "zst" | "tar" | "tar.gz" | "tar.bz2"
-            | "tar.xz" | "tar.zst" | "tar.lz" | "tar.lzma" | "tar.z" | "iso" | "img" | "vhd"
-            | "vhdx" | "vmdk" | "qcow2" | "dmg" | "cab" => TypeGroup::Archives,
-            "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "odt" | "ods" | "odp"
-            | "txt" | "md" | "rtf" | "epub" | "csv" => TypeGroup::Documents,
-            "rs" | "c" | "h" | "cpp" | "hpp" | "cs" | "py" | "js" | "mjs" | "ts.map" | "tsx"
-            | "jsx" | "java" | "kt" | "go" | "rb" | "php" | "html" | "css" | "json" | "toml"
-            | "yaml" | "yml" | "xml" | "sql" | "sqlite" | "db" | "lock" | "pdb" | "o" | "obj"
-            | "rlib" | "rmeta" | "class" | "jar" | "pyc" | "wasm" => TypeGroup::Code,
-            "exe" | "dll" | "msi" | "sys" | "so" | "dylib" | "appx" | "msix" | "pak" | "bin" => {
-                TypeGroup::Programs
-            }
-            _ => TypeGroup::Other,
-        }
-    }
+file_types! {
+    Video => "video", "Video" ["mp4", "mkv", "mov", "avi", "webm", "wmv", "m4v", "flv", "mpg", "mpeg",
+        "ts", "m2ts", "vob"];
+    Images => "images", "Images" ["jpg", "jpeg", "png", "gif", "bmp", "webp", "heic", "heif", "tif", "tiff",
+        "raw", "cr2", "cr3", "nef", "arw", "dng", "psd", "svg", "ico", "avif"];
+    Audio => "audio", "Audio" ["mp3", "flac", "wav", "aac", "ogg", "opus", "m4a", "wma", "aiff", "alac"];
+    Archives => "archives", "Archives and disk images" ["zip", "7z", "rar", "gz", "bz2", "xz", "zst", "tar", "tar.gz", "tar.bz2",
+        "tar.xz", "tar.zst", "tar.lz", "tar.lzma", "tar.z", "iso", "img", "vhd", "vhdx", "vmdk",
+        "qcow2", "dmg", "cab"];
+    Documents => "documents", "Documents" ["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp",
+        "txt", "md", "rtf", "epub", "csv"];
+    Code => "code", "Code and data" ["rs", "c", "h", "cpp", "hpp", "cs", "py", "js", "mjs", "ts.map",
+        "tsx", "jsx", "java", "kt", "go", "rb", "php", "html", "css", "json",
+        "toml", "yaml", "yml", "xml", "sql", "sqlite", "db", "lock", "pdb", "o",
+        "obj", "rlib", "rmeta", "class", "jar", "pyc", "wasm"];
+    Programs => "programs", "Programs" ["exe", "dll", "msi", "sys", "so", "dylib", "appx", "msix", "pak", "bin"];
+    #[default]
+    Other => "other", "Other" [];
 }
 
 /// How the treemap colours its tiles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MapColor {
-    /// Alternate shades by folder depth (no heat).
     #[default]
     Depth,
     /// Byte-weighted age of the files: recent in gold, old in the panel shade.
     Age,
-    /// Share of the tile's bytes in one file type.
     Type(TypeGroup),
 }
 
@@ -153,7 +110,6 @@ impl MapColor {
     }
 }
 
-/// What one mapped folder holds, for colouring.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct TileHeat {
     pub bytes: i64,
@@ -182,7 +138,6 @@ impl TileHeat {
         (self.bytes > 0).then(|| self.age_byte_days / self.bytes as f64)
     }
 
-    /// Share of the tile's bytes in `group`, from 0 to 1.
     pub fn share(&self, group: TypeGroup) -> f64 {
         if self.bytes <= 0 {
             return 0.0;
@@ -199,12 +154,9 @@ pub fn age_heat(mean_age_days: f64) -> f64 {
     1.0 - (1.0 + age).ln() / (1.0 + SPAN_DAYS).ln()
 }
 
-/// Per-folder heat for the mapped folders of one snapshot.
 #[derive(Debug, Default)]
 pub struct HeatMap {
-    /// What each mapped folder holds outside its mapped subfolders.
     pub own: HashMap<i64, TileHeat>,
-    /// What each mapped folder holds in total, its mapped subfolders included.
     pub cumulative: HashMap<i64, TileHeat>,
 }
 
@@ -226,19 +178,12 @@ pub fn heat_map(
     let mapped_ids: HashSet<i64> = mapped.iter().map(|(id, _)| *id).collect();
 
     // Nearest mapped folder at or above every folder of the snapshot.
-    let mut parent: HashMap<i64, Option<i64>> = HashMap::new();
-    {
-        let mut stmt = conn
-            .prepare("SELECT id, parent_id FROM arkos_dirs WHERE snapshot_id = ?1")
-            .map_err(map_db_err)?;
-        let rows = stmt
-            .query_map([snapshot], |r| Ok((r.get::<_, i64>(0)?, r.get(1)?)))
-            .map_err(map_db_err)?;
-        for row in rows {
-            let (id, p) = row.map_err(map_db_err)?;
-            parent.insert(id, p);
-        }
-    }
+    let parent: HashMap<i64, Option<i64>> = collect_rows(
+        conn,
+        "SELECT id, parent_id FROM arkos_dirs WHERE snapshot_id = ?1",
+        [snapshot],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
     let mut owner: HashMap<i64, Option<i64>> = HashMap::with_capacity(parent.len());
     let mut chain = Vec::new();
     for &start in parent.keys() {
@@ -279,8 +224,7 @@ pub fn heat_map(
             .add_file(size, age_days, TypeGroup::from_ext(ext.as_deref()));
     }
 
-    // Children before parents: a mapped folder's depth order is not known here, so walk each
-    // folder's own heat up through its mapped ancestors.
+    // Add each folder's own heat to every mapped ancestor.
     let mapped_parent: HashMap<i64, Option<i64>> = mapped.iter().copied().collect();
     let mut cumulative: HashMap<i64, TileHeat> = HashMap::with_capacity(mapped.len());
     for (id, heat) in &own {

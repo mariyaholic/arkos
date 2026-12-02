@@ -7,13 +7,15 @@ use crate::diff::diff_snapshots;
 use crate::elevated;
 use crate::exit::{Error, Exit, Result};
 use crate::export::{export_csv_file, write_csv, ExportOptions};
-use crate::fmt::{format_delta, format_size};
+use crate::fmt::{format_delta, format_size, unix_now, SIZE_NOTE};
 use crate::logging::Logger;
-use crate::paths::{PathEnvironment, Paths};
+use crate::paths::{create_new_file, PathEnvironment, Paths};
 use crate::probe::{build_probe_doc, running_scans, status_probe_exit_with_locks};
 use crate::progress::Reporter;
-use crate::scan::{run_scan_with_progress, ScanMode};
-use crate::schedule;
+use crate::scan::{
+    growth_summary, list_snapshots, run_scan_with_progress, run_scheduled_scan, ScanMode,
+};
+use crate::schedule::{self, Outcome, Plan, RunRecord, State};
 use crate::search::{search_snapshot, SearchOptions};
 use crate::stats::query_stats;
 use crate::top::{query_top_filtered, TopBy};
@@ -24,10 +26,17 @@ use crate::update::{
 };
 use crate::volumes::volume_key;
 use clap::{Parser, Subcommand};
-use rusqlite::params;
+use rusqlite::Connection;
 use serde::Serialize;
+use serde_json::json;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -40,349 +49,257 @@ struct Cli {
     command: Command,
 }
 
-#[derive(Debug, Subcommand)]
-enum ScheduleAction {
-    /// Register a Windows Task Scheduler task that takes one quiet snapshot daily or weekly.
-    Install {
-        /// Drive letter or folder to scan.
-        #[arg(long)]
-        volume: String,
-        /// Limit the scan to a subfolder of the volume.
-        #[arg(long)]
-        path: Option<PathBuf>,
-        #[arg(long, value_enum, default_value_t = schedule::Every::Daily)]
-        every: schedule::Every,
-        /// Day of the week for --every weekly.
-        #[arg(long, value_enum, default_value_t = schedule::Weekday::Sun)]
-        day: schedule::Weekday,
-        /// Local time of day, 24-hour (the task waits for the machine to be idle after it).
-        #[arg(long, default_value = "03:00")]
-        at: String,
-        /// Complete snapshots to keep for this volume and root (default: snapshots_keep).
-        #[arg(long)]
-        keep: Option<u32>,
-    },
-    /// Delete the task. Snapshots it took stay.
-    Remove,
-    /// Show the installed plan, whether the task is registered, and the last run.
-    Status {
-        #[arg(long)]
-        json: bool,
-    },
-    /// Take one quiet snapshot now: skip on battery or during a fullscreen game, scan in
-    /// background mode, stop if either starts, then prune to --keep. The task runs this.
-    Run {
-        #[arg(long)]
-        volume: String,
-        #[arg(long)]
-        path: Option<PathBuf>,
-        #[arg(long)]
-        keep: Option<u32>,
-        /// Data folder to use, as recorded by `schedule install`.
-        #[arg(long)]
-        home: Option<PathBuf>,
-    },
+// Each named option defaults to a long flag. Explicit attributes handle aliases and defaults.
+macro_rules! commands {
+    ($(enum $enum:ident {
+        $(
+            $(#[$doc:meta])* $variant:ident
+            $( [$sub:ident: $sub_ty:ty] )?
+            $( $args:ident $( ($($pos:ident: $pos_ty:ty),*) )? {
+                $($arg:ident: $ty:ty $(=> ($($attrs:tt)*))?,)*
+            } )?
+        ),* $(,)?
+    })*) => {
+        $(
+            #[derive(Debug, Subcommand)]
+            enum $enum {
+                $(
+                    $(#[$doc])* $variant
+                    $({#[command(subcommand)] $sub: $sub_ty})?
+                    $(($args))?
+                ),*
+            }
+            $($(
+                #[derive(Debug, clap::Args)]
+                struct $args {
+                    $($($pos: $pos_ty,)*)?
+                    $(
+                        #[arg(long)]
+                        $(#[arg($($attrs)*)])?
+                        $arg: $ty,
+                    )*
+                }
+            )?)*
+        )*
+    };
 }
 
-#[derive(Debug, Subcommand)]
-enum Command {
-    /// Scan a volume or directory subtree into `shimatsu.sqlite`.
-    Scan {
-        #[arg(long)]
-        volume: String,
-        #[arg(long)]
-        path: Option<PathBuf>,
-        #[arg(long)]
-        label: Option<String>,
-        #[arg(long, value_enum, default_value_t = ScanMode::Auto)]
-        mode: ScanMode,
-        /// Allow `--mode mft`, the NTFS MFT reader, which is experimental and untested.
-        #[arg(long)]
-        experimental: bool,
-        #[arg(long = "exclude")]
-        excludes: Vec<String>,
-        #[arg(long)]
-        json: bool,
-    },
-    /// List stored snapshots newest first.
-    List {
-        #[arg(long)]
-        volume: Option<String>,
-        #[arg(long, default_value_t = 20)]
-        limit: usize,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Diff two completed snapshots by directory and file deltas.
-    Diff {
-        a: i64,
-        b: i64,
-        #[arg(long, default_value_t = 0)]
-        min_size: i64,
-        #[arg(long, default_value_t = 50)]
-        top: usize,
-        #[arg(long)]
-        out: Option<PathBuf>,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Folders that grew past the alert thresholds between two snapshots of the same root.
-    ///
-    /// Without --from and --to it compares the two newest completed snapshots of the volume and
-    /// root of the newest scan (or of --volume and --root).
-    Alerts {
-        #[arg(long)]
-        volume: Option<String>,
-        /// The scan root exactly as `arkos list` shows it.
-        #[arg(long)]
-        root: Option<String>,
-        #[arg(long, requires = "to")]
-        from: Option<i64>,
-        #[arg(long, requires = "from")]
-        to: Option<i64>,
-        /// Minimum growth in bytes (default: `alert_min_bytes` in arkos.toml, 1 GiB).
-        #[arg(long)]
-        min_bytes: Option<i64>,
-        /// Minimum growth as a percent of the earlier size (default: `alert_min_percent`, 20).
-        #[arg(long)]
-        min_percent: Option<u32>,
-        #[arg(long, default_value_t = 20)]
-        limit: usize,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Show top files or directories in a snapshot.
-    Top {
-        #[arg(long)]
-        snapshot: i64,
-        #[arg(long, value_enum, default_value_t = TopBy::Size)]
-        by: TopBy,
-        #[arg(long)]
-        dirs: bool,
-        /// Filter file rows by extension (for example `mp4`, `tar.gz`, or `(none)`).
-        #[arg(long)]
-        ext: Option<String>,
-        #[arg(long, default_value_t = 20)]
-        limit: usize,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Export a completed snapshot's files or directories to RFC 4180 CSV.
-    Export {
-        #[arg(long)]
-        snapshot: i64,
-        #[arg(long)]
-        dirs: bool,
-        #[arg(long, default_value_t = 0)]
-        min_size: i64,
-        #[arg(long)]
-        ext: Option<String>,
-        #[arg(long)]
-        limit: Option<usize>,
-        /// Destination CSV file path (writes to stdout when omitted).
-        #[arg(long)]
-        out: Option<PathBuf>,
-    },
-    /// Search files or directories in a completed snapshot by glob or substring.
-    Search {
-        #[arg(long)]
-        snapshot: i64,
-        pattern: String,
-        #[arg(long)]
-        dirs: bool,
-        #[arg(long)]
-        ext: Option<String>,
-        #[arg(long, default_value_t = 0)]
-        min_size: i64,
-        #[arg(long)]
-        max_size: Option<i64>,
-        #[arg(long, default_value_t = 50)]
-        limit: usize,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Show extension and file age-bucket breakdown for a completed snapshot.
-    Stats {
-        #[arg(long)]
-        snapshot: i64,
-        #[arg(long, default_value_t = 15)]
-        top_ext: usize,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Export a static self-contained HTML + SVG treemap.
-    Tree {
-        #[arg(long)]
-        snapshot: i64,
-        #[arg(long)]
-        out: PathBuf,
-        #[arg(long, default_value_t = 4)]
-        depth: i32,
-    },
-    /// Install, remove or inspect the scheduled quiet snapshot, or run it once now.
-    Schedule {
-        #[command(subcommand)]
-        action: ScheduleAction,
-    },
-    /// Open the desktop panel.
-    Panel {
-        /// Override the saved theme for this session (dark or light).
-        #[arg(long)]
-        theme: Option<String>,
-        /// Override the saved window preset (compact, standard, wide, or maximized).
-        #[arg(long, visible_alias = "size", alias = "window-preset")]
-        preset: Option<String>,
-        /// Select a completed snapshot at startup.
-        #[arg(long)]
-        snapshot: Option<i64>,
-        /// Open the treemap, search, stats, or settings tab.
-        #[arg(long, visible_alias = "view")]
-        tab: Option<String>,
-        /// Colour the treemap by depth, age, or a file type (video, images, audio, archives,
-        /// documents, code, programs, other).
-        #[arg(long, value_name = "MODE")]
-        color: Option<String>,
-        /// Save the rendered panel as a PNG and close.
-        #[arg(long, value_name = "PNG")]
-        screenshot: Option<PathBuf>,
-    },
-    /// Delete old completed snapshots while keeping the newest N per volume and root.
-    Prune {
-        #[arg(long)]
-        keep: Option<u32>,
-        #[arg(long)]
-        volume: Option<String>,
-        #[arg(long)]
-        yes: bool,
-        /// Print what would be deleted and exit 0 without deleting.
-        #[arg(long, conflicts_with = "yes")]
-        dry_run: bool,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Show current scan/ledger health; supports `--probe` (exits 0/3/6).
-    Status {
-        #[arg(long)]
-        probe: bool,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Inspect or maintain `shimatsu.sqlite`.
-    Db {
-        #[command(subcommand)]
-        action: DbAction,
-    },
-    /// Check for, configure, or install verified GitHub Release updates.
-    Update {
-        /// Query GitHub Releases for a newer version.
-        #[arg(long)]
-        check: bool,
-        /// Download, verify SHA-256, and run the Windows installer for the latest release.
-        #[arg(long)]
-        install: bool,
-        /// Show cached update state and policy without touching the network.
-        #[arg(long, conflicts_with_all = ["check", "install"])]
-        status: bool,
-        /// Save update check policy in `arkos.toml` (`off`, `manual`, `daily`, `weekly`).
-        #[arg(long)]
-        set_policy: Option<String>,
-        /// Allow prerelease versions when evaluating available updates.
-        #[arg(long, conflicts_with = "no_prerelease")]
-        allow_prerelease: bool,
-        /// Ignore prerelease versions when evaluating available updates.
-        #[arg(long, conflicts_with = "allow_prerelease")]
-        no_prerelease: bool,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Print resolved filesystem paths.
-    Paths {
-        #[arg(long)]
-        json: bool,
-    },
-    /// Print the M0 capabilities and budgets probe JSON document.
-    Probe,
+commands! {
+    enum ScheduleAction {
+        /// Register a daily or weekly quiet snapshot in Windows Task Scheduler.
+        Install InstallArgs {
+            volume: String => (help = "Drive letter or folder to scan."),
+            path: Option<PathBuf> => (help = "Limit the scan to a subfolder."),
+            every: schedule::Every => (value_enum, default_value_t = schedule::Every::Daily),
+            day: schedule::Weekday => (value_enum, default_value_t = schedule::Weekday::Sun, help = "Day for a weekly task."),
+            at: String => (default_value = "03:00", help = "Local start time in 24-hour format. The task waits for idle."),
+            keep: Option<u32> => (help = "Completed snapshots to keep. Defaults to snapshots_keep."),
+        },
+        /// Remove the task and keep its snapshots.
+        Remove,
+        /// Show the scheduled plan, task registration and last run.
+        Status ScheduleStatusArgs {
+            json: bool,
+        },
+        /// Take a quiet snapshot now and prune to --keep. The task runs this command.
+        Run RunArgs {
+            volume: String,
+            path: Option<PathBuf>,
+            keep: Option<u32>,
+            home: Option<PathBuf> => (help = "Data folder recorded by schedule install."),
+        },
+    }
+
+    enum Command {
+        /// Scan a volume or folder into shimatsu.sqlite.
+        Scan ScanArgs {
+            volume: String,
+            path: Option<PathBuf>,
+            label: Option<String>,
+            mode: ScanMode => (value_enum, default_value_t = ScanMode::Auto),
+            experimental: bool => (help = "Allow the experimental NTFS MFT reader."),
+            excludes: Vec<String> => (long = "exclude"),
+            json: bool,
+        },
+        /// List snapshots newest first.
+        List ListArgs {
+            volume: Option<String>,
+            limit: usize => (default_value_t = 20),
+            json: bool,
+        },
+        /// Compare two completed snapshots.
+        Diff DiffArgs (a: i64, b: i64) {
+            min_size: i64 => (default_value_t = 0),
+            top: usize => (default_value_t = 50),
+            out: Option<PathBuf>,
+            json: bool,
+        },
+        /// Show folder growth between snapshots of the same root. Defaults to the newest pair.
+        Alerts AlertsArgs {
+            volume: Option<String>,
+            root: Option<String> => (help = "Scan root as shown by arkos list."),
+            from: Option<i64> => (requires = "to"),
+            to: Option<i64> => (requires = "from"),
+            min_bytes: Option<i64> => (help = "Minimum growth in bytes. Defaults to alert_min_bytes."),
+            min_percent: Option<u32> => (help = "Minimum percent growth. Defaults to alert_min_percent."),
+            limit: usize => (default_value_t = 20),
+            json: bool,
+        },
+        /// Show the largest, oldest or most populated entries.
+        Top TopArgs {
+            snapshot: i64,
+            by: TopBy => (value_enum, default_value_t = TopBy::Size),
+            dirs: bool,
+            ext: Option<String> => (help = "File extension such as mp4, tar.gz, or (none)."),
+            limit: usize => (default_value_t = 20),
+            json: bool,
+        },
+        /// Export a completed snapshot to RFC 4180 CSV.
+        Export ExportArgs {
+            snapshot: i64,
+            dirs: bool,
+            min_size: i64 => (default_value_t = 0),
+            ext: Option<String>,
+            limit: Option<usize>,
+            out: Option<PathBuf> => (help = "CSV destination. Defaults to stdout."),
+        },
+        /// Find files or folders by glob or substring.
+        Search SearchArgs (pattern: String) {
+            snapshot: i64,
+            dirs: bool,
+            ext: Option<String>,
+            min_size: i64 => (default_value_t = 0),
+            max_size: Option<i64>,
+            limit: usize => (default_value_t = 50),
+            json: bool,
+        },
+        /// Show extension and file age statistics.
+        Stats StatsArgs {
+            snapshot: i64,
+            top_ext: usize => (default_value_t = 15),
+            json: bool,
+        },
+        /// Export a self-contained HTML treemap.
+        Tree TreeArgs {
+            snapshot: i64,
+            out: PathBuf,
+            depth: i32 => (default_value_t = 4),
+        },
+        /// Manage scheduled quiet snapshots.
+        Schedule [action: ScheduleAction],
+        /// Open the desktop panel.
+        Panel PanelArgs {
+            theme: Option<String> => (help = "Dark or light theme override."),
+            preset: Option<String> => (visible_alias = "size", alias = "window-preset", help = "Window preset override (compact, standard, wide, maximized)."),
+            snapshot: Option<i64> => (help = "Completed snapshot to open."),
+            tab: Option<String> => (visible_alias = "view", help = "Treemap, search, stats, or settings tab."),
+            color: Option<String> => (value_name = "MODE", help = "Colour by depth, age, or file type."),
+            screenshot: Option<PathBuf> => (value_name = "PNG", help = "Save a PNG and close."),
+        },
+        /// Keep the newest completed snapshots per volume and root.
+        Prune PruneArgs {
+            keep: Option<u32>,
+            volume: Option<String>,
+            yes: bool,
+            dry_run: bool => (conflicts_with = "yes", help = "Preview which snapshots would be deleted."),
+            json: bool,
+        },
+        /// Show ledger health. --probe exits 0, 3, or 6.
+        Status StatusArgs {
+            probe: bool,
+            json: bool,
+        },
+        /// Inspect or maintain shimatsu.sqlite.
+        Db [action: DbAction],
+        /// Check for, configure, or install GitHub Release updates.
+        Update UpdateArgs {
+            check: bool => (help = "Check GitHub Releases for a newer version."),
+            install: bool => (help = "Verify SHA-256 and run the Windows installer."),
+            status: bool => (conflicts_with_all = ["check", "install"], help = "Show cached update state and policy."),
+            set_policy: Option<String> => (help = "Save off, manual, daily, or weekly in arkos.toml."),
+            allow_prerelease: bool => (conflicts_with = "no_prerelease", help = "Include prerelease versions."),
+            no_prerelease: bool => (conflicts_with = "allow_prerelease", help = "Ignore prerelease versions."),
+            json: bool,
+        },
+        /// Show resolved filesystem paths.
+        Paths PathsArgs {
+            json: bool,
+        },
+        /// Print the M0 capabilities and budgets as JSON.
+        Probe,
+    }
+
+    enum DbAction {
+        Info InfoArgs {
+            json: bool,
+        },
+        Migrate,
+        Vacuum,
+    }
 }
 
-#[derive(Debug, Subcommand)]
-enum DbAction {
-    Info {
-        #[arg(long)]
-        json: bool,
-    },
-    Migrate,
-    Vacuum,
+fn json_text<T: Serialize>(value: &T) -> Result<String> {
+    serde_json::to_string_pretty(value).map_err(|e| Error::Cli(e.to_string()))
 }
 
-#[derive(Debug, Serialize)]
-struct SnapshotSummary {
-    id: i64,
-    volume: String,
-    root: String,
-    label: Option<String>,
-    mode: String,
-    state: String,
-    started_at: i64,
-    files: i64,
-    dirs: i64,
-    bytes: i64,
-    denied: i64,
+fn print_json<T: Serialize>(value: &T) -> Result<()> {
+    println!("{}", json_text(value)?);
+    Ok(())
+}
+
+macro_rules! output {
+    ($json:expr, $value:expr, $text:block) => {
+        if $json {
+            print_json(&$value)?;
+        } else {
+            $text
+        }
+    };
+    (compact $json:expr, $value:expr, $text:block) => {
+        if $json {
+            println!("{}", $value);
+        } else {
+            $text
+        }
+    };
 }
 
 /// Entrypoint returning the numeric 0..=6 exit code.
 pub fn run() -> Exit {
-    match try_run() {
-        Ok(code) => code,
-        Err(err) => {
-            eprintln!("arkos: {err}");
-            err.exit()
-        }
-    }
+    try_run().unwrap_or_else(|err| {
+        eprintln!("arkos: {err}");
+        err.exit()
+    })
 }
 
 fn try_run() -> Result<Exit> {
-    let cli = Cli::parse();
+    let command = Cli::parse().command;
     #[cfg(not(feature = "panel"))]
-    if matches!(cli.command, Command::Panel { .. }) {
+    if matches!(command, Command::Panel(_)) {
         return Err(Error::Unsupported(
             "the desktop panel requires a build with --features panel".into(),
         ));
     }
-    if matches!(cli.command, Command::Probe) {
-        let doc = build_probe_doc();
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&doc).map_err(|e| Error::Cli(e.to_string()))?
-        );
+    if matches!(command, Command::Probe) {
+        print_json(&build_probe_doc())?;
         return Ok(Exit::Ok);
     }
-
     let mut env = PathEnvironment::capture();
     if let Command::Schedule {
-        action: ScheduleAction::Run {
+        action: ScheduleAction::Run(RunArgs {
             home: Some(home), ..
-        },
-    } = &cli.command
+        }),
+    } = &command
     {
         env.vars
-            .insert("ARKOS_HOME".to_owned(), home.clone().into_os_string());
+            .insert("ARKOS_HOME".into(), home.clone().into_os_string());
     }
     let paths = Paths::resolve(&env)?;
-    // Keep the pins until the run ends; an elevated run refuses a redirected data directory.
     let pinned = elevated::enter(&paths, &elevated::data_chain(&paths, &env))?;
-    let harden = pinned.is_active();
     let config = Config::load(&paths.config)?;
 
     #[cfg(feature = "panel")]
-    if let Command::Panel {
-        theme,
-        preset,
-        snapshot,
-        tab,
-        color,
-        screenshot,
-    } = cli.command
-    {
+    if let Command::Panel(args) = command {
         use crate::config::{PanelTheme, WindowPreset};
         use crate::panel::{self, navbar::Tab};
         use clap::ValueEnum;
@@ -391,248 +308,176 @@ fn try_run() -> Result<Exit> {
             paths,
             config,
             panel::Options {
-                theme: theme.as_deref().map(PanelTheme::parse).transpose()?,
-                preset: preset.as_deref().map(WindowPreset::parse).transpose()?,
-                snapshot,
-                tab: tab
+                theme: args.theme.as_deref().map(PanelTheme::parse).transpose()?,
+                preset: args
+                    .preset
+                    .as_deref()
+                    .map(WindowPreset::parse)
+                    .transpose()?,
+                snapshot: args.snapshot,
+                tab: args
+                    .tab
                     .as_deref()
                     .map(|value| Tab::from_str(value, true))
                     .transpose()
                     .map_err(Error::Cli)?
                     .unwrap_or_default(),
-                map_color: color
+                map_color: args
+                    .color
                     .as_deref()
                     .map(crate::heat::MapColor::parse)
                     .transpose()
                     .map_err(Error::Cli)?
                     .unwrap_or_default(),
-                screenshot,
+                screenshot: args.screenshot,
             },
         )?;
         return Ok(Exit::Ok);
     }
 
-    if let Command::Paths { json } = cli.command {
-        if json {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&paths).map_err(|e| Error::Cli(e.to_string()))?
-            );
-        } else {
+    if let Command::Paths(PathsArgs { json }) = command {
+        output!(json, paths, {
             println!("home   {}", paths.home.display());
             println!("db     {}", paths.db.display());
             println!("locks  {}", paths.locks.display());
             println!("config {}", paths.config.display());
             println!("logs   {}", paths.logs.display());
-        }
+        });
         return Ok(Exit::Ok);
     }
-
     paths.ensure_dirs()?;
     let logger = Logger::new(&paths.logs);
+    let read = || db::open_read(&paths.db, config.busy_timeout_ms);
+    let write = || {
+        db::open_and_migrate_with(
+            &paths.db,
+            &paths.locks,
+            config.busy_timeout_ms,
+            pinned.is_active(),
+        )
+    };
+    let ledger = || {
+        read()?.ok_or_else(|| {
+            Error::Input(format!(
+                "no ledger at {}; run `arkos scan` first",
+                paths.db.display()
+            ))
+        })
+    };
 
-    match cli.command {
-        Command::Scan {
-            volume,
-            path,
-            label,
-            mode,
-            experimental,
-            excludes,
-            json,
-        } => {
-            if mode == ScanMode::Mft {
-                if !experimental {
+    match command {
+        Command::Scan(args) => {
+            if args.mode == ScanMode::Mft {
+                if !args.experimental {
                     return Err(Error::Cli(
-                        "--mode mft is experimental; pass --experimental to use it, or use --mode walk"
-                            .into(),
+                        "--mode mft is experimental; pass --experimental to use it, or use --mode walk".into(),
                     ));
                 }
-                eprintln!(
-                    "note: the MFT reader is experimental and untested; compare it with --mode walk (scripts/compare-mft.ps1)"
-                );
+                eprintln!("note: the MFT reader is experimental and untested; compare it with --mode walk (scripts/compare-mft.ps1)");
             }
-            let mut conn =
-                db::open_and_migrate_with(&paths.db, &paths.locks, config.busy_timeout_ms, harden)?;
-            let mut progress = Reporter::auto(json);
+            let mut conn = write()?;
             let report = run_scan_with_progress(
                 &mut conn,
                 &paths,
                 &config,
                 &logger,
-                &volume,
-                path.as_deref(),
-                label.as_deref(),
-                mode,
-                &excludes,
-                &mut progress,
+                &args.volume,
+                args.path.as_deref(),
+                args.label.as_deref(),
+                args.mode,
+                &args.excludes,
+                &mut Reporter::auto(args.json),
             )?;
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&report).map_err(|e| Error::Cli(e.to_string()))?
-                );
-            } else {
+            output!(args.json, report, {
                 println!(
                     "snapshot={} volume={} mode={} dirs={} files={} size={} scan_ms={} rollup_ms={}",
-                    report.snapshot_id,
-                    report.volume,
-                    report.mode,
-                    report.dirs,
-                    report.files,
-                    format_size(report.bytes.min(i64::MAX as u64) as i64),
-                    report.scan_ms,
-                    report.rollup_ms
+                    report.snapshot_id, report.volume, report.mode, report.dirs, report.files,
+                    format_size(report.bytes.min(i64::MAX as u64) as i64), report.scan_ms, report.rollup_ms
                 );
                 println!("placeholders={}", report.placeholders);
-                if let Some(w) = report.warning {
-                    println!("warning: {w}");
+                if let Some(warning) = report.warning {
+                    println!("warning: {warning}");
                 }
-                println!("note: {}", crate::fmt::SIZE_NOTE);
-                if let Some(line) = growth_note(&conn, &config, &report.volume, &report.root) {
-                    println!("{line}");
-                }
-            }
-            Ok(Exit::Ok)
+                println!("note: {SIZE_NOTE}");
+                print_growth(growth_summary(&conn, &config, &report.volume, &report.root).as_ref());
+            });
         }
-        Command::Schedule { action } => schedule_command(action, &paths, &config, &logger, harden),
-        Command::List {
-            volume,
-            limit,
-            json,
-        } => {
-            let volume = volume.as_deref().map(volume_key).transpose()?;
-            let rows = match db::open_read(&paths.db, config.busy_timeout_ms)? {
-                Some(conn) => list_snapshots(&conn, volume.as_deref(), limit)?,
-                None => Vec::new(),
-            };
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&rows).map_err(|e| Error::Cli(e.to_string()))?
-                );
-            } else {
+        Command::Schedule { action } => schedule_command(action, &paths, &config, &logger, write)?,
+        Command::List(args) => {
+            let volume = args.volume.as_deref().map(volume_key).transpose()?;
+            let rows = read()?
+                .map(|conn| list_snapshots(&conn, volume.as_deref(), args.limit))
+                .transpose()?
+                .unwrap_or_default();
+            output!(args.json, rows, {
                 for r in rows {
-                    println!(
-                        "#{:<4} {:<6} {:<10} {:<5} {:>10} files {:>11}  denied={}  {}",
-                        r.id,
-                        r.volume,
-                        r.state,
-                        r.mode,
-                        r.files,
-                        format_size(r.bytes),
-                        r.denied,
-                        r.root
-                    );
+                    println!("{r}");
                 }
-            }
-            Ok(Exit::Ok)
+            });
         }
-        Command::Diff {
-            a,
-            b,
-            min_size,
-            top,
-            out,
-            json,
-        } => {
-            let conn = require_ledger(&paths, &config)?;
-            let report = diff_snapshots(&conn, a, b, min_size, top)?;
-            let text =
-                serde_json::to_string_pretty(&report).map_err(|e| Error::Cli(e.to_string()))?;
-            if let Some(p) = out {
-                if let Some(parent) = p.parent().filter(|parent| !parent.as_os_str().is_empty()) {
-                    std::fs::create_dir_all(parent).map_err(|source| Error::Io {
-                        context: "create diff output directory",
-                        source,
-                    })?;
-                }
-                let mut file = std::fs::File::create_new(&p).map_err(|source| {
-                    if source.kind() == io::ErrorKind::AlreadyExists {
-                        Error::Refused(format!("output file already exists: {}", p.display()))
-                    } else {
-                        Error::Io {
-                            context: "create diff output",
-                            source,
-                        }
-                    }
-                })?;
-                file.write_all(text.as_bytes())
-                    .map_err(|source| Error::Io {
-                        context: "write diff output",
-                        source,
-                    })?;
-            } else if json {
-                println!("{text}");
+        Command::Diff(args) => {
+            let report = diff_snapshots(&ledger()?, args.a, args.b, args.min_size, args.top)?;
+            if let Some(path) = args.out {
+                let text = json_text(&report)?;
+                create_new_file(
+                    &path,
+                    true,
+                    "output file already exists",
+                    "create diff output",
+                )?
+                .write_all(text.as_bytes())
+                .map_err(Error::io("write diff output"))?;
             } else {
-                println!(
-                    "diff #{} -> #{} ({})",
-                    report.snapshot_a, report.snapshot_b, report.volume
-                );
-                for d in &report.dirs {
+                output!(args.json, report, {
                     println!(
-                        "dir  {:<7} {:>11}  {}",
-                        format!("{:?}", d.kind),
-                        format_delta(d.delta_bytes),
-                        d.path
+                        "diff #{} -> #{} ({})",
+                        report.snapshot_a, report.snapshot_b, report.volume
                     );
-                }
-                for f in &report.files {
-                    println!(
-                        "file {:<7} {:>11}  {}",
-                        format!("{:?}", f.kind),
-                        format_delta(f.delta_bytes),
-                        f.path
-                    );
-                }
+                    for (entry, kind, delta, path) in report
+                        .dirs
+                        .iter()
+                        .map(|d| ("dir ", d.kind, d.delta_bytes, &d.path))
+                        .chain(
+                            report
+                                .files
+                                .iter()
+                                .map(|f| ("file", f.kind, f.delta_bytes, &f.path)),
+                        )
+                    {
+                        println!(
+                            "{entry} {:<7} {:>11}  {path}",
+                            format!("{kind:?}"),
+                            format_delta(delta)
+                        );
+                    }
+                });
             }
-            Ok(Exit::Ok)
         }
-        Command::Alerts {
-            volume,
-            root,
-            from,
-            to,
-            min_bytes,
-            min_percent,
-            limit,
-            json,
-        } => {
-            let conn = require_ledger(&paths, &config)?;
-            let volume = volume.as_deref().map(volume_key).transpose()?;
-            let pair = match (from, to) {
-                (Some(a), Some(b)) => Some((a, b)),
-                _ => alerts::latest_pair(&conn, volume.as_deref(), root.as_deref())?,
-            };
-            let Some((a, b)) = pair else {
-                return Err(Error::Input(
-                    "growth alerts need two completed snapshots of the same volume and root".into(),
-                ));
+        Command::Alerts(args) => {
+            let conn = ledger()?;
+            let volume = args.volume.as_deref().map(volume_key).transpose()?;
+            let (a, b) = match args.from.zip(args.to) {
+                Some(pair) => pair,
+                None => alerts::latest_pair(&conn, volume.as_deref(), args.root.as_deref())?
+                    .ok_or_else(|| Error::Input(
+                        "growth alerts need two completed snapshots of the same volume and root".into()
+                    ))?,
             };
             let report = alerts::growth_alerts(
                 &conn,
                 a,
                 b,
                 alerts::AlertOptions {
-                    min_bytes: min_bytes.unwrap_or(config.alert_min_bytes),
-                    min_percent: min_percent.unwrap_or(config.alert_min_percent),
-                    limit,
+                    min_bytes: args.min_bytes.unwrap_or(config.alert_min_bytes),
+                    min_percent: args.min_percent.unwrap_or(config.alert_min_percent),
+                    limit: args.limit,
                 },
             )?;
-            if json {
+            output!(args.json, report, {
+                let size = format_size(report.min_bytes);
                 println!(
-                    "{}",
-                    serde_json::to_string_pretty(&report).map_err(|e| Error::Cli(e.to_string()))?
-                );
-            } else {
-                println!(
-                    "growth #{} -> #{} ({} {}), at least {} and {}%",
-                    report.snapshot_a,
-                    report.snapshot_b,
-                    report.volume,
-                    report.root,
-                    format_size(report.min_bytes),
-                    report.min_percent
+                    "growth #{a} -> #{b} ({} {}), at least {size} and {}%",
+                    report.volume, report.root, report.min_percent
                 );
                 if report.alerts.is_empty() {
                     println!("no folder grew past the thresholds");
@@ -642,110 +487,68 @@ fn try_run() -> Result<Exit> {
                         .percent
                         .map_or_else(|| "new".to_owned(), |p| format!("+{p:.0}%"));
                     println!(
-                        "{:>11} {:>7}  {}",
+                        "{:>11} {pct:>7}  {}",
                         format_delta(alert.delta_bytes),
-                        pct,
                         alert.path
                     );
                 }
                 if report.more > 0 {
                     println!("... {} more (raise --limit)", report.more);
                 }
-            }
-            Ok(Exit::Ok)
+            });
         }
-        Command::Top {
-            snapshot,
-            by,
-            dirs,
-            ext,
-            limit,
-            json,
-        } => {
-            let conn = require_ledger(&paths, &config)?;
-            let items = query_top_filtered(&conn, snapshot, dirs, by, ext.as_deref(), limit)?;
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&items).map_err(|e| Error::Cli(e.to_string()))?
-                );
-            } else {
+        Command::Top(args) => {
+            let items = query_top_filtered(
+                &ledger()?,
+                args.snapshot,
+                args.dirs,
+                args.by,
+                args.ext.as_deref(),
+                args.limit,
+            )?;
+            output!(args.json, items, {
                 for item in items {
                     println!("{:>11}  {}", format_size(item.bytes), item.path);
                 }
-            }
-            Ok(Exit::Ok)
+            });
         }
-        Command::Export {
-            snapshot,
-            dirs,
-            min_size,
-            ext,
-            limit,
-            out,
-        } => {
-            let conn = require_ledger(&paths, &config)?;
+        Command::Export(args) => {
+            let conn = ledger()?;
             let opts = ExportOptions {
-                dirs,
-                min_size,
-                ext,
-                limit,
+                dirs: args.dirs,
+                min_size: args.min_size,
+                ext: args.ext,
+                limit: args.limit,
             };
-            if let Some(out_path) = out {
-                let rows = export_csv_file(&conn, snapshot, &opts, &out_path)?;
-                println!("exported {rows} row(s) to {}", out_path.display());
+            if let Some(path) = args.out {
+                let rows = export_csv_file(&conn, args.snapshot, &opts, &path)?;
+                println!("exported {rows} row(s) to {}", path.display());
             } else {
-                let stdout = std::io::stdout();
-                let mut handle = stdout.lock();
-                write_csv(&conn, snapshot, &opts, &mut handle)?;
+                write_csv(&conn, args.snapshot, &opts, io::stdout().lock())?;
             }
-            Ok(Exit::Ok)
         }
-        Command::Search {
-            snapshot,
-            pattern,
-            dirs,
-            ext,
-            min_size,
-            max_size,
-            limit,
-            json,
-        } => {
-            let conn = require_ledger(&paths, &config)?;
-            let opts = SearchOptions {
-                pattern,
-                dirs,
-                ext,
-                min_size,
-                max_size,
-                limit,
-            };
-            let hits = search_snapshot(&conn, snapshot, &opts)?;
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&hits).map_err(|e| Error::Cli(e.to_string()))?
-                );
-            } else {
+        Command::Search(args) => {
+            let hits = search_snapshot(
+                &ledger()?,
+                args.snapshot,
+                &SearchOptions {
+                    pattern: args.pattern,
+                    dirs: args.dirs,
+                    ext: args.ext,
+                    min_size: args.min_size,
+                    max_size: args.max_size,
+                    limit: args.limit,
+                },
+            )?;
+            output!(args.json, hits, {
                 for hit in hits {
                     println!("{:>11}  {}", format_size(hit.bytes), hit.path);
                 }
-            }
-            Ok(Exit::Ok)
+            });
         }
-        Command::Stats {
-            snapshot,
-            top_ext,
-            json,
-        } => {
-            let conn = require_ledger(&paths, &config)?;
-            let stats = query_stats(&conn, snapshot, top_ext)?;
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&stats).map_err(|e| Error::Cli(e.to_string()))?
-                );
-            } else {
+        Command::Stats(args) => {
+            let stats = query_stats(&ledger()?, args.snapshot, args.top_ext)?;
+            output!(args.json, stats, {
                 println!(
                     "snapshot #{} {} ({}) files={} dirs={} size={}",
                     stats.snapshot_id,
@@ -753,19 +556,19 @@ fn try_run() -> Result<Exit> {
                     stats.root,
                     stats.total_files,
                     stats.total_dirs,
-                    format_size(stats.total_bytes),
+                    format_size(stats.total_bytes)
                 );
                 if !stats.extensions.is_empty() {
                     println!("extensions:");
-                    for ext in &stats.extensions {
-                        println!(
-                            "  {:<12} {:>11} ({:>5.1}%)  {} files",
-                            ext.ext,
-                            format_size(ext.bytes),
-                            ext.share_pct,
-                            ext.files
-                        );
-                    }
+                }
+                for ext in &stats.extensions {
+                    println!(
+                        "  {:<12} {:>11} ({:>5.1}%)  {} files",
+                        ext.ext,
+                        format_size(ext.bytes),
+                        ext.share_pct,
+                        ext.files
+                    );
                 }
                 println!("age:");
                 for bucket in &stats.age_buckets {
@@ -776,96 +579,51 @@ fn try_run() -> Result<Exit> {
                         bucket.files
                     );
                 }
-                println!("note: {}", crate::fmt::SIZE_NOTE);
-            }
-            Ok(Exit::Ok)
+                println!("note: {SIZE_NOTE}");
+            });
         }
-        Command::Tree {
-            snapshot,
-            out,
-            depth,
-        } => {
-            let conn = require_ledger(&paths, &config)?;
-            write_tree_file(&conn, snapshot, &out, depth)?;
-            println!("wrote treemap {}", out.display());
-            Ok(Exit::Ok)
+        Command::Tree(args) => {
+            write_tree_file(&ledger()?, args.snapshot, &args.out, args.depth)?;
+            println!("wrote treemap {}", args.out.display());
         }
-        Command::Prune {
-            keep,
-            volume,
-            yes,
-            dry_run,
-            json,
-        } => {
-            let keep = keep.unwrap_or(config.snapshots_keep);
-            if !(1..=12).contains(&keep) {
-                return Err(Error::Cli("--keep must be between 1 and 12".into()));
-            }
-            let volume = volume.as_deref().map(volume_key).transpose()?;
-            let conn =
-                db::open_and_migrate_with(&paths.db, &paths.locks, config.busy_timeout_ms, harden)?;
-            if yes {
+        Command::Prune(args) => {
+            let dry_run = args.dry_run;
+            let keep = check_keep(args.keep.unwrap_or(config.snapshots_keep))?;
+            let volume = args.volume.as_deref().map(volume_key).transpose()?;
+            let conn = write()?;
+            if args.yes {
                 let deleted = db::retention::prune_completed(&conn, volume.as_deref(), keep)?;
-                if json {
-                    println!(
-                        "{}",
-                        serde_json::json!({ "deleted_snapshots": deleted, "keep": keep })
-                    );
-                } else {
-                    println!(
-                        "pruned {deleted} snapshot(s), kept latest {keep} complete per volume and root"
-                    );
-                }
-                return Ok(Exit::Ok);
-            }
-            let plan = db::retention::plan_prune(&conn, volume.as_deref(), keep)?;
-            if json {
-                println!(
-                    "{}",
-                    serde_json::json!({ "dry_run": dry_run, "keep": keep, "candidates": plan })
-                );
+                output!(compact args.json, json!({ "deleted_snapshots": deleted, "keep": keep }), {
+                    println!("pruned {deleted} snapshot(s), kept latest {keep} complete per volume and root");
+                });
             } else {
-                println!(
-                    "would delete {} snapshot(s), keeping latest {keep} complete per volume and root",
-                    plan.len()
-                );
-                for c in &plan {
-                    println!(
-                        "  #{:<4} {:<6} {:>11}  {}",
-                        c.id,
-                        c.volume,
-                        format_size(c.bytes),
-                        c.root
-                    );
+                let plan = db::retention::plan_prune(&conn, volume.as_deref(), keep)?;
+                output!(compact args.json, json!({ "dry_run": dry_run, "keep": keep, "candidates": plan }), {
+                    println!("would delete {} snapshot(s), keeping latest {keep} complete per volume and root", plan.len());
+                    for c in &plan {
+                        println!("  #{:<4} {:<6} {:>11}  {}", c.id, c.volume, format_size(c.bytes), c.root);
+                    }
+                });
+                if !dry_run {
+                    return Err(Error::Cli("nothing deleted; pass --yes to delete these snapshots, or --dry-run to preview".into()));
                 }
-            }
-            if dry_run {
-                Ok(Exit::Ok)
-            } else {
-                Err(Error::Cli("nothing deleted; pass --yes to delete these snapshots, or --dry-run to preview".into()))
             }
         }
-        Command::Status { probe, json } => {
-            let (code, info, running) = match db::open_read(&paths.db, config.busy_timeout_ms)? {
-                Some(conn) => (
-                    status_probe_exit_with_locks(&conn, &paths.locks)?,
-                    db::info(&conn)?,
-                    running_scans(&conn, &paths.locks)?,
-                ),
+        Command::Status(StatusArgs { probe, json }) => {
+            let (code, info, running) = match read()? {
+                Some(conn) => db::read_tx(&conn, || {
+                    Ok((
+                        status_probe_exit_with_locks(&conn, &paths.locks)?,
+                        db::info(&conn)?,
+                        running_scans(&conn, &paths.locks)?,
+                    ))
+                })?,
                 None => (Exit::Ok, db::info(&empty_ledger()?)?, Vec::new()),
             };
-            if probe && !json {
+            if json {
+                print_json(&json!({ "probe_exit": code.code(), "db": info, "running": running }))?;
+            } else if probe {
                 println!("probe={}", code.code());
-            } else if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "probe_exit": code.code(),
-                        "db": info,
-                        "running": running,
-                    }))
-                    .map_err(|e| Error::Cli(e.to_string()))?
-                );
             } else {
                 println!(
                     "user_version={} snapshots={} dirs={} files={} probe_exit={}",
@@ -873,31 +631,24 @@ fn try_run() -> Result<Exit> {
                     info.counts.get("arkos_snapshots").copied().unwrap_or(0),
                     info.counts.get("arkos_dirs").copied().unwrap_or(0),
                     info.counts.get("arkos_files").copied().unwrap_or(0),
-                    code.code(),
+                    code.code()
                 );
                 for r in &running {
                     println!("scan #{} {} {}", r.id, r.volume, r.health);
                 }
             }
             if probe {
-                Ok(code)
-            } else {
-                Ok(Exit::Ok)
+                return Ok(code);
             }
         }
         Command::Db { action } => match action {
-            DbAction::Info { json } => {
-                let info = match db::open_read(&paths.db, config.busy_timeout_ms)? {
-                    Some(conn) => db::info(&conn)?,
-                    None => db::info(&empty_ledger()?)?,
+            DbAction::Info(InfoArgs { json }) => {
+                let conn = match read()? {
+                    Some(conn) => conn,
+                    None => empty_ledger()?,
                 };
-                if json {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&info)
-                            .map_err(|e| Error::Cli(e.to_string()))?
-                    );
-                } else {
+                let info = db::info(&conn)?;
+                output!(json, info, {
                     println!(
                         "sqlite={} user_version={} db_bytes={} wal_bytes={} snapshots={}",
                         info.sqlite_version,
@@ -906,307 +657,147 @@ fn try_run() -> Result<Exit> {
                         info.wal_bytes,
                         info.counts.get("arkos_snapshots").copied().unwrap_or(0)
                     );
-                }
-                Ok(Exit::Ok)
+                });
             }
             DbAction::Migrate => {
-                let conn = db::open_and_migrate_with(
-                    &paths.db,
-                    &paths.locks,
-                    config.busy_timeout_ms,
-                    harden,
-                )?;
-                let ver: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+                let ver: u32 = write()?.pragma_query_value(None, "user_version", |r| r.get(0))?;
                 println!("migrated shimatsu.sqlite user_version={ver}");
-                Ok(Exit::Ok)
             }
-            DbAction::Vacuum => {
-                let conn = db::open_and_migrate_with(
-                    &paths.db,
-                    &paths.locks,
-                    config.busy_timeout_ms,
-                    harden,
-                )?;
-                let reclaimed = db::vacuum(&conn)?;
-                println!("vacuum reclaimed {reclaimed} bytes");
-                Ok(Exit::Ok)
-            }
+            DbAction::Vacuum => println!("vacuum reclaimed {} bytes", db::vacuum(&write()?)?),
         },
-        Command::Update {
-            check,
-            install,
-            status,
-            set_policy,
-            allow_prerelease,
-            no_prerelease,
-            json,
-        } => {
-            let state_path = UpdateState::path(&paths.home);
-            let mut active_policy = config.update_check;
+        Command::Update(args) => {
+            let policy = match args.set_policy.as_deref() {
+                Some(value) => {
+                    let mode = UpdateCheckMode::parse(value)?;
+                    Config::set_update_check_policy(&paths.config, mode)?;
+                    mode
+                }
+                None => config.update_check,
+            };
+            let prerelease =
+                (args.allow_prerelease || args.no_prerelease).then_some(args.allow_prerelease);
+            let cached = args.status
+                || (!args.check
+                    && !args.install
+                    && (args.set_policy.is_some() || prerelease.is_some()));
+            update_command(&paths, policy, prerelease, cached, args.install, args.json)?;
+        }
+        Command::Paths(_) | Command::Probe | Command::Panel(_) => unreachable!(),
+    }
+    Ok(Exit::Ok)
+}
 
-            if let Some(ref policy_str) = set_policy {
-                let mode = UpdateCheckMode::parse(policy_str)?;
-                Config::set_update_check_policy(&paths.config, mode)?;
-                active_policy = mode;
-            }
-
-            let prerelease_preference =
-                (allow_prerelease || no_prerelease).then_some(allow_prerelease);
-            let current = SemVer::parse(env!("CARGO_PKG_VERSION"))?;
-
-            if status
-                || (!check && !install && (set_policy.is_some() || prerelease_preference.is_some()))
+fn update_command(
+    paths: &Paths,
+    policy: UpdateCheckMode,
+    prerelease: Option<bool>,
+    cached: bool,
+    install: bool,
+    json: bool,
+) -> Result<()> {
+    let state_path = UpdateState::path(&paths.home);
+    let current = SemVer::parse(env!("CARGO_PKG_VERSION"))?;
+    if cached {
+        let state = match prerelease {
+            Some(allow) => UpdateState::update(&state_path, |state| {
+                state.allow_prerelease = allow;
+                state.clone()
+            })?,
+            None => UpdateState::load(&state_path)?,
+        };
+        let available = available_update(&current, &state);
+        if json {
+            return print_json(&json!({
+                "current_version": current.to_string(), "policy": policy.to_string(),
+                "state": state, "available_update": available,
+            }));
+        }
+        println!("current={current} policy={policy}");
+        if let Some(release) = available {
+            println!("available={} ({})", release.version, release.release_url);
+        } else if let Some(latest) = state.latest_release {
+            let status = if !state.allow_prerelease
+                && latest.version.prerelease.is_some()
+                && latest.version > current
             {
-                let mut state = UpdateState::load(&state_path)?;
-                if let Some(allow) = prerelease_preference {
-                    state.allow_prerelease = allow;
-                    state.save(&state_path)?;
-                }
-                let avail = available_update(&current, &state);
+                "prerelease ignored"
+            } else {
+                "up to date"
+            };
+            println!("latest={} ({status})", latest.version);
+        } else {
+            println!("latest=unknown");
+        }
+        if let Some(error) = state.last_error {
+            println!("last_error={error}");
+        }
+        return Ok(());
+    }
+
+    let outcome = run_manual_check_with_prerelease(&state_path, policy, prerelease)?;
+    match outcome {
+        UpdateCheckOutcome::UpToDate => output!(compact json, json!({
+            "current_version": current.to_string(), "status": "up_to_date",
+        }), {
+            let already = if install { "already " } else { "" };
+            println!("arkos {current} is {already}up to date");
+        }),
+        UpdateCheckOutcome::UpdateAvailable(release) if install => {
+            let version = &release.version;
+            let result = install_update(version, |phase| {
                 if json {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&serde_json::json!({
-                            "current_version": current.to_string(),
-                            "policy": active_policy.to_string(),
-                            "state": state,
-                            "available_update": avail,
-                        }))
-                        .map_err(|e| Error::Cli(e.to_string()))?
-                    );
-                } else {
-                    println!("current={} policy={}", current, active_policy);
-                    if let Some(avail) = avail {
-                        println!("available={} ({})", avail.version, avail.release_url);
-                    } else if let Some(ref latest) = state.latest_release {
-                        if !state.allow_prerelease
-                            && latest.version.prerelease.is_some()
-                            && latest.version > current
-                        {
-                            println!("latest={} (prerelease ignored)", latest.version);
-                        } else {
-                            println!("latest={} (up to date)", latest.version);
-                        }
-                    } else {
-                        println!("latest=unknown");
-                    }
-                    if let Some(ref err) = state.last_error {
-                        println!("last_error={err}");
-                    }
+                    return;
                 }
-                return Ok(Exit::Ok);
-            }
-
-            let outcome = run_manual_check_with_prerelease(
-                &state_path,
-                active_policy,
-                prerelease_preference,
-            )?;
-            if install {
-                match outcome {
-                    UpdateCheckOutcome::UpToDate => {
-                        if json {
-                            println!(
-                                "{}",
-                                serde_json::json!({
-                                    "current_version": current.to_string(),
-                                    "status": "up_to_date",
-                                })
-                            );
-                        } else {
-                            println!("arkos {current} is already up to date");
-                        }
-                        return Ok(Exit::Ok);
-                    }
-                    UpdateCheckOutcome::UpdateAvailable(avail) => {
-                        let result = install_update(&avail.version, |phase| {
-                            if !json {
-                                match phase {
-                                    UpdateInstallPhase::Downloading => {
-                                        eprintln!("downloading arkos {}...", avail.version);
-                                    }
-                                    UpdateInstallPhase::Verifying => {
-                                        eprintln!("verifying SHA-256 checksum...");
-                                    }
-                                    UpdateInstallPhase::Installing => {
-                                        eprintln!("launching installer...");
-                                    }
-                                    UpdateInstallPhase::Error(_) | UpdateInstallPhase::Idle => {}
-                                }
-                            }
-                        });
-                        if let Err(error) = result {
-                            if let Err(save_err) =
-                                UpdateState::load(&state_path).and_then(|mut state| {
-                                    state.last_error = Some(error.to_string());
-                                    state.save(&state_path)
-                                })
-                            {
-                                eprintln!(
-                                    "arkos: warning: could not save update error state: {save_err}"
-                                );
-                            }
-                            return Err(error);
-                        }
-                        if json {
-                            println!(
-                                "{}",
-                                serde_json::json!({
-                                    "current_version": current.to_string(),
-                                    "installing": avail.version.to_string(),
-                                    "release_url": avail.release_url,
-                                })
-                            );
-                        } else {
-                            println!("started installer for arkos {}", avail.version);
-                        }
-                        return Ok(Exit::Ok);
-                    }
+                match phase {
+                    UpdateInstallPhase::Downloading => eprintln!("downloading arkos {version}..."),
+                    UpdateInstallPhase::Verifying => eprintln!("verifying SHA-256 checksum..."),
+                    UpdateInstallPhase::Installing => eprintln!("launching installer..."),
+                    UpdateInstallPhase::Error(_) | UpdateInstallPhase::Idle => {}
                 }
-            }
-
-            match outcome {
-                UpdateCheckOutcome::UpToDate => {
-                    if json {
-                        println!(
-                            "{}",
-                            serde_json::json!({
-                                "current_version": current.to_string(),
-                                "status": "up_to_date",
-                            })
-                        );
-                    } else {
-                        println!("arkos {current} is up to date");
-                    }
+            });
+            result.inspect_err(|error| {
+                if let Err(save_err) = UpdateState::update(&state_path, |state| {
+                    state.last_error = Some(error.to_string());
+                }) {
+                    eprintln!("arkos: warning: could not save update error state: {save_err}");
                 }
-                UpdateCheckOutcome::UpdateAvailable(avail) => {
-                    if json {
-                        println!(
-                            "{}",
-                            serde_json::json!({
-                                "current_version": current.to_string(),
-                                "status": "update_available",
-                                "available_update": avail,
-                            })
-                        );
-                    } else {
-                        println!(
-                            "update available: {} -> {} ({})",
-                            current, avail.version, avail.release_url
-                        );
-                    }
-                }
-            }
-            Ok(Exit::Ok)
+            })?;
+            output!(compact json, json!({
+                "current_version": current.to_string(), "installing": version.to_string(),
+                "release_url": release.release_url,
+            }), {
+                println!("started installer for arkos {version}");
+            });
         }
-        Command::Paths { .. } | Command::Probe | Command::Panel { .. } => unreachable!(),
+        UpdateCheckOutcome::UpdateAvailable(release) => output!(compact json, json!({
+            "current_version": current.to_string(), "status": "update_available",
+            "available_update": release,
+        }), {
+            println!("update available: {current} -> {} ({})", release.version, release.release_url);
+        }),
     }
+
+    Ok(())
 }
 
-/// An in-memory ledger standing in for a ledger file that does not exist yet.
-fn empty_ledger() -> Result<rusqlite::Connection> {
-    rusqlite::Connection::open_in_memory().map_err(map_db_err)
+fn empty_ledger() -> Result<Connection> {
+    Connection::open_in_memory().map_err(map_db_err)
 }
 
-/// Open the ledger read-only for a verb that needs a snapshot to exist.
-fn require_ledger(paths: &Paths, config: &Config) -> Result<rusqlite::Connection> {
-    db::open_read(&paths.db, config.busy_timeout_ms)?.ok_or_else(|| {
-        Error::Input(format!(
-            "no ledger at {}; run `arkos scan` first",
-            paths.db.display()
-        ))
-    })
-}
-
-fn list_snapshots(
-    conn: &rusqlite::Connection,
-    volume: Option<&str>,
-    limit: usize,
-) -> Result<Vec<SnapshotSummary>> {
-    let mut out = Vec::new();
-    let sql = match volume {
-        Some(_) => {
-            "SELECT id, volume, root, label, mode, state, started_at, files, dirs, bytes, denied
-             FROM arkos_snapshots WHERE volume = ?1 ORDER BY started_at DESC, id DESC LIMIT ?2"
-        }
-        None => {
-            "SELECT id, volume, root, label, mode, state, started_at, files, dirs, bytes, denied
-             FROM arkos_snapshots ORDER BY started_at DESC, id DESC LIMIT ?1"
-        }
-    };
-    let mut stmt = conn.prepare(sql).map_err(map_db_err)?;
-    let map_row = |r: &rusqlite::Row<'_>| {
-        Ok(SnapshotSummary {
-            id: r.get(0)?,
-            volume: r.get(1)?,
-            root: r.get(2)?,
-            label: r.get(3)?,
-            mode: r.get(4)?,
-            state: r.get(5)?,
-            started_at: r.get(6)?,
-            files: r.get(7)?,
-            dirs: r.get(8)?,
-            bytes: r.get(9)?,
-            denied: r.get(10)?,
-        })
-    };
-    let rows = match volume {
-        Some(v) => stmt.query_map(params![v, limit as i64], map_row),
-        None => stmt.query_map(params![limit as i64], map_row),
+fn print_growth(growth: Option<&(i64, usize, alerts::GrowthAlert)>) {
+    if let Some((a, count, top)) = growth {
+        println!(
+            "growth: {count} folder(s) grew past the alert thresholds since #{a}, largest {} at {} (arkos alerts)",
+            format_delta(top.delta_bytes), top.path
+        );
     }
-    .map_err(map_db_err)?;
-    for r in rows {
-        out.push(r.map_err(map_db_err)?);
-    }
-    Ok(out)
-}
-
-/// One line for `scan`'s text output when the new snapshot shows growth alerts against the one
-/// before it. Any error leaves the line out: the scan itself has already succeeded.
-fn growth_note(
-    conn: &rusqlite::Connection,
-    config: &Config,
-    volume: &str,
-    root: &str,
-) -> Option<String> {
-    let (a, count, top) = growth_summary(conn, config, volume, root)?;
-    Some(format!(
-        "growth: {count} folder(s) grew past the alert thresholds since #{a}, largest {} at {} (arkos alerts)",
-        format_delta(top.delta_bytes),
-        top.path
-    ))
-}
-
-/// The earlier snapshot, the number of alerts and the largest alert for the newest pair.
-fn growth_summary(
-    conn: &rusqlite::Connection,
-    config: &Config,
-    volume: &str,
-    root: &str,
-) -> Option<(i64, usize, alerts::GrowthAlert)> {
-    let (a, b) = alerts::latest_pair(conn, Some(volume), Some(root)).ok()??;
-    let report = alerts::growth_alerts(
-        conn,
-        a,
-        b,
-        alerts::AlertOptions {
-            min_bytes: config.alert_min_bytes,
-            min_percent: config.alert_min_percent,
-            limit: 1,
-        },
-    )
-    .ok()?;
-    let count = report.alerts.len() + report.more;
-    let top = report.alerts.into_iter().next()?;
-    Some((a, count, top))
 }
 
 fn check_keep(keep: u32) -> Result<u32> {
-    if (1..=12).contains(&keep) {
-        Ok(keep)
-    } else {
-        Err(Error::Cli("--keep must be between 1 and 12".into()))
-    }
+    (1..=12)
+        .contains(&keep)
+        .then_some(keep)
+        .ok_or_else(|| Error::Cli("--keep must be between 1 and 12".into()))
 }
 
 fn schedule_command(
@@ -1214,44 +805,41 @@ fn schedule_command(
     paths: &Paths,
     config: &Config,
     logger: &Logger,
-    harden: bool,
-) -> Result<Exit> {
-    use schedule::{Outcome, Plan, RunRecord, State};
+    open: impl FnOnce() -> Result<Connection>,
+) -> Result<()> {
+    let home = &paths.home;
+    let task = schedule::TASK_NAME;
+    let schedule_log = |line: &str| logger.event("schedule", line);
     match action {
-        ScheduleAction::Install {
-            volume,
-            path,
-            every,
-            day,
-            at,
-            keep,
-        } => {
-            let volume = volume_key(&volume)?;
+        ScheduleAction::Install(args) => {
+            let at = schedule::parse_time(&args.at)?;
+            let keep = check_keep(args.keep.unwrap_or(config.snapshots_keep))?;
+            let target = crate::volumes::resolve_target(&args.volume, args.path.as_deref())?;
             let plan = Plan {
-                volume,
-                path: path.map(|p| p.to_string_lossy().into_owned()),
-                every,
-                day,
-                at: schedule::parse_time(&at)?,
-                keep: check_keep(keep.unwrap_or(config.snapshots_keep))?,
-                home: paths.home.clone(),
-                exe: std::env::current_exe().map_err(|source| Error::Io {
-                    context: "find the arkos executable",
-                    source,
-                })?,
+                volume: target.volume,
+                path: args
+                    .path
+                    .as_ref()
+                    .map(|_| target.root.to_string_lossy().into_owned()),
+                every: args.every,
+                day: args.day,
+                at,
+                keep,
+                home: home.clone(),
+                exe: std::env::current_exe().map_err(Error::io("find the arkos executable"))?,
             };
-            schedule::install(&plan)?;
-            let mut state = State::load(&paths.home);
-            state.plan = Some(plan.clone());
-            state.save(&paths.home)?;
-            logger.event("schedule", &format!("installed {}", schedule::TASK_NAME));
+            State::try_update(home, |state| {
+                schedule::install(&plan)?;
+                state.plan = Some(plan.clone());
+                Ok(())
+            })?;
+            schedule_log(&format!("installed {task}"));
             let when = match plan.every {
                 schedule::Every::Daily => format!("daily after {}", plan.at),
                 schedule::Every::Weekly => format!("weekly on {:?} after {}", plan.day, plan.at),
             };
             println!(
-                "installed task {} : {when}, once the machine has been idle {} minutes, on AC power",
-                schedule::TASK_NAME,
+                "installed task {task} : {when}, once the machine has been idle {} minutes, on AC power",
                 schedule::IDLE_MINUTES
             );
             println!(
@@ -1259,197 +847,173 @@ fn schedule_command(
                 plan.path.as_deref().unwrap_or(&plan.volume),
                 plan.keep
             );
-            Ok(Exit::Ok)
         }
         ScheduleAction::Remove => {
-            let removed = schedule::remove()?;
-            let mut state = State::load(&paths.home);
-            let had_plan = state.plan.take().is_some();
-            state.save(&paths.home)?;
+            let (removed, had_plan) = State::try_update(home, |state| {
+                let removed = schedule::remove()?;
+                let had_plan = state.plan.take().is_some();
+                Ok((removed, had_plan))
+            })?;
             if removed {
-                logger.event("schedule", &format!("removed {}", schedule::TASK_NAME));
-                println!("removed task {}; its snapshots stay", schedule::TASK_NAME);
+                schedule_log(&format!("removed {task}"));
+                println!("removed task {task}; its snapshots stay");
             } else if had_plan {
                 println!("no task was registered; cleared the saved plan");
             } else {
                 println!("no scheduled snapshot is installed");
             }
-            Ok(Exit::Ok)
         }
-        ScheduleAction::Status { json } => {
-            let state = State::load(&paths.home);
+        ScheduleAction::Status(ScheduleStatusArgs { json }) => {
+            let State { plan, last_run } = State::load(home)?;
             let registered = schedule::task_exists()?;
-            if json {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "task": schedule::TASK_NAME,
-                        "registered": registered,
-                        "plan": state.plan,
-                        "last_run": state.last_run,
-                    })
-                );
-                return Ok(Exit::Ok);
-            }
-            match registered {
-                Some(true) => println!("task {} is registered", schedule::TASK_NAME),
-                Some(false) => println!("task {} is not registered", schedule::TASK_NAME),
-                None => println!("no Task Scheduler on this system"),
-            }
-            match &state.plan {
-                Some(plan) => println!(
-                    "plan: {} {:?} at {}{}, keep {}",
-                    plan.path.as_deref().unwrap_or(&plan.volume),
-                    plan.every,
-                    plan.at,
-                    if plan.every == schedule::Every::Weekly {
-                        format!(" on {:?}", plan.day)
-                    } else {
-                        String::new()
-                    },
-                    plan.keep
-                ),
-                None => println!("plan: none"),
-            }
-            match &state.last_run {
-                Some(run) => println!(
-                    "last run: {:?} at {}{}{}{}",
-                    run.outcome,
-                    run.at,
-                    run.reason
-                        .as_deref()
-                        .map(|r| format!(" ({r})"))
-                        .unwrap_or_default(),
-                    run.snapshot
-                        .map(|id| format!(", snapshot #{id}"))
-                        .unwrap_or_default(),
-                    run.alerts
-                        .filter(|n| *n > 0)
-                        .map(|n| format!(", {n} growth alert(s)"))
-                        .unwrap_or_default()
-                ),
-                None => println!("last run: never"),
-            }
-            Ok(Exit::Ok)
-        }
-        ScheduleAction::Run {
-            volume,
-            path,
-            keep,
-            home: _,
-        } => {
-            let keep = check_keep(keep.unwrap_or(config.snapshots_keep))?;
-            let record = |outcome, reason: Option<String>| RunRecord {
-                at: crate::fmt::unix_now(),
-                outcome,
-                reason,
-                snapshot: None,
-                alerts: None,
-                pruned: None,
-            };
-            let save = |run: RunRecord| {
-                let mut state = State::load(&paths.home);
-                state.last_run = Some(run);
-                state.save(&paths.home)
-            };
-
-            let (power, screen) = schedule::probe();
-            if let Some(reason) = schedule::quiet_reason(power, screen) {
-                logger.event("schedule", &format!("skipped: {reason}"));
-                save(record(Outcome::Skipped, Some(reason.to_owned())))?;
-                println!("skipped: {reason}");
-                return Ok(Exit::Ok);
-            }
-            let background = schedule::enter_background_mode();
-            logger.event(
-                "schedule",
-                &format!(
-                    "scan start, background mode {}",
-                    if background { "on" } else { "off" }
-                ),
-            );
-
-            // Stop the scan if the machine goes on battery or a fullscreen game starts. The
-            // process exits; its `running` row is marked abandoned on the next open.
-            let done = std::sync::Arc::new(std::sync::Mutex::new(false));
-            let watch_done = done.clone();
-            let watch_home = paths.home.clone();
-            let watch_logs = paths.logs.clone();
-            std::thread::spawn(move || loop {
-                std::thread::sleep(std::time::Duration::from_secs(schedule::WATCH_SECONDS));
-                let (power, screen) = schedule::probe();
-                let Some(reason) = schedule::quiet_reason(power, screen) else {
-                    continue;
-                };
-                let finished = watch_done.lock().unwrap_or_else(|e| e.into_inner());
-                if *finished {
-                    return;
+            output!(compact json, json!({
+                "task": task, "registered": registered, "plan": plan, "last_run": last_run,
+            }), {
+                match registered {
+                    Some(true) => println!("task {task} is registered"),
+                    Some(false) => println!("task {task} is not registered"),
+                    None => println!("no Task Scheduler on this system"),
                 }
-                Logger::new(&watch_logs).event("schedule", &format!("stopped: {reason}"));
-                let mut state = State::load(&watch_home);
-                state.last_run = Some(RunRecord {
-                    at: crate::fmt::unix_now(),
-                    outcome: Outcome::Stopped,
-                    reason: Some(reason.to_owned()),
-                    snapshot: None,
-                    alerts: None,
-                    pruned: None,
-                });
-                let _ = state.save(&watch_home);
-                eprintln!("stopped: {reason}");
-                std::process::exit(Exit::Busy.code());
+                if let Some(Plan { path, volume, every, day, at, keep, .. }) = plan {
+                    let scope = path.as_deref().unwrap_or(&volume);
+                    let day = if every == schedule::Every::Weekly { format!(" on {day:?}") } else { String::new() };
+                    println!("plan: {scope} {every:?} at {at}{day}, keep {keep}");
+                } else {
+                    println!("plan: none");
+                }
+                if let Some(RunRecord { at, outcome, reason, snapshot, alerts, .. }) = last_run {
+                    let reason = reason.map(|r| format!(" ({r})")).unwrap_or_default();
+                    let snapshot = snapshot.map(|id| format!(", snapshot #{id}")).unwrap_or_default();
+                    let alerts = alerts.filter(|n| *n > 0).map(|n| format!(", {n} growth alert(s)")).unwrap_or_default();
+                    println!("last run: {outcome:?} at {at}{reason}{snapshot}{alerts}");
+                } else {
+                    println!("last run: never");
+                }
             });
-
-            let mut conn =
-                db::open_and_migrate_with(&paths.db, &paths.locks, config.busy_timeout_ms, harden)?;
-            let scan = run_scan_with_progress(
-                &mut conn,
-                paths,
-                config,
-                logger,
-                &volume,
-                path.as_deref(),
-                Some("scheduled"),
-                ScanMode::Walk,
-                &[],
-                &mut Reporter::off(),
-            );
-            *done.lock().unwrap_or_else(|e| e.into_inner()) = true;
-            let report = match scan {
-                Ok(report) => report,
-                Err(err) => {
-                    logger.event("schedule", &format!("failed: {err}"));
-                    save(record(Outcome::Failed, Some(err.to_string())))?;
-                    return Err(err);
-                }
-            };
-            let alerts = growth_summary(&conn, config, &report.volume, &report.root);
-            if let Some((a, count, top)) = &alerts {
-                logger.event(
-                    "schedule",
-                    &format!(
-                        "growth: {count} folder(s) since #{a}, largest {} at {}",
-                        format_delta(top.delta_bytes),
-                        top.path
-                    ),
-                );
-            }
-            let pruned = db::retention::prune_completed(&conn, Some(&report.volume), keep)?;
-            let mut run = record(Outcome::Scanned, None);
-            run.snapshot = Some(report.snapshot_id);
-            run.alerts = Some(alerts.as_ref().map_or(0, |(_, count, _)| *count));
-            run.pruned = Some(pruned);
-            save(run)?;
-            println!(
-                "snapshot={} files={} size={} pruned={pruned}",
-                report.snapshot_id,
-                report.files,
-                format_size(report.bytes.min(i64::MAX as u64) as i64)
-            );
-            if let Some(line) = growth_note(&conn, config, &report.volume, &report.root) {
-                println!("{line}");
-            }
-            Ok(Exit::Ok)
         }
+        ScheduleAction::Run(args) => {
+            let keep = check_keep(args.keep.unwrap_or(config.snapshots_keep))?;
+            if let Some(reason) = quiet_reason() {
+                schedule_log(&format!("skipped: {reason}"));
+                record_run(home, Outcome::Skipped, reason.to_owned())?;
+                println!("skipped: {reason}");
+                return Ok(());
+            }
+            let background = if schedule::enter_background_mode() {
+                "on"
+            } else {
+                "off"
+            };
+            schedule_log(&format!("scan start, background mode {background}"));
+
+            let attempt = (|| {
+                let mut watch = QuietWatch::start(paths);
+                let mut conn = open()?;
+                let (report, alerts, pruned) = run_scheduled_scan(
+                    &mut conn,
+                    paths,
+                    config,
+                    logger,
+                    &args.volume,
+                    args.path.as_deref(),
+                    keep,
+                    || watch.disarm(),
+                )?;
+                Ok((conn, report, alerts, pruned))
+            })();
+            let (conn, report, alerts, pruned) = attempt.or_else(|err: Error| {
+                schedule_log(&format!("failed: {err}"));
+                record_run(home, Outcome::Failed, err.to_string())?;
+                Err(err)
+            })?;
+            save_run(
+                home,
+                RunRecord {
+                    at: unix_now(),
+                    outcome: Outcome::Scanned,
+                    reason: None,
+                    snapshot: Some(report.snapshot_id),
+                    alerts: Some(alerts),
+                    pruned: Some(pruned),
+                },
+            )?;
+            let size = format_size(report.bytes.min(i64::MAX as u64) as i64);
+            println!(
+                "snapshot={} files={} size={size} pruned={pruned}",
+                report.snapshot_id, report.files
+            );
+            print_growth(growth_summary(&conn, config, &report.volume, &report.root).as_ref());
+        }
+    }
+    Ok(())
+}
+
+fn quiet_reason() -> Option<&'static str> {
+    let (power, screen) = schedule::probe();
+    schedule::quiet_reason(power, screen)
+}
+
+fn record_run(home: &Path, outcome: Outcome, reason: String) -> Result<()> {
+    save_run(
+        home,
+        RunRecord {
+            at: unix_now(),
+            outcome,
+            reason: Some(reason),
+            snapshot: None,
+            alerts: None,
+            pruned: None,
+        },
+    )
+}
+
+fn save_run(home: &Path, run: RunRecord) -> Result<()> {
+    State::update(home, |state| state.last_run = Some(run))
+}
+
+struct QuietWatch {
+    done: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl QuietWatch {
+    fn start(paths: &Paths) -> Self {
+        let done = Arc::new(AtomicBool::new(false));
+        let watch_done = Arc::clone(&done);
+        let (home, logs) = (paths.home.clone(), paths.logs.clone());
+        let watcher = thread::spawn(move || {
+            while !watch_done.load(Ordering::Acquire) {
+                thread::park_timeout(Duration::from_secs(schedule::WATCH_SECONDS));
+                if watch_done.load(Ordering::Acquire) {
+                    break;
+                }
+                if let Some(reason) =
+                    quiet_reason().filter(|_| !watch_done.swap(true, Ordering::AcqRel))
+                {
+                    Logger::new(&logs).event("schedule", &format!("stopped: {reason}"));
+                    let _ = record_run(&home, Outcome::Stopped, reason.to_owned());
+                    let _ = writeln!(io::stderr(), "stopped: {reason}");
+                    std::process::exit(Exit::Busy.code());
+                }
+            }
+        });
+        Self {
+            done,
+            thread: Some(watcher),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.done.store(true, Ordering::Release);
+        if let Some(watcher) = self.thread.take() {
+            watcher.thread().unpark();
+            let _ = watcher.join();
+        }
+    }
+}
+
+impl Drop for QuietWatch {
+    fn drop(&mut self) {
+        self.disarm();
     }
 }

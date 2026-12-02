@@ -1,15 +1,14 @@
 mod support;
 
-use arkos::db;
 use arkos::exit::{Error, Exit};
 use arkos::export::{export_csv_file, write_csv, ExportOptions};
 use arkos::fmt::join_display;
 use arkos::search::{search_snapshot, SearchOptions};
 use arkos::stats::query_stats;
 use arkos::top::{query_top, query_top_filtered, TopBy};
-use rusqlite::params;
+use rusqlite::{params, Connection};
 use std::fs;
-use support::Env;
+use support::{exits, Env};
 
 const SNAPSHOT: i64 = 1;
 const DAY: i64 = 86_400;
@@ -20,9 +19,9 @@ fn fixture() -> Env {
     let env = Env::new("new-features");
     let reports = join_display("Root", "Reports");
     let other = join_display("Root", "Reports!");
-    env.conn
-        .execute_batch(
-            "INSERT INTO arkos_snapshots(id, volume, root, mode, elevated, state, started_at)
+    support::batch(
+        &env.conn,
+        "INSERT INTO arkos_snapshots(id, volume, root, mode, elevated, state, started_at)
              VALUES (1, 'VOL', 'Root', 'walk', 0, 'complete', 0),
                     (2, 'VOL', 'Root', 'walk', 0, 'running', 0),
                     (3, 'VOL', 'Root', 'walk', 0, 'failed', 0),
@@ -30,23 +29,20 @@ fn fixture() -> Env {
                     (5, 'VOL', 'Empty', 'walk', 0, 'complete', 0);
              INSERT INTO arkos_dirs(id, snapshot_id, path, name, depth, bytes, files)
              VALUES (1, 1, 'Root', 'Root', 0, 460, 7);",
-        )
-        .unwrap();
-    env.conn
-        .execute(
-            "UPDATE arkos_snapshots SET started_at = ?1, finished_at = ?2, files = 7,
+    );
+    support::exec(
+        &env.conn,
+        "UPDATE arkos_snapshots SET started_at = ?1, finished_at = ?2, files = 7,
                  dirs = 3, bytes = 460 WHERE id = 1",
-            params![FINISHED - DAY, FINISHED],
-        )
-        .unwrap();
-    env.conn
-        .execute(
-            "INSERT INTO arkos_dirs(id, snapshot_id, parent_id, path, name, depth, mtime, bytes, files)
+        params![FINISHED - DAY, FINISHED],
+    );
+    support::exec(
+        &env.conn,
+        "INSERT INTO arkos_dirs(id, snapshot_id, parent_id, path, name, depth, mtime, bytes, files)
              VALUES (2, 1, 1, ?1, 'Reports', 1, ?3, 260, 4),
                     (3, 1, 1, ?2, 'Reports!', 1, ?3, 200, 3)",
-            params![reports, other, FINISHED],
-        )
-        .unwrap();
+        params![reports, other, FINISHED],
+    );
     for (dir, name, bytes, mtime, ext) in [
         (2, CSV_NAME, 50, FINISHED, Some("txt")),
         (2, "Report1.TXT", 80, FINISHED - 7 * DAY, Some("txt")),
@@ -62,15 +58,20 @@ fn fixture() -> Env {
         (2, "README", 30, FINISHED - 365 * DAY - 1, None),
         (3, "Résumé.BIN", 10, FINISHED + 1, Some("bin")),
     ] {
-        env.conn
-            .execute(
-                "INSERT INTO arkos_files(snapshot_id, dir_id, name, size, mtime, ext)
+        support::exec(
+            &env.conn,
+            "INSERT INTO arkos_files(snapshot_id, dir_id, name, size, mtime, ext)
                  VALUES (1, ?1, ?2, ?3, ?4, ?5)",
-                params![dir, name, bytes, mtime, ext],
-            )
-            .unwrap();
+            params![dir, name, bytes, mtime, ext],
+        );
     }
     env
+}
+
+fn csv(conn: &Connection, opts: &ExportOptions, count: u64) -> String {
+    let mut out = Vec::new();
+    assert_eq!(write_csv(conn, SNAPSHOT, opts, &mut out).unwrap(), count);
+    String::from_utf8(out).unwrap()
 }
 
 fn export_options() -> ExportOptions {
@@ -96,14 +97,12 @@ fn search_options(pattern: &str) -> SearchOptions {
 #[test]
 fn csv_escapes_fields_and_writes_crlf_records() {
     let env = fixture();
-    let conn = db::open_read(&env.paths.db, 1000).unwrap().unwrap();
+    let conn = env.reader();
     let opts = ExportOptions {
         ext: Some(".TXT".into()),
         min_size: 49,
         ..export_options()
     };
-    let mut out = Vec::new();
-    assert_eq!(write_csv(&conn, SNAPSHOT, &opts, &mut out).unwrap(), 3);
     let reports = join_display("Root", "Reports");
     let other = join_display("Root", "Reports!");
     let path1 = join_display(&reports, "Report1.TXT");
@@ -112,7 +111,7 @@ fn csv_escapes_fields_and_writes_crlf_records() {
     let first_time = FINISHED - 7 * DAY;
     let second_time = FINISHED - 30 * DAY;
     assert_eq!(
-        String::from_utf8(out).unwrap(),
+        csv(&conn, &opts, 3),
         format!("path,size,mtime,ext\r\n{path1},80,{first_time},txt\r\n{path2},80,{second_time},txt\r\n\"{quoted}\",50,{FINISHED},txt\r\n")
     );
 }
@@ -120,27 +119,23 @@ fn csv_escapes_fields_and_writes_crlf_records() {
 #[test]
 fn csv_filters_rows_and_includes_headers_for_empty_results() {
     let env = fixture();
-    let conn = db::open_read(&env.paths.db, 1000).unwrap().unwrap();
+    let conn = env.reader();
     let mut opts = ExportOptions {
         dirs: true,
         min_size: 250,
         limit: Some(2),
         ..export_options()
     };
-    let mut out = Vec::new();
-    assert_eq!(write_csv(&conn, SNAPSHOT, &opts, &mut out).unwrap(), 2);
     let reports = join_display("Root", "Reports");
     assert_eq!(
-        String::from_utf8(out).unwrap(),
+        csv(&conn, &opts, 2),
         format!(
             "path,bytes,files,depth,mtime\r\nRoot,460,7,0,\r\n{reports},260,4,1,{FINISHED}\r\n"
         )
     );
 
     opts.limit = Some(0);
-    let mut out = Vec::new();
-    assert_eq!(write_csv(&conn, SNAPSHOT, &opts, &mut out).unwrap(), 0);
-    assert_eq!(out, b"path,bytes,files,depth,mtime\r\n");
+    assert_eq!(csv(&conn, &opts, 0), "path,bytes,files,depth,mtime\r\n");
 
     let mut opts = ExportOptions {
         ext: Some(".TAR.GZ".into()),
@@ -148,11 +143,7 @@ fn csv_filters_rows_and_includes_headers_for_empty_results() {
         limit: Some(1),
         ..export_options()
     };
-    let mut out = Vec::new();
-    assert_eq!(write_csv(&conn, SNAPSHOT, &opts, &mut out).unwrap(), 1);
-    assert!(String::from_utf8(out)
-        .unwrap()
-        .contains("Backup.tar.gz,110,"));
+    assert!(csv(&conn, &opts, 1).contains("Backup.tar.gz,110,"));
     opts.min_size = 105;
     opts.limit = None;
     assert_eq!(write_csv(&conn, SNAPSHOT, &opts, Vec::new()).unwrap(), 1);
@@ -162,10 +153,8 @@ fn csv_filters_rows_and_includes_headers_for_empty_results() {
     for ext in ["(NONE)", ""] {
         opts.ext = Some(ext.into());
         opts.min_size = 0;
-        let mut out = Vec::new();
-        assert_eq!(write_csv(&conn, SNAPSHOT, &opts, &mut out).unwrap(), 1);
         assert_eq!(
-            String::from_utf8(out).unwrap(),
+            csv(&conn, &opts, 1),
             format!("path,size,mtime,ext\r\n{readme},30,{mtime},\r\n")
         );
     }
@@ -174,27 +163,25 @@ fn csv_filters_rows_and_includes_headers_for_empty_results() {
 #[test]
 fn csv_file_refuses_existing_paths() {
     let env = fixture();
-    let conn = db::open_read(&env.paths.db, 1000).unwrap().unwrap();
+    let conn = env.reader();
     let output = env.root.join("snapshot.csv");
     let opts = export_options();
     assert_eq!(export_csv_file(&conn, SNAPSHOT, &opts, &output).unwrap(), 7);
     let original = fs::read(&output).unwrap();
     assert!(original.starts_with(b"path,size,mtime,ext\r\n"));
-    assert!(matches!(
-        export_csv_file(&conn, SNAPSHOT, &opts, &output),
-        Err(Error::Refused(_))
-    ));
-    assert!(matches!(
-        export_csv_file(&conn, SNAPSHOT, &opts, &env.paths.db),
-        Err(Error::Refused(_))
-    ));
+    for path in [&output, &env.paths.db] {
+        assert!(matches!(
+            export_csv_file(&conn, SNAPSHOT, &opts, path),
+            Err(Error::Refused(_))
+        ));
+    }
     assert_eq!(fs::read(output).unwrap(), original);
 }
 
 #[test]
 fn csv_and_search_reject_extension_filters_for_directories() {
     let env = fixture();
-    let conn = db::open_read(&env.paths.db, 1000).unwrap().unwrap();
+    let conn = env.reader();
     let export = ExportOptions {
         dirs: true,
         ext: Some("txt".into()),
@@ -202,18 +189,11 @@ fn csv_and_search_reject_extension_filters_for_directories() {
     };
     let output = env.root.join("invalid.csv");
     let mut out = Vec::new();
-    assert_eq!(
-        write_csv(&conn, SNAPSHOT, &export, &mut out)
-            .unwrap_err()
-            .exit(),
-        Exit::Cli
-    );
+    exits(write_csv(&conn, SNAPSHOT, &export, &mut out), Exit::Cli);
     assert!(out.is_empty());
-    assert_eq!(
-        export_csv_file(&conn, SNAPSHOT, &export, &output)
-            .unwrap_err()
-            .exit(),
-        Exit::Cli
+    exits(
+        export_csv_file(&conn, SNAPSHOT, &export, &output),
+        Exit::Cli,
     );
     assert!(!output.exists());
 
@@ -222,12 +202,7 @@ fn csv_and_search_reject_extension_filters_for_directories() {
         ext: Some("txt".into()),
         ..search_options("reports")
     };
-    assert_eq!(
-        search_snapshot(&conn, SNAPSHOT, &search)
-            .unwrap_err()
-            .exit(),
-        Exit::Cli
-    );
+    exits(search_snapshot(&conn, SNAPSHOT, &search), Exit::Cli);
 }
 
 #[cfg(unix)]
@@ -247,12 +222,14 @@ fn treemap_refuses_a_dangling_output_symlink() {
 #[test]
 fn queries_require_a_complete_snapshot() {
     let env = fixture();
-    let conn = db::open_read(&env.paths.db, 1000).unwrap().unwrap();
+    let conn = env.reader();
     let output = env.root.join("invalid.csv");
     for id in [2, 3, 4, 999] {
         let mut out = Vec::new();
-        let error = write_csv(&conn, id, &export_options(), &mut out).unwrap_err();
-        assert_eq!(error.exit(), Exit::Input);
+        exits(
+            write_csv(&conn, id, &export_options(), &mut out),
+            Exit::Input,
+        );
         assert_eq!(Exit::Input.code(), 3);
         assert!(out.is_empty());
         assert!(matches!(
@@ -275,7 +252,7 @@ fn queries_require_a_complete_snapshot() {
 #[test]
 fn search_matches_names_and_full_paths_and_sorts_before_limiting() {
     let env = fixture();
-    let conn = db::open_read(&env.paths.db, 1000).unwrap().unwrap();
+    let conn = env.reader();
     let reports = join_display("Root", "Reports");
     let other = join_display("Root", "Reports!");
     let mut opts = search_options("rEPORT?.tXt");
@@ -287,10 +264,11 @@ fn search_matches_names_and_full_paths_and_sorts_before_limiting() {
             join_display(&reports, "Report1.TXT"),
         ]
     );
-    assert_eq!(hits[0].bytes, 80);
-    assert_eq!(hits[0].files, None);
-    assert_eq!(hits[0].ext.as_deref(), Some("txt"));
-    assert_eq!(hits[0].mtime, Some(FINISHED - 30 * DAY));
+    let hit = &hits[0];
+    assert_eq!(
+        (hit.bytes, hit.files, hit.ext.as_deref(), hit.mtime),
+        (80, None, Some("txt"), Some(FINISHED - 30 * DAY))
+    );
     opts.limit = 1;
     assert_eq!(search_snapshot(&conn, SNAPSHOT, &opts).unwrap(), hits[..1]);
     opts.limit = 0;
@@ -314,14 +292,15 @@ fn search_matches_names_and_full_paths_and_sorts_before_limiting() {
 #[test]
 fn search_filters_sizes_extensions_and_directories() {
     let env = fixture();
-    let conn = db::open_read(&env.paths.db, 1000).unwrap().unwrap();
+    let conn = env.reader();
+    let search = |opts| search_snapshot(&conn, SNAPSHOT, &opts).unwrap();
     let mut opts = SearchOptions {
         min_size: 80,
         max_size: Some(100),
         ext: Some(".TAR.GZ".into()),
         ..search_options("*")
     };
-    let hits = search_snapshot(&conn, SNAPSHOT, &opts).unwrap();
+    let hits = search(opts.clone());
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].bytes, 100);
     assert_eq!(hits[0].ext.as_deref(), Some("tar.gz"));
@@ -329,7 +308,7 @@ fn search_filters_sizes_extensions_and_directories() {
     opts.min_size = 30;
     opts.max_size = Some(30);
     opts.ext = Some("(none)".into());
-    let hits = search_snapshot(&conn, SNAPSHOT, &opts).unwrap();
+    let hits = search(opts.clone());
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].ext, None);
 
@@ -339,13 +318,14 @@ fn search_filters_sizes_extensions_and_directories() {
         max_size: Some(260),
         ..search_options("rEPORT*")
     };
-    let hits = search_snapshot(&conn, SNAPSHOT, &opts).unwrap();
+    let hits = search(opts.clone());
     assert_eq!(hits.len(), 2);
     assert_eq!(hits[0].path, join_display("Root", "Reports"));
-    assert_eq!(hits[0].bytes, 260);
-    assert_eq!(hits[0].files, Some(4));
-    assert_eq!(hits[0].mtime, Some(FINISHED));
-    assert_eq!(hits[0].ext, None);
+    let dir = &hits[0];
+    assert_eq!(
+        (dir.bytes, dir.files, dir.mtime, &dir.ext),
+        (260, Some(4), Some(FINISHED), &None)
+    );
     assert_eq!(hits[1].files, Some(3));
 
     for (min_size, max_size) in [(-1, None), (10, Some(9)), (0, Some(-1))] {
@@ -364,7 +344,7 @@ fn search_filters_sizes_extensions_and_directories() {
 #[test]
 fn stats_rank_extensions_and_bucket_ages_at_snapshot_finish() {
     let env = fixture();
-    let conn = db::open_read(&env.paths.db, 1000).unwrap().unwrap();
+    let conn = env.reader();
     let stats = query_stats(&conn, SNAPSHOT, 1).unwrap();
     assert_eq!(stats.snapshot_id, SNAPSHOT);
     assert_eq!(
@@ -383,8 +363,9 @@ fn stats_rank_extensions_and_bucket_ages_at_snapshot_finish() {
             .collect::<Vec<_>>(),
         [("tar.gz", 2, 210), ("(none)", 1, 30)]
     );
-    assert!((stats.extensions[0].share_pct - 210.0 / 460.0 * 100.0).abs() < 1e-10);
-    assert!((stats.extensions[1].share_pct - 30.0 / 460.0 * 100.0).abs() < 1e-10);
+    for (group, bytes) in stats.extensions.iter().zip([210.0, 30.0]) {
+        assert!((group.share_pct - bytes / 460.0 * 100.0).abs() < 1e-10);
+    }
     assert_eq!(
         stats
             .age_buckets
@@ -417,7 +398,7 @@ fn stats_rank_extensions_and_bucket_ages_at_snapshot_finish() {
 #[test]
 fn stats_handle_empty_and_zero_byte_snapshots_and_fall_back_to_start() {
     let env = fixture();
-    let conn = db::open_read(&env.paths.db, 1000).unwrap().unwrap();
+    let conn = env.reader();
     let empty = query_stats(&conn, 5, 10).unwrap();
     assert_eq!(
         (empty.total_files, empty.total_dirs, empty.total_bytes),
@@ -430,11 +411,9 @@ fn stats_handle_empty_and_zero_byte_snapshots_and_fall_back_to_start() {
         .iter()
         .all(|b| b.files == 0 && b.bytes == 0));
 
-    env.conn.execute_batch(
-        "UPDATE arkos_snapshots SET files = 1, dirs = 1, started_at = 100 WHERE id = 5;
+    support::batch(&env.conn, "UPDATE arkos_snapshots SET files = 1, dirs = 1, started_at = 100 WHERE id = 5;
          INSERT INTO arkos_dirs(id, snapshot_id, path, name, depth, files) VALUES (5, 5, 'Empty', 'Empty', 0, 1);
-         INSERT INTO arkos_files(snapshot_id, dir_id, name, size, mtime) VALUES (5, 5, 'zero', 0, 101);",
-    ).unwrap();
+         INSERT INTO arkos_files(snapshot_id, dir_id, name, size, mtime) VALUES (5, 5, 'zero', 0, 101);");
     let started = query_stats(&conn, 5, 10).unwrap();
     assert_eq!(started.extensions.len(), 1);
     assert_eq!(started.extensions[0].share_pct, 0.0);
@@ -448,7 +427,7 @@ fn stats_handle_empty_and_zero_byte_snapshots_and_fall_back_to_start() {
 #[test]
 fn top_filtered_preserves_sorting_and_supports_extensionless_files() {
     let env = fixture();
-    let conn = db::open_read(&env.paths.db, 1000).unwrap().unwrap();
+    let conn = env.reader();
     let unfiltered = query_top(&conn, SNAPSHOT, false, TopBy::Size, 3).unwrap();
     let same = query_top_filtered(&conn, SNAPSHOT, false, TopBy::Size, None, 3).unwrap();
     assert_eq!(
@@ -456,16 +435,17 @@ fn top_filtered_preserves_sorting_and_supports_extensionless_files() {
         serde_json::to_value(same).unwrap()
     );
 
-    let hits = query_top_filtered(&conn, SNAPSHOT, false, TopBy::Size, Some(".TAR.GZ"), 1).unwrap();
+    let top =
+        |by, ext, limit| query_top_filtered(&conn, SNAPSHOT, false, by, Some(ext), limit).unwrap();
+    let hits = top(TopBy::Size, ".TAR.GZ", 1);
     assert_eq!(hits.len(), 1);
     assert!(hits[0].path.ends_with("Backup.tar.gz"));
     assert_eq!(hits[0].bytes, 110);
-    let hits = query_top_filtered(&conn, SNAPSHOT, false, TopBy::Mtime, Some("txt"), 2).unwrap();
+    let hits = top(TopBy::Mtime, "txt", 2);
     assert_eq!(hits.len(), 2);
     assert!(hits[0].path.ends_with("Report2.txt"));
     assert!(hits[1].path.ends_with("Report1.TXT"));
-    let hits =
-        query_top_filtered(&conn, SNAPSHOT, false, TopBy::Count, Some("(none)"), 10).unwrap();
+    let hits = top(TopBy::Count, "(none)", 10);
     assert_eq!(hits.len(), 1);
     assert!(hits[0].path.ends_with("README"));
     assert_eq!(hits[0].ext, None);

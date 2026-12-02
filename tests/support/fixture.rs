@@ -58,49 +58,37 @@ pub fn generate(root: &Path, spec: &Spec) -> std::io::Result<Manifest> {
     let max_depth = spec.depth.max(1);
 
     // Directory 0 is the root itself; later directories pick an earlier parent that is not too deep.
-    let mut dir_rel: Vec<String> = vec![String::new()];
-    let mut dir_depth: Vec<usize> = vec![0];
-    let mut dir_total = 1usize;
-    while dir_rel.len() < spec.dirs.max(1) {
-        let mut parent = rng.below(dir_rel.len());
-        let mut guard = 0;
-        while dir_depth[parent] >= max_depth && guard < 64 {
-            parent = rng.below(dir_rel.len());
-            guard += 1;
+    let mut dirs = vec![(String::new(), 0)];
+    while dirs.len() < spec.dirs.max(1) {
+        let mut parent = rng.below(dirs.len());
+        for _ in 0..64 {
+            if dirs[parent].1 < max_depth {
+                break;
+            }
+            parent = rng.below(dirs.len());
         }
-        if dir_depth[parent] >= max_depth {
-            parent = 0;
-        }
-        let name = format!("d{:05}", dir_rel.len());
-        let rel = if dir_rel[parent].is_empty() {
-            name
+        let (prefix, depth) = &dirs[if dirs[parent].1 < max_depth {
+            parent
         } else {
-            format!("{}/{name}", dir_rel[parent])
-        };
+            0
+        }];
+        let rel = relative(prefix, format!("d{:05}", dirs.len()));
         fs::create_dir_all(root.join(&rel))?;
-        dir_depth.push(dir_depth[parent] + 1);
-        dir_rel.push(rel);
-        dir_total += 1;
+        dirs.push((rel, depth + 1));
     }
 
     let mut entries: Vec<(String, u64)> = Vec::with_capacity(spec.files);
     let mut bytes = 0u64;
     for i in 0..spec.files {
-        let dir = &dir_rel[rng.below(dir_rel.len())];
+        let (dir, _) = &dirs[rng.below(dirs.len())];
         let ext = EXTS[rng.below(EXTS.len())];
         let size = match rng.below(100) {
             0 => rng.next() % (8 * 1024 * 1024),
             1..=20 => rng.next() % (256 * 1024),
             _ => rng.next() % 16 * 1024,
         };
-        let name = format!("f{i:07}.{ext}");
-        let rel = if dir.is_empty() {
-            name
-        } else {
-            format!("{dir}/{name}")
-        };
-        let f = File::create(root.join(&rel))?;
-        f.set_len(size)?;
+        let rel = relative(dir, format!("f{i:07}.{ext}"));
+        File::create(root.join(&rel))?.set_len(size)?;
         bytes += size;
         entries.push((rel, size));
     }
@@ -115,10 +103,18 @@ pub fn generate(root: &Path, spec: &Spec) -> std::io::Result<Manifest> {
     }
     Ok(Manifest {
         files: spec.files,
-        dirs: dir_total,
+        dirs: dirs.len(),
         bytes,
         hash,
     })
+}
+
+fn relative(dir: &str, name: String) -> String {
+    if dir.is_empty() {
+        name
+    } else {
+        format!("{dir}/{name}")
+    }
 }
 
 /// Write a sparse file of `len` bytes at `path`, creating parent directories.

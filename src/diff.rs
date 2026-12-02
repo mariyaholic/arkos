@@ -1,11 +1,12 @@
 //! Snapshot-to-snapshot comparison across directories and files (§4.6).
 
-use crate::db::map_db_err;
+use crate::db::{map_db_err, read_tx};
 use crate::exit::{Error, Result};
 use crate::fmt::join_display;
+use crate::top::collect_rows;
 use rusqlite::{params, Connection, Row, Rows};
 use serde::Serialize;
-use std::cmp::Ordering;
+use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap};
 
 /// Change classification for a directory or file between two snapshots.
@@ -18,7 +19,6 @@ pub enum ChangeKind {
     Shrunk,
 }
 
-/// Directory delta entry returned by `arkos diff`.
 #[derive(Debug, Serialize)]
 pub struct DirDiff {
     pub path: String,
@@ -29,7 +29,6 @@ pub struct DirDiff {
     pub delta_files: i64,
 }
 
-/// File delta entry returned by `arkos diff`.
 #[derive(Debug, Serialize)]
 pub struct FileDiff {
     pub path: String,
@@ -39,7 +38,6 @@ pub struct FileDiff {
     pub delta_bytes: i64,
 }
 
-/// Full diff report across two snapshots.
 #[derive(Debug, Serialize)]
 pub struct DiffReport {
     pub snapshot_a: i64,
@@ -51,17 +49,15 @@ pub struct DiffReport {
 
 /// Validate that both snapshots exist, belong to the same volume, and reached `complete` state.
 pub fn validate_diff_pair(conn: &Connection, snap_a: i64, snap_b: i64) -> Result<String> {
+    diff_scope(conn, snap_a, snap_b).map(|(volume, _)| volume)
+}
+
+pub(crate) fn diff_scope(conn: &Connection, snap_a: i64, snap_b: i64) -> Result<(String, String)> {
     let fetch = |id: i64| -> Result<(String, String, String)> {
         conn.query_row(
             "SELECT volume, state, root FROM arkos_snapshots WHERE id = ?1",
             [id],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            },
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .map_err(|e| match e {
             rusqlite::Error::QueryReturnedNoRows => {
@@ -73,15 +69,12 @@ pub fn validate_diff_pair(conn: &Connection, snap_a: i64, snap_b: i64) -> Result
 
     let (vol_a, state_a, root_a) = fetch(snap_a)?;
     let (vol_b, state_b, root_b) = fetch(snap_b)?;
-    if state_a != "complete" {
-        return Err(Error::Input(format!(
-            "snapshot {snap_a} is '{state_a}' and cannot be diffed"
-        )));
-    }
-    if state_b != "complete" {
-        return Err(Error::Input(format!(
-            "snapshot {snap_b} is '{state_b}' and cannot be diffed"
-        )));
+    for (id, state) in [(snap_a, state_a), (snap_b, state_b)] {
+        if state != "complete" {
+            return Err(Error::Input(format!(
+                "snapshot {id} is '{state}' and cannot be diffed"
+            )));
+        }
     }
     if vol_a != vol_b {
         return Err(Error::Input(format!(
@@ -93,40 +86,27 @@ pub fn validate_diff_pair(conn: &Connection, snap_a: i64, snap_b: i64) -> Result
             "snapshots {snap_a} (root {root_a}) and {snap_b} (root {root_b}) have different roots"
         )));
     }
-    Ok(vol_a)
+    Ok((vol_a, root_b))
 }
 
-/// One entry of the shared ranking: a directory or a file change.
 enum Change {
     Dir(DirDiff),
     File(FileDiff),
 }
 
 impl Change {
-    fn delta(&self) -> i64 {
+    fn rank(&self) -> (Reverse<u64>, &str, bool) {
+        // A file can replace a directory at the same path.
         match self {
-            Change::Dir(d) => d.delta_bytes,
-            Change::File(f) => f.delta_bytes,
-        }
-    }
-
-    fn path(&self) -> &str {
-        match self {
-            Change::Dir(d) => &d.path,
-            Change::File(f) => &f.path,
+            Self::Dir(d) => (Reverse(d.delta_bytes.unsigned_abs()), &d.path, false),
+            Self::File(f) => (Reverse(f.delta_bytes.unsigned_abs()), &f.path, true),
         }
     }
 }
 
 impl Ord for Change {
     fn cmp(&self, other: &Self) -> Ordering {
-        other
-            .delta()
-            .unsigned_abs()
-            .cmp(&self.delta().unsigned_abs())
-            .then_with(|| self.path().cmp(other.path()))
-            // A file can replace a directory at the same path between snapshots.
-            .then_with(|| matches!(self, Change::File(_)).cmp(&matches!(other, Change::File(_))))
+        self.rank().cmp(&other.rank())
     }
 }
 
@@ -155,7 +135,7 @@ pub fn diff_snapshots(
     min_size: i64,
     top: usize,
 ) -> Result<DiffReport> {
-    crate::db::read_tx(conn, || {
+    read_tx(conn, || {
         diff_snapshots_inner(conn, snap_a, snap_b, min_size, top)
     })
 }
@@ -190,35 +170,26 @@ fn diff_snapshots_inner(
             }
         }
     };
-    let before = dir_rows(conn, snap_a)?;
-    let mut after: HashMap<_, _> = dir_rows(conn, snap_b)?.into_iter().collect();
+    let before: Vec<_> = dir_rows(conn, snap_a)?;
+    let mut after: HashMap<_, _> = dir_rows(conn, snap_b)?;
     let mut files_a = conn.prepare(FILES_BY_DIR_SQL).map_err(map_db_err)?;
     let mut files_b = conn.prepare(FILES_BY_DIR_SQL).map_err(map_db_err)?;
 
+    let mut compare = |path: &str, a: Option<DirTotals>, b: Option<DirTotals>| {
+        record_dir_change(&mut record, path, a, b, min_size);
+        let a = files_a
+            .query(params![snap_a, a.map(|d| d.id)])
+            .map_err(map_db_err)?;
+        let b = files_b
+            .query(params![snap_b, b.map(|d| d.id)])
+            .map_err(map_db_err)?;
+        diff_dir_files(&mut record, path, a, b, min_size)
+    };
     for (path, a) in before {
-        let b = after.remove(&path);
-        record_dir_change(&mut record, &path, Some(a), b, min_size);
-        diff_dir_files(
-            &mut record,
-            &path,
-            files_a.query(params![snap_a, a.id]).map_err(map_db_err)?,
-            files_b
-                .query(params![snap_b, b.map(|d| d.id)])
-                .map_err(map_db_err)?,
-            min_size,
-        )?;
+        compare(&path, Some(a), after.remove(&path))?;
     }
     for (path, b) in after {
-        record_dir_change(&mut record, &path, None, Some(b), min_size);
-        diff_dir_files(
-            &mut record,
-            &path,
-            files_a
-                .query(params![snap_a, None::<i64>])
-                .map_err(map_db_err)?,
-            files_b.query(params![snap_b, b.id]).map_err(map_db_err)?,
-            min_size,
-        )?;
+        compare(&path, None, Some(b))?;
     }
 
     for change in changes.into_sorted_vec() {
@@ -232,39 +203,45 @@ fn diff_snapshots_inner(
 }
 
 #[derive(Clone, Copy)]
-struct DirTotals {
-    id: i64,
-    bytes: i64,
-    files: i64,
+pub(crate) struct DirTotals {
+    pub id: i64,
+    pub parent: Option<i64>,
+    pub bytes: i64,
+    pub files: i64,
 }
 
-fn dir_rows(conn: &Connection, snapshot: i64) -> Result<Vec<(String, DirTotals)>> {
-    let mut stmt = conn
-        .prepare("SELECT id, path, bytes, files FROM arkos_dirs WHERE snapshot_id = ?1")
-        .map_err(map_db_err)?;
-    let rows = stmt
-        .query_map([snapshot], |r| {
+pub(crate) fn dir_rows<C: FromIterator<(String, DirTotals)>>(
+    conn: &Connection,
+    snapshot: i64,
+) -> Result<C> {
+    collect_rows(
+        conn,
+        "SELECT path, id, parent_id, bytes, files FROM arkos_dirs WHERE snapshot_id = ?1",
+        [snapshot],
+        |r| {
             Ok((
-                r.get(1)?,
+                r.get(0)?,
                 DirTotals {
-                    id: r.get(0)?,
-                    bytes: r.get(2)?,
-                    files: r.get(3)?,
+                    id: r.get(1)?,
+                    parent: r.get(2)?,
+                    bytes: r.get(3)?,
+                    files: r.get(4)?,
                 },
             ))
-        })
-        .map_err(map_db_err)?;
-    rows.collect::<rusqlite::Result<_>>().map_err(map_db_err)
+        },
+    )
 }
 
-fn size_change(before: i64, after: i64) -> Option<(ChangeKind, i64, i64)> {
-    match (before, after) {
-        (-1, new) => Some((ChangeKind::Added, 0, new)),
-        (old, -1) => Some((ChangeKind::Removed, old, 0)),
-        (old, new) if new > old => Some((ChangeKind::Grown, old, new)),
-        (old, new) if new < old => Some((ChangeKind::Shrunk, old, new)),
-        _ => None,
-    }
+fn size_change(before: i64, after: i64, min_size: i64) -> Option<(ChangeKind, i64, i64, i64)> {
+    let (kind, before, after) = match (before, after) {
+        (-1, new) => (ChangeKind::Added, 0, new),
+        (old, -1) => (ChangeKind::Removed, old, 0),
+        (old, new) if new > old => (ChangeKind::Grown, old, new),
+        (old, new) if new < old => (ChangeKind::Shrunk, old, new),
+        _ => return None,
+    };
+    let delta = after - before;
+    (delta.abs() >= min_size).then_some((kind, before, after, delta))
 }
 
 fn record_dir_change(
@@ -274,29 +251,27 @@ fn record_dir_change(
     b: Option<DirTotals>,
     min_size: i64,
 ) {
-    let Some((kind, before_bytes, after_bytes)) =
-        size_change(a.map_or(-1, |d| d.bytes), b.map_or(-1, |d| d.bytes))
+    let before = a.map_or(-1, |d| d.bytes);
+    let after = b.map_or(-1, |d| d.bytes);
+    let Some((kind, before_bytes, after_bytes, delta_bytes)) = size_change(before, after, min_size)
     else {
         return;
     };
-    let delta_bytes = after_bytes - before_bytes;
-    if delta_bytes.abs() >= min_size {
-        let a_files = a.map_or(0, |d| d.files);
-        let b_files = b.map_or(0, |d| d.files);
-        let delta_files = match kind {
-            ChangeKind::Added => b_files,
-            ChangeKind::Removed => -a_files,
-            _ => b_files - a_files,
-        };
-        record(Change::Dir(DirDiff {
-            path: path.to_owned(),
-            kind,
-            before_bytes,
-            after_bytes,
-            delta_bytes,
-            delta_files,
-        }));
-    }
+    let a_files = a.map_or(0, |d| d.files);
+    let b_files = b.map_or(0, |d| d.files);
+    let delta_files = match kind {
+        ChangeKind::Added => b_files,
+        ChangeKind::Removed => -a_files,
+        _ => b_files - a_files,
+    };
+    record(Change::Dir(DirDiff {
+        path: path.to_owned(),
+        kind,
+        before_bytes,
+        after_bytes,
+        delta_bytes,
+        delta_files,
+    }));
 }
 
 const FILES_BY_DIR_SQL: &str =
@@ -337,17 +312,16 @@ fn diff_dir_files(
             (None, Some((name, size))) => (name, -1, size, Ordering::Greater),
             (None, None) => return Ok(()),
         };
-        if let Some((kind, before_size, after_size)) = size_change(a_size, b_size) {
-            let delta_bytes = after_size - before_size;
-            if delta_bytes.abs() >= min_size {
-                record(Change::File(FileDiff {
-                    path: join_display(path, name),
-                    kind,
-                    before_size,
-                    after_size,
-                    delta_bytes,
-                }));
-            }
+        if let Some((kind, before_size, after_size, delta_bytes)) =
+            size_change(a_size, b_size, min_size)
+        {
+            record(Change::File(FileDiff {
+                path: join_display(path, name),
+                kind,
+                before_size,
+                after_size,
+                delta_bytes,
+            }));
         }
         if order != Ordering::Greater {
             a_row = a.next().map_err(map_db_err)?;

@@ -1,15 +1,11 @@
-//! Nested squarified treemap (Bruls, Huizing and van Wijk) rendered as inline SVG.
-//!
-//! The layout is pure: it takes directory rows and returns rectangles, so it is testable without
-//! a database. Every label and title goes through `html_escape`, and the output has no script and
-//! no external reference.
+//! Squarified treemap layout and inline SVG rendering.
 
 use crate::fmt::format_size;
 use crate::tree::html_escape;
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::fmt::Write;
 
-/// Width and height of the SVG `viewBox`.
 pub const VIEW_W: f64 = 1000.0;
 pub const VIEW_H: f64 = 600.0;
 /// Rectangles smaller than this in either direction are not emitted; their bytes stay in the parent.
@@ -33,7 +29,6 @@ pub struct DirRow {
     pub bytes: i64,
 }
 
-/// An axis-aligned rectangle in `viewBox` units.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rect {
     pub x: f64,
@@ -42,18 +37,26 @@ pub struct Rect {
     pub h: f64,
 }
 
-/// Result of laying out and drawing a map.
+impl Rect {
+    fn new(x: f64, y: f64, w: f64, h: f64) -> Self {
+        Self { x, y, w, h }
+    }
+
+    fn transpose(self) -> Self {
+        Self::new(self.y, self.x, self.h, self.w)
+    }
+}
+
+#[derive(Default)]
 pub struct Rendered {
     pub svg: String,
     /// Rectangles emitted, headers and file blocks included.
     pub rects: usize,
-    /// Top-level folders in drawn order: `(row index, colour class)`.
+    /// Top-level folders in drawn order as (row index, colour class).
     pub top: Vec<(usize, usize)>,
 }
 
-/// Squarify `areas` (descending, all positive) into `rect`, returning one rectangle per area.
-///
-/// The areas must already be scaled so that they sum to the rectangle's area.
+/// Lay out descending positive areas scaled to fill the rectangle.
 pub fn squarify(areas: &[f64], rect: Rect) -> Vec<Rect> {
     let mut out = Vec::with_capacity(areas.len());
     let mut rest = rect;
@@ -61,16 +64,7 @@ pub fn squarify(areas: &[f64], rect: Rect) -> Vec<Rect> {
     while i < areas.len() {
         let short = rest.w.min(rest.h);
         if short <= 0.0 {
-            // No room left; give the remaining items empty rectangles at the corner.
-            out.extend(std::iter::repeat_n(
-                Rect {
-                    x: rest.x,
-                    y: rest.y,
-                    w: 0.0,
-                    h: 0.0,
-                },
-                areas.len() - i,
-            ));
+            out.resize(areas.len(), Rect::new(rest.x, rest.y, 0.0, 0.0));
             break;
         }
         let worst = |sum: f64, max: f64, min: f64| -> f64 {
@@ -91,39 +85,19 @@ pub fn squarify(areas: &[f64], rect: Rect) -> Vec<Rect> {
             sum = next_sum;
             end += 1;
         }
-        if rest.w >= rest.h {
-            // A column on the left, items stacked top to bottom.
-            let col_w = sum / rest.h;
-            let mut y = rest.y;
-            for &a in &areas[i..end] {
-                let h = a / col_w;
-                out.push(Rect {
-                    x: rest.x,
-                    y,
-                    w: col_w,
-                    h,
-                });
-                y += h;
-            }
-            rest.x += col_w;
-            rest.w -= col_w;
-        } else {
-            // A row along the top, items laid left to right.
-            let row_h = sum / rest.w;
-            let mut x = rest.x;
-            for &a in &areas[i..end] {
-                let w = a / row_h;
-                out.push(Rect {
-                    x,
-                    y: rest.y,
-                    w,
-                    h: row_h,
-                });
-                x += w;
-            }
-            rest.y += row_h;
-            rest.h -= row_h;
+        let horizontal = rest.w >= rest.h;
+        let mut band = if horizontal { rest } else { rest.transpose() };
+        let width = sum / band.h;
+        let mut y = band.y;
+        for &area in &areas[i..end] {
+            let height = area / width;
+            let tile = Rect::new(band.x, y, width, height);
+            out.push(if horizontal { tile } else { tile.transpose() });
+            y += height;
         }
+        band.x += width;
+        band.w -= width;
+        rest = if horizontal { band } else { band.transpose() };
         i = end;
     }
     out
@@ -131,15 +105,14 @@ pub fn squarify(areas: &[f64], rect: Rect) -> Vec<Rect> {
 
 enum Item {
     Dir(usize),
-    Files(i64),
+    Files,
 }
 
 struct Ctx<'a> {
     rows: &'a [DirRow],
     children: HashMap<i64, Vec<usize>>,
     max_depth: i32,
-    svg: String,
-    rects: usize,
+    rendered: Rendered,
 }
 
 impl Ctx<'_> {
@@ -158,20 +131,19 @@ impl Ctx<'_> {
         }
         let files_here = row.bytes - child_sum;
         if files_here > 0 {
-            items.push((files_here, Item::Files(files_here)));
+            items.push((files_here, Item::Files));
         }
-        items.sort_by(|a, b| {
-            b.0.cmp(&a.0).then_with(|| match (&a.1, &b.1) {
-                (Item::Dir(x), Item::Dir(y)) => self.rows[*x].path.cmp(&self.rows[*y].path),
-                (Item::Dir(_), Item::Files(_)) => std::cmp::Ordering::Less,
-                (Item::Files(_), Item::Dir(_)) => std::cmp::Ordering::Greater,
-                _ => std::cmp::Ordering::Equal,
-            })
+        items.sort_by_key(|(bytes, item)| {
+            let path = match item {
+                Item::Dir(i) => Some(self.rows[*i].path.as_str()),
+                Item::Files => None,
+            };
+            (Reverse(*bytes), path.is_none(), path)
         });
         items
     }
 
-    fn tile(&self, items: &[(i64, Item)], inner: Rect) -> Vec<Rect> {
+    fn tile(items: &[(i64, Item)], inner: Rect) -> Vec<Rect> {
         let total: i64 = items.iter().map(|i| i.0).sum();
         if total <= 0 || inner.w <= 0.0 || inner.h <= 0.0 {
             return Vec::new();
@@ -182,9 +154,9 @@ impl Ctx<'_> {
     }
 
     fn emit_rect(&mut self, r: Rect, class: &str, title: &str) {
-        self.rects += 1;
+        self.rendered.rects += 1;
         let _ = writeln!(
-            self.svg,
+            self.rendered.svg,
             "<rect class=\"{class}\" x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\"><title>{}</title></rect>",
             r.x,
             r.y,
@@ -205,7 +177,7 @@ impl Ctx<'_> {
             name.to_owned()
         };
         let _ = writeln!(
-            self.svg,
+            self.rendered.svg,
             "<text class=\"hd\" x=\"{:.1}\" y=\"{:.1}\">{}</text>",
             r.x + 3.0,
             r.y + 10.5,
@@ -213,47 +185,56 @@ impl Ctx<'_> {
         );
     }
 
-    /// Draw directory `idx` in `r`, then its children inside it.
     fn place(&mut self, idx: usize, r: Rect, level: i32, color: usize) {
         let row = &self.rows[idx];
         let title = format!("{} · {}", row.path, format_size(row.bytes));
-        let name = row.name.clone();
         let class = format!("c{color} l{}", level.min(5));
         self.emit_rect(r, &class, &title);
         let labelled = r.w >= LABEL_MIN_W && r.h >= LABEL_MIN_H;
         if labelled {
-            self.emit_label(r, &name);
+            self.emit_label(r, &row.name);
         }
         if level >= self.max_depth {
             return;
         }
-        let items = self.items(idx);
-        if items.is_empty() {
-            return;
-        }
         let top = if labelled { HEADER_H } else { PAD };
-        let inner = Rect {
-            x: r.x + PAD,
-            y: r.y + top,
-            w: r.w - 2.0 * PAD,
-            h: r.h - top - PAD,
-        };
-        let rects = self.tile(&items, inner);
-        for ((_, item), cr) in items.into_iter().zip(rects) {
-            if cr.w < MIN_SIDE || cr.h < MIN_SIDE {
-                continue;
-            }
+        let inner = Rect::new(r.x + PAD, r.y + top, r.w - 2.0 * PAD, r.h - top - PAD);
+        self.place_children(idx, inner, level + 1, Some(color), self.items(idx));
+    }
+
+    fn place_children(
+        &mut self,
+        parent: usize,
+        inner: Rect,
+        level: i32,
+        color: Option<usize>,
+        items: Vec<(i64, Item)>,
+    ) {
+        let rects = Self::tile(&items, inner);
+        let mut rank = 0;
+        for ((bytes, item), rect) in items.into_iter().zip(rects) {
+            let visible = rect.w >= MIN_SIDE && rect.h >= MIN_SIDE;
             match item {
-                Item::Dir(k) => self.place(k, cr, level + 1, color),
-                Item::Files(bytes) => {
-                    let title = format!(
-                        "{} · files here · {}",
-                        self.rows[idx].path,
-                        format_size(bytes)
-                    );
-                    let class = format!("c{color} f l{}", (level + 1).min(5));
-                    self.emit_rect(cr, &class, &title);
+                Item::Dir(index) => {
+                    let tile_color = color.unwrap_or(rank % COLOR_CLASSES);
+                    rank += 1;
+                    if visible {
+                        if color.is_none() {
+                            self.rendered.top.push((index, tile_color));
+                        }
+                        self.place(index, rect, level, tile_color);
+                    }
                 }
+                Item::Files if visible => {
+                    let class = color.map_or_else(
+                        || "cf f l1".to_owned(),
+                        |c| format!("c{c} f l{}", level.min(5)),
+                    );
+                    let path = &self.rows[parent].path;
+                    let size = format_size(bytes);
+                    self.emit_rect(rect, &class, &format!("{path} · files here · {size}"));
+                }
+                Item::Files => {}
             }
         }
     }
@@ -275,51 +256,17 @@ pub fn render(rows: &[DirRow], max_depth: i32) -> Option<Rendered> {
         rows,
         children,
         max_depth,
-        svg: String::with_capacity(64 * 1024),
-        rects: 0,
+        rendered: Rendered {
+            svg: String::with_capacity(64 * 1024),
+            ..Rendered::default()
+        },
     };
     let items = ctx.items(root);
     if items.is_empty() {
         return None;
     }
-    let view = Rect {
-        x: 0.0,
-        y: 0.0,
-        w: VIEW_W,
-        h: VIEW_H,
-    };
-    let rects = ctx.tile(&items, view);
-    let mut top = Vec::new();
-    let mut next_color = 0usize;
-    for ((_, item), r) in items.into_iter().zip(rects) {
-        // Colours go by rank among folders, so the legend and the map agree even when a folder
-        // is too small to draw.
-        match item {
-            Item::Dir(k) => {
-                let color = next_color % COLOR_CLASSES;
-                next_color += 1;
-                if r.w >= MIN_SIDE && r.h >= MIN_SIDE {
-                    top.push((k, color));
-                    ctx.place(k, r, 1, color);
-                }
-            }
-            Item::Files(bytes) => {
-                if r.w >= MIN_SIDE && r.h >= MIN_SIDE {
-                    let title = format!(
-                        "{} · files here · {}",
-                        ctx.rows[root].path,
-                        format_size(bytes)
-                    );
-                    ctx.emit_rect(r, "cf f l1", &title);
-                }
-            }
-        }
-    }
-    Some(Rendered {
-        svg: ctx.svg,
-        rects: ctx.rects,
-        top,
-    })
+    ctx.place_children(root, Rect::new(0.0, 0.0, VIEW_W, VIEW_H), 1, None, items);
+    Some(ctx.rendered)
 }
 
 #[cfg(test)]
@@ -332,12 +279,7 @@ mod tests {
 
     #[test]
     fn squarify_tiles_the_rectangle_without_overlap() {
-        let bounds = Rect {
-            x: 10.0,
-            y: 20.0,
-            w: 600.0,
-            h: 400.0,
-        };
+        let bounds = Rect::new(10.0, 20.0, 600.0, 400.0);
         let weights = [6.0, 6.0, 4.0, 3.0, 2.0, 2.0, 1.0];
         let total: f64 = weights.iter().sum();
         let areas: Vec<f64> = weights
@@ -366,12 +308,7 @@ mod tests {
     #[test]
     fn squarify_keeps_aspect_ratios_moderate() {
         // The classic example from the paper: 6, 6, 4, 3, 2, 2, 1 in a 6 by 4 box.
-        let bounds = Rect {
-            x: 0.0,
-            y: 0.0,
-            w: 6.0,
-            h: 4.0,
-        };
+        let bounds = Rect::new(0.0, 0.0, 6.0, 4.0);
         let rects = squarify(&[6.0, 6.0, 4.0, 3.0, 2.0, 2.0, 1.0], bounds);
         for r in &rects {
             let ratio = (r.w / r.h).max(r.h / r.w);

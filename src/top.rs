@@ -7,7 +7,6 @@ use clap::ValueEnum;
 use rusqlite::{params, Connection};
 use serde::Serialize;
 
-/// Sort dimension for `arkos top`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum TopBy {
     Size,
@@ -15,7 +14,6 @@ pub enum TopBy {
     Count,
 }
 
-/// Top entry row for JSON/table output.
 #[derive(Debug, Serialize)]
 pub struct TopItem {
     pub path: String,
@@ -25,7 +23,6 @@ pub struct TopItem {
     pub ext: Option<String>,
 }
 
-/// Return top directories or top files inside `snapshot_id`.
 pub fn query_top(
     conn: &Connection,
     snapshot_id: i64,
@@ -38,7 +35,6 @@ pub fn query_top(
     })
 }
 
-/// Return top entries, optionally limited to one file extension.
 pub fn query_top_filtered(
     conn: &Connection,
     snapshot_id: i64,
@@ -66,67 +62,57 @@ fn query_top_inner(
 ) -> Result<Vec<TopItem>> {
     require_complete_snapshot(conn, snapshot_id)?;
 
-    if dirs {
+    let sql = if dirs {
         let order = match by {
             TopBy::Size => "bytes DESC, path ASC",
             TopBy::Count => "files DESC, bytes DESC",
             TopBy::Mtime => "mtime ASC, bytes DESC",
         };
-        let sql = format!(
-            "SELECT path, bytes, files, mtime FROM arkos_dirs WHERE snapshot_id = ?1 ORDER BY {order} LIMIT ?2"
-        );
-        let mut stmt = conn.prepare(&sql).map_err(map_db_err)?;
-        let rows = stmt
-            .query_map(params![snapshot_id, limit], |r| {
-                Ok(TopItem {
-                    path: r.get(0)?,
-                    bytes: r.get(1)?,
-                    files: Some(r.get(2)?),
-                    mtime: r.get(3)?,
-                    ext: None,
-                })
-            })
-            .map_err(map_db_err)?;
-        let mut out = Vec::new();
-        for item in rows {
-            out.push(item.map_err(map_db_err)?);
-        }
-        Ok(out)
+        format!(
+            "SELECT path, NULL, bytes, files, mtime, NULL FROM arkos_dirs
+                 WHERE snapshot_id = ?1 ORDER BY {order} LIMIT ?2"
+        )
     } else {
         let order = match by {
             TopBy::Size | TopBy::Count => "f.size DESC, d.path ASC, f.name ASC",
             TopBy::Mtime => "f.mtime ASC, f.size DESC",
         };
-        let extension_clause = if ext.is_some() { "AND f.ext IS ?2" } else { "" };
-        let sql = format!(
-            "SELECT d.path, f.name, f.size, f.mtime, f.ext
-             FROM arkos_files f
-             JOIN arkos_dirs d ON d.id = f.dir_id
-             WHERE f.snapshot_id = ?1 {extension_clause}
-             ORDER BY {order}
-             LIMIT ?3"
-        );
-        let mut stmt = conn.prepare(&sql).map_err(map_db_err)?;
-        let extension = ext.and_then(normalize_extension_filter);
-        let rows = stmt
-            .query_map(params![snapshot_id, extension, limit], |r| {
-                let dir_path: String = r.get(0)?;
-                let name: String = r.get(1)?;
-                Ok(TopItem {
-                    path: join_display(&dir_path, &name),
-                    bytes: r.get(2)?,
-                    files: None,
-                    mtime: Some(r.get(3)?),
-                    ext: r.get(4)?,
-                })
-            })
-            .map_err(map_db_err)?;
-        let mut out = Vec::new();
-        for item in rows {
-            out.push(item.map_err(map_db_err)?);
-        }
-        Ok(out)
-    }
+        format!(
+            "SELECT d.path, f.name, f.size, NULL, f.mtime, f.ext FROM arkos_files f
+                 JOIN arkos_dirs d ON d.id = f.dir_id WHERE f.snapshot_id = ?1
+                 AND (NOT ?3 OR f.ext IS ?4) ORDER BY {order} LIMIT ?2"
+        )
+    };
+    let has_ext = ext.is_some();
+    let ext = ext.and_then(normalize_extension_filter);
+    let args = params![snapshot_id, limit, has_ext, ext];
+    let args = if dirs { &args[..2] } else { args };
+    collect_rows(conn, &sql, args, |row| {
+        let dir: String = row.get(0)?;
+        let name: Option<String> = row.get(1)?;
+        Ok(TopItem {
+            path: match name {
+                Some(name) => join_display(&dir, &name),
+                None => dir,
+            },
+            bytes: row.get(2)?,
+            files: row.get(3)?,
+            mtime: row.get(4)?,
+            ext: row.get(5)?,
+        })
+    })
+}
+
+pub(crate) fn collect_rows<T, C: FromIterator<T>>(
+    conn: &Connection,
+    sql: &str,
+    args: impl rusqlite::Params,
+    map: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> Result<C> {
+    let mut stmt = conn.prepare(sql).map_err(map_db_err)?;
+    stmt.query_map(args, map)
+        .and_then(Iterator::collect)
+        .map_err(map_db_err)
 }
 
 pub(crate) fn require_complete_snapshot(conn: &Connection, snapshot_id: i64) -> Result<()> {

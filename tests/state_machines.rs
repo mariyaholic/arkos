@@ -1,14 +1,12 @@
 //! Tests for the implicit state machines recorded in `docs/state-machines.md`.
-//!
-//! Tests without an `#[ignore]` pin behaviour that is correct today. Each `#[ignore = "defect
-//! SM-N: ..."]` test fails today and describes the behaviour a fix must produce. Run them with
-//! `cargo test --test state_machines -- --ignored`.
 
 mod support;
 
 use arkos::config::Config;
 use arkos::db::{self, retention};
 use arkos::diff::diff_snapshots;
+use arkos::exit::Exit;
+use arkos::fmt::unix_now as now;
 use arkos::lock::VolumeLock;
 use arkos::logging::Logger;
 use arkos::progress::Reporter;
@@ -19,10 +17,9 @@ use arkos::volumes::resolve_target;
 use rusqlite::{params, Connection};
 use std::io::Write;
 use std::path::Path;
-use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use support::{temp_dir, Env};
+use support::{exits, finished_at, insert_snapshot as insert_snap, state_of, temp_dir, Env};
 
 /// The volume key a scan of `dir` uses. Tests must not build `dir:` keys by hand: on Windows,
 /// canonicalising expands 8.3 short names in the temp path, so a hand-built key names a different
@@ -31,35 +28,8 @@ fn dir_key(dir: &std::path::Path) -> String {
     arkos::volumes::volume_key(&dir.to_string_lossy()).unwrap()
 }
 
-fn now() -> i64 {
-    arkos::fmt::unix_now()
-}
-
-fn insert_snap(conn: &Connection, volume: &str, root: &str, state: &str, started_at: i64) -> i64 {
-    conn.execute(
-        "INSERT INTO arkos_snapshots(volume, root, mode, elevated, state, started_at)
-         VALUES(?1, ?2, 'walk', 0, ?3, ?4)",
-        params![volume, root, state, started_at],
-    )
-    .unwrap();
-    conn.last_insert_rowid()
-}
-
-fn state_of(conn: &Connection, id: i64) -> String {
-    conn.query_row(
-        "SELECT state FROM arkos_snapshots WHERE id = ?1",
-        [id],
-        |r| r.get(0),
-    )
-    .unwrap()
-}
-
-fn small_tree(env: &Env) -> std::path::PathBuf {
-    let tree = env.root.join("tree");
-    std::fs::create_dir_all(tree.join("sub")).unwrap();
-    std::fs::write(tree.join("a.txt"), b"hello").unwrap();
-    std::fs::write(tree.join("sub/b.txt"), b"world!").unwrap();
-    tree
+fn small_tree(name: &str) -> (Env, std::path::PathBuf) {
+    Env::with_tree(name, &[("a.txt", 5), ("sub/b.txt", 6)])
 }
 
 fn scan_walk(env: &mut Env, volume: &str, sub: Option<&Path>) -> arkos::exit::Result<i64> {
@@ -82,14 +52,14 @@ fn scan_walk(env: &mut Env, volume: &str, sub: Option<&Path>) -> arkos::exit::Re
 /// A writer that runs `hook` when the progress reporter prints, or when it clears its line.
 struct Hook {
     on_tick: bool,
-    hook: Box<dyn FnMut() + Send>,
+    hook: Option<Box<dyn FnMut() + Send>>,
 }
 
 impl Write for Hook {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let is_clear = buf.len() >= 2 && buf.starts_with(b"\r") && buf.ends_with(b"\r");
-        if is_clear != self.on_tick {
-            (self.hook)();
+        if let Some(mut hook) = self.hook.take_if(|_| is_clear != self.on_tick) {
+            hook();
         }
         Ok(buf.len())
     }
@@ -106,55 +76,48 @@ fn scan_with_hook(
     on_tick: bool,
     hook: Box<dyn FnMut() + Send>,
 ) -> arkos::exit::Result<arkos::scan::ScanReport> {
-    let cfg = Config::default();
-    let log = Logger::new(&env.paths.logs);
-    let mut once = Some(hook);
-    let hook: Box<dyn FnMut() + Send> = Box::new(move || {
-        if let Some(mut h) = once.take() {
-            h();
-        }
+    let writer = Box::new(Hook {
+        on_tick,
+        hook: Some(hook),
     });
-    let mut reporter = Reporter::to_writer(Box::new(Hook { on_tick, hook }), Duration::ZERO);
+    let mut reporter = Reporter::to_writer(writer, Duration::ZERO);
+    scan_with_reporter(env, volume, &mut reporter)
+}
+
+fn scan_with_reporter(
+    env: &mut Env,
+    volume: &str,
+    reporter: &mut Reporter,
+) -> arkos::exit::Result<arkos::scan::ScanReport> {
+    let log = Logger::new(&env.paths.logs);
     run_scan_with_progress(
         &mut env.conn,
         &env.paths,
-        &cfg,
+        &Config::default(),
         &log,
         volume,
         None,
         None,
         ScanMode::Walk,
         &[],
-        &mut reporter,
+        reporter,
     )
 }
 
-// ---------------------------------------------------------------------------------------------
-// Machines that behave correctly today.
-// ---------------------------------------------------------------------------------------------
-
 #[test]
 fn only_complete_snapshots_are_accepted_by_diff_top_and_tree() {
-    let mut env = Env::new("sm-accept");
-    let tree = small_tree(&env);
+    let (mut env, tree) = small_tree("sm-accept");
     let good = env.scan(&tree).snapshot_id;
     let vol = format!("dir:{}", tree.display());
     for state in ["running", "failed", "abandoned"] {
         // `running` is unique per volume, so use a volume of its own for each state.
         let v = format!("{vol}-{state}");
         let id = insert_snap(&env.conn, &v, "x", state, now());
-        assert!(
-            diff_snapshots(&env.conn, good, id, 0, 10).is_err(),
-            "{state}"
-        );
-        assert!(
-            diff_snapshots(&env.conn, id, good, 0, 10).is_err(),
-            "{state}"
-        );
-        assert!(
-            query_top(&env.conn, id, true, TopBy::Size, 5).is_err(),
-            "{state}"
-        );
+        for (a, b) in [(good, id), (id, good)] {
+            assert!(diff_snapshots(&env.conn, a, b, 0, 10).is_err(), "{state}");
+        }
+        let top = query_top(&env.conn, id, true, TopBy::Size, 5);
+        assert!(top.is_err(), "{state}");
         assert!(render_tree_html(&env.conn, id, 3).is_err(), "{state}");
     }
 }
@@ -179,7 +142,6 @@ fn prune_partitions_by_volume_and_root() {
         insert_snap(&env.conn, "dir:/p", "/p/sub", "complete", 200 + i);
     }
     let plan = retention::plan_prune(&env.conn, None, 2).unwrap();
-    // One oldest snapshot goes from each root.
     assert_eq!(plan.len(), 2);
     let roots: Vec<&str> = plan.iter().map(|c| c.root.as_str()).collect();
     assert!(roots.contains(&"/p") && roots.contains(&"/p/sub"));
@@ -208,20 +170,18 @@ fn an_unreadable_lock_file_falls_back_to_the_24_hour_rule() {
     let fresh = insert_snap(&env.conn, "dir:/odd", "r", "running", now() - 3600);
     retention::sweep_abandoned_with_locks(&env.conn, &env.paths.locks, now()).unwrap();
     assert_eq!(state_of(&env.conn, fresh), "running");
-    env.conn
-        .execute(
-            "UPDATE arkos_snapshots SET started_at = ?1 WHERE id = ?2",
-            params![now() - 25 * 3600, fresh],
-        )
-        .unwrap();
+    support::exec(
+        &env.conn,
+        "UPDATE arkos_snapshots SET started_at = ?1 WHERE id = ?2",
+        params![now() - 25 * 3600, fresh],
+    );
     retention::sweep_abandoned_with_locks(&env.conn, &env.paths.locks, now()).unwrap();
     assert_eq!(state_of(&env.conn, fresh), "abandoned");
 }
 
 #[test]
 fn a_second_scan_of_a_running_volume_is_refused_and_leaves_the_first_row_alone() {
-    let mut env = Env::new("sm-second");
-    let tree = small_tree(&env);
+    let (mut env, tree) = small_tree("sm-second");
     let id = insert_snap(&env.conn, &dir_key(&tree), "r", "running", now());
     let held = VolumeLock::acquire(&env.paths.locks, &dir_key(&tree), 200).unwrap();
     let cfg = Config {
@@ -246,14 +206,9 @@ fn a_second_scan_of_a_running_volume_is_refused_and_leaves_the_first_row_alone()
     drop(held);
 }
 
-// ---------------------------------------------------------------------------------------------
-// Suspected defects. Each fails today.
-// ---------------------------------------------------------------------------------------------
-
 #[test]
 fn sm1_scan_abandons_a_dead_running_row_it_finds_under_its_own_lock() {
-    let mut env = Env::new("sm1");
-    let tree = small_tree(&env);
+    let (mut env, tree) = small_tree("sm1");
     // The ledger was opened (and swept) before this row appeared, as when another scan dies while
     // this one waits for the lock. Nobody holds the lock now, so the row's owner is gone.
     let dead = insert_snap(
@@ -263,7 +218,7 @@ fn sm1_scan_abandons_a_dead_running_row_it_finds_under_its_own_lock() {
         "running",
         now(),
     );
-    let res = scan_walk(&mut env, &tree.to_string_lossy(), None);
+    let res = env.try_scan(&tree, &[]);
     assert!(
         res.is_ok(),
         "scan holds the lock, so the row is dead: {res:?}"
@@ -273,8 +228,7 @@ fn sm1_scan_abandons_a_dead_running_row_it_finds_under_its_own_lock() {
 
 #[test]
 fn sm2_scan_does_not_report_success_for_a_snapshot_that_vanished() {
-    let mut env = Env::new("sm2");
-    let tree = small_tree(&env);
+    let (mut env, tree) = small_tree("sm2");
     let vol = dir_key(&tree);
     let root = tree.to_string_lossy().into_owned();
     let db_path = env.paths.db.clone();
@@ -291,15 +245,13 @@ fn sm2_scan_does_not_report_success_for_a_snapshot_that_vanished() {
     });
     let res = scan_with_hook(&mut env, &tree.to_string_lossy(), false, hook);
     assert!(*fired.lock().unwrap(), "hook did not run");
-    let err = res.expect_err("the snapshot left the running state, so the scan did not succeed");
-    assert_eq!(err.exit(), arkos::exit::Exit::Refused);
+    let err = exits(res, Exit::Refused);
     assert!(err.to_string().contains("left the running state"), "{err}");
 }
 
 #[test]
 fn sm3_a_read_verb_can_open_the_ledger_while_a_scan_is_writing() {
-    let mut env = Env::new("sm3");
-    let tree = small_tree(&env);
+    let (mut env, tree) = small_tree("sm3");
     let (db_path, locks) = (env.paths.db.clone(), env.paths.locks.clone());
     let outcome: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let out2 = outcome.clone();
@@ -358,12 +310,10 @@ fn sm6a_dir_volume_key_ignores_a_trailing_separator() {
     let a = resolve_target(&plain, None).unwrap();
     let b = resolve_target(&slashed, None).unwrap();
     assert_eq!(a.volume, b.volume);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn sm6b_dir_volume_key_is_absolute() {
-    // `tests` exists relative to the package root, which is the working directory of this test.
     let t = resolve_target("tests", None).unwrap();
     let key = t.volume.strip_prefix("dir:").unwrap();
     assert!(Path::new(key).is_absolute(), "volume key {:?}", t.volume);
@@ -371,9 +321,8 @@ fn sm6b_dir_volume_key_is_absolute() {
 
 #[test]
 fn sm7_diff_refuses_snapshots_of_different_roots() {
-    let mut env = Env::new("sm7");
-    let tree = small_tree(&env);
-    let full = scan_walk(&mut env, &tree.to_string_lossy(), None).unwrap();
+    let (mut env, tree) = small_tree("sm7");
+    let full = env.scan(&tree).snapshot_id;
     let sub = scan_walk(&mut env, &tree.to_string_lossy(), Some(Path::new("sub"))).unwrap();
     let res = diff_snapshots(&env.conn, full, sub, 0, 50);
     assert!(res.is_err(), "diff of full vs subtree reported {res:?}");
@@ -384,22 +333,14 @@ fn sm8_list_volume_accepts_the_same_spelling_as_scan() {
     let home = temp_dir("sm8-home");
     let tree = temp_dir("sm8-tree");
     std::fs::write(tree.join("f"), b"x").unwrap();
-    let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_arkos"))
-            .env("ARKOS_HOME", &home)
-            .args(args)
-            .output()
-            .unwrap()
-    };
+    let run = |args: &[&str]| support::arkos(&home, args);
     let v = tree.to_string_lossy().into_owned();
     assert!(run(&["scan", "--volume", &v, "--mode", "walk"])
         .status
         .success());
     let out = run(&["list", "--volume", &v, "--json"]);
-    let rows: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let rows = support::json(&out);
     assert_eq!(rows.as_array().unwrap().len(), 1, "{rows}");
-    let _ = std::fs::remove_dir_all(&home);
-    let _ = std::fs::remove_dir_all(&tree);
 }
 
 #[test]
@@ -408,16 +349,10 @@ fn sm9_prune_reclaims_abandoned_rows_of_a_root_that_never_completed() {
     let old = insert_snap(&env.conn, "dir:/never", "/never", "abandoned", 100);
     let newer = insert_snap(&env.conn, "dir:/never", "/never", "abandoned", 200);
     // The older abandoned scan left partial rows behind.
-    env.conn
-        .execute(
-            "INSERT INTO arkos_dirs(snapshot_id, parent_id, path, name, depth) VALUES(?1, NULL, '/never', 'never', 0)",
-            [old],
-        )
-        .unwrap();
+    support::exec(&env.conn, "INSERT INTO arkos_dirs(snapshot_id, parent_id, path, name, depth) VALUES(?1, NULL, '/never', 'never', 0)", [old]);
     let plan = retention::plan_prune(&env.conn, None, 1).unwrap();
     let mut ids: Vec<i64> = plan.iter().map(|c| c.id).collect();
     ids.sort();
-    // Decision: failed and abandoned rows are always candidates, whatever the complete count.
     assert_eq!(ids, vec![old, newer]);
 }
 
@@ -426,16 +361,17 @@ fn sm10_open_waits_for_a_writer_during_the_wal_switch() {
     let d = temp_dir("sm10");
     let p = d.join("shimatsu.sqlite");
     let a = Connection::open(&p).unwrap();
-    a.execute_batch("CREATE TABLE t(x); BEGIN IMMEDIATE; INSERT INTO t VALUES(1);")
-        .unwrap();
+    support::batch(
+        &a,
+        "CREATE TABLE t(x); BEGIN IMMEDIATE; INSERT INTO t VALUES(1);",
+    );
     let release = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(300));
-        a.execute_batch("COMMIT;").unwrap();
+        support::batch(&a, "COMMIT;");
     });
     let r = db::open(&p, 3000, true);
     release.join().unwrap();
     assert!(r.is_ok(), "{:?}", r.err().map(|e| e.to_string()));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -447,17 +383,16 @@ fn sm11_open_refuses_a_ledger_whose_user_version_was_lost() {
         let c = Connection::open(&p).unwrap();
         c.execute_batch(include_str!("../src/db/0001.sql")).unwrap();
     }
-    // Decision: no guessed recovery; refuse with exit 4 and a stable reason.
-    let e = db::open_and_migrate(&p, &d.join("locks"), 500).unwrap_err();
-    assert_eq!(e.exit(), arkos::exit::Exit::Refused);
+    let e = exits(
+        db::open_and_migrate(&p, &d.join("locks"), 500),
+        Exit::Refused,
+    );
     assert!(
         e.to_string()
             .contains("ledger.inconsistent: tables present but user_version is 0"),
         "{e}"
     );
-    let e = db::open_read(&p, 500).unwrap_err();
-    assert_eq!(e.exit(), arkos::exit::Exit::Refused);
-    let _ = std::fs::remove_dir_all(&d);
+    exits(db::open_read(&p, 500), Exit::Refused);
 }
 
 struct Shared(Arc<Mutex<Vec<u8>>>);
@@ -475,64 +410,34 @@ impl Write for Shared {
 #[test]
 fn sm12_progress_reports_the_files_of_the_last_directory() {
     let mut env = Env::new("sm12");
-    let tree = env.root.join("flat");
-    std::fs::create_dir_all(&tree).unwrap();
+    let tree = support::mkdir(env.root.join("flat"));
     for i in 0..50 {
         std::fs::write(tree.join(format!("f{i}")), b"x").unwrap();
     }
     let buf = Arc::new(Mutex::new(Vec::new()));
     let mut reporter = Reporter::to_writer(Box::new(Shared(buf.clone())), Duration::ZERO);
-    let cfg = Config::default();
-    let log = Logger::new(&env.paths.logs);
-    run_scan_with_progress(
-        &mut env.conn,
-        &env.paths,
-        &cfg,
-        &log,
-        &tree.to_string_lossy(),
-        None,
-        None,
-        ScanMode::Walk,
-        &[],
-        &mut reporter,
-    )
-    .unwrap();
+    scan_with_reporter(&mut env, &tree.to_string_lossy(), &mut reporter).unwrap();
     let text = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
     assert!(text.contains("scanned 50 files"), "{text:?}");
 }
 
-// ---------------------------------------------------------------------------------------------
-// Behaviour added with the fixes.
-// ---------------------------------------------------------------------------------------------
-
 #[test]
 fn s1_read_tx_keeps_one_snapshot_while_another_connection_prunes() {
-    let mut env = Env::new("s1");
-    let tree = small_tree(&env);
+    let (mut env, tree) = small_tree("s1");
     let id = env.scan(&tree).snapshot_id;
-    let reader = db::open_read(&env.paths.db, 1000).unwrap().unwrap();
-    let count = |c: &Connection| -> i64 {
-        c.query_row(
-            "SELECT count(*) FROM arkos_dirs WHERE snapshot_id = ?1",
-            [id],
-            |r| r.get(0),
-        )
-        .unwrap()
-    };
+    let reader = env.reader();
+    let sql = "SELECT count(*) FROM arkos_dirs WHERE snapshot_id = ?1";
+    let count = || support::scalar::<i64>(&reader, sql, [id]);
     let (before, after) = db::read_tx(&reader, || {
-        let before = count(&reader);
+        let before = count();
         // Another connection prunes the snapshot between the two reads.
         retention::prune_completed(&env.conn, None, 0).unwrap();
-        Ok((before, count(&reader)))
+        Ok((before, count()))
     })
     .unwrap();
     assert!(before > 0);
     assert_eq!(before, after);
-    assert_eq!(
-        count(&reader),
-        0,
-        "a read after the transaction sees the prune"
-    );
+    assert_eq!(count(), 0, "a read after the transaction sees the prune");
     assert!(reader.is_autocommit());
 }
 
@@ -549,23 +454,16 @@ fn lock_keys_fold_case_for_drive_letters_only() {
 #[test]
 fn read_verbs_treat_a_missing_ledger_as_empty_or_exit_3() {
     let home = temp_dir("noledger");
-    let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_arkos"))
-            .env("ARKOS_HOME", &home)
-            .args(args)
-            .output()
-            .unwrap()
-    };
+    let run = |args: &[&str]| support::arkos(&home, args);
     let list = run(&["list", "--json"]);
     assert!(list.status.success());
-    assert_eq!(String::from_utf8_lossy(&list.stdout).trim(), "[]");
+    assert_eq!(support::stdout(&list).trim(), "[]");
     assert!(run(&["status", "--probe"]).status.success());
     assert_eq!(run(&["top", "--snapshot", "1"]).status.code(), Some(3));
     assert!(
         !home.join("shimatsu.sqlite").exists(),
         "a read verb must not create the ledger"
     );
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 #[test]
@@ -576,38 +474,25 @@ fn volume_key_accepts_scan_spelling_stored_key_and_missing_dirs() {
     let key = volume_key(&plain).unwrap();
     assert_eq!(volume_key(&format!("{plain}/")).unwrap(), key);
     assert_eq!(volume_key(&key).unwrap(), key);
-    assert_eq!(volume_key("c:").unwrap(), "C:");
-    assert_eq!(volume_key("C:\\").unwrap(), "C:");
+    for spelling in ["c:", "C:\\"] {
+        assert_eq!(volume_key(spelling).unwrap(), "C:");
+    }
     let gone = d.join("gone");
     assert_eq!(
         volume_key(&gone.to_string_lossy()).unwrap(),
         format!("dir:{}", gone.display())
     );
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn a_scan_that_abandons_a_dead_row_stamps_finished_at() {
-    let mut env = Env::new("sm1-finished");
-    let tree = small_tree(&env);
+    let (mut env, tree) = small_tree("sm1-finished");
     let dead = insert_snap(&env.conn, &dir_key(&tree), "r", "running", now());
-    scan_walk(&mut env, &tree.to_string_lossy(), None).unwrap();
-    let finished: Option<i64> = env
-        .conn
-        .query_row(
-            "SELECT finished_at FROM arkos_snapshots WHERE id = ?1",
-            [dead],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert!(finished.is_some());
-    let log = std::fs::read_to_string(env.paths.logs.join("arkos.log")).unwrap();
+    env.scan(&tree);
+    assert!(finished_at(&env.conn, dead).is_some());
+    let log = env.log();
     assert!(log.contains("abandoned_dead_scan"), "{log}");
 }
-
-// ---------------------------------------------------------------------------------------------
-// S-10: heartbeat sidecar
-// ---------------------------------------------------------------------------------------------
 
 fn write_beat(lock_path: &std::path::Path, beat: i64) {
     let hb = arkos::lock::heartbeat_path(lock_path);
@@ -618,7 +503,7 @@ fn write_beat(lock_path: &std::path::Path, beat: i64) {
 #[test]
 fn s10_the_sidecar_exists_while_the_lock_is_held_and_goes_with_it() {
     let env = Env::new("s10a");
-    let held = VolumeLock::acquire(&env.paths.locks, "dir:/hb", 200).unwrap();
+    let held = env.lock("dir:/hb", 200).unwrap();
     let info = arkos::lock::read_heartbeat(&held.path).expect("sidecar readable");
     assert_eq!(info.pid, std::process::id());
     assert!(info.stalled_for(now()).is_none());
@@ -631,7 +516,7 @@ fn s10_the_sidecar_exists_while_the_lock_is_held_and_goes_with_it() {
 #[test]
 fn s10_a_partial_or_missing_sidecar_reads_as_unknown() {
     let env = Env::new("s10b");
-    let held = VolumeLock::acquire(&env.paths.locks, "dir:/hb", 200).unwrap();
+    let held = env.lock("dir:/hb", 200).unwrap();
     let hb = arkos::lock::heartbeat_path(&held.path);
     std::fs::write(&hb, "pid=12 sta").unwrap();
     assert!(arkos::lock::read_heartbeat(&held.path).is_none());
@@ -642,8 +527,8 @@ fn s10_a_partial_or_missing_sidecar_reads_as_unknown() {
 #[test]
 fn s10_busy_names_the_pid_and_reports_a_stall() {
     let env = Env::new("s10c");
-    let held = VolumeLock::acquire(&env.paths.locks, "dir:/hb", 200).unwrap();
-    let fresh = VolumeLock::acquire(&env.paths.locks, "dir:/hb", 50).unwrap_err();
+    let held = env.lock("dir:/hb", 200).unwrap();
+    let fresh = env.lock("dir:/hb", 50).unwrap_err();
     let msg = fresh.to_string();
     assert!(
         msg.contains(&format!("pid {}", std::process::id())),
@@ -652,7 +537,7 @@ fn s10_busy_names_the_pid_and_reports_a_stall() {
     assert!(!msg.contains("stalled"), "{msg}");
 
     write_beat(&held.path, now() - 300);
-    let stale = VolumeLock::acquire(&env.paths.locks, "dir:/hb", 50).unwrap_err();
+    let stale = env.lock("dir:/hb", 50).unwrap_err();
     let msg = stale.to_string();
     assert!(msg.contains("pid 4242"), "{msg}");
     assert!(msg.contains("stalled"), "{msg}");

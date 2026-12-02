@@ -2,7 +2,7 @@
 
 use crate::db::{map_db_err, read_tx};
 use crate::exit::Result;
-use crate::top::require_complete_snapshot;
+use crate::top::{collect_rows, require_complete_snapshot};
 use rusqlite::{params, Connection};
 use serde::Serialize;
 
@@ -75,9 +75,9 @@ fn extension_totals(
     total_bytes: i64,
 ) -> Result<Vec<ExtStat>> {
     let top_ext = i64::try_from(top_ext).unwrap_or(i64::MAX);
-    let mut stmt = conn
-        .prepare(
-            "WITH totals AS (
+    collect_rows(
+        conn,
+        "WITH totals AS (
                  SELECT ext, COUNT(*) AS files, SUM(size) AS bytes
                  FROM arkos_files WHERE snapshot_id = ?1 GROUP BY ext
              ), ranked AS (
@@ -88,10 +88,8 @@ fn extension_totals(
              UNION ALL
              SELECT '(none)', files, bytes FROM totals WHERE ext IS NULL
              ORDER BY bytes DESC, ext ASC",
-        )
-        .map_err(map_db_err)?;
-    let rows = stmt
-        .query_map(params![snapshot_id, top_ext], |r| {
+        params![snapshot_id, top_ext],
+        |r| {
             let bytes: i64 = r.get(2)?;
             let share_pct = if total_bytes == 0 {
                 0.0
@@ -104,9 +102,8 @@ fn extension_totals(
                 bytes,
                 share_pct,
             })
-        })
-        .map_err(map_db_err)?;
-    rows.collect::<rusqlite::Result<_>>().map_err(map_db_err)
+        },
+    )
 }
 
 fn age_totals(conn: &Connection, snapshot_id: i64, reference_time: i64) -> Result<Vec<AgeBucket>> {
@@ -135,9 +132,9 @@ fn age_totals(conn: &Connection, snapshot_id: i64, reference_time: i64) -> Resul
         .query(params![snapshot_id, reference_time])
         .map_err(map_db_err)?;
     while let Some(row) = rows.next().map_err(map_db_err)? {
-        let index: usize = row.get(0).map_err(map_db_err)?;
-        buckets[index].files = row.get(1).map_err(map_db_err)?;
-        buckets[index].bytes = row.get(2).map_err(map_db_err)?;
+        let bucket = &mut buckets[row.get::<_, usize>(0).map_err(map_db_err)?];
+        bucket.files = row.get(1).map_err(map_db_err)?;
+        bucket.bytes = row.get(2).map_err(map_db_err)?;
     }
     if buckets[5].files == 0 {
         buckets.pop();

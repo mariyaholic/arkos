@@ -7,8 +7,7 @@ use support::Env;
 #[test]
 fn report_has_a_nested_map_with_hover_titles_and_no_scripts() {
     let mut env = Env::new("treemap");
-    let tree = env.root.join("tree");
-    std::fs::create_dir_all(&tree).unwrap();
+    let tree = support::mkdir(env.root.join("tree"));
     generate(
         &tree,
         &Spec {
@@ -60,8 +59,7 @@ fn report_has_a_nested_map_with_hover_titles_and_no_scripts() {
 #[test]
 fn map_scales_with_depth_and_stays_bounded() {
     let mut env = Env::new("treemap-depth");
-    let tree = env.root.join("tree");
-    std::fs::create_dir_all(&tree).unwrap();
+    let tree = support::mkdir(env.root.join("tree"));
     generate(
         &tree,
         &Spec {
