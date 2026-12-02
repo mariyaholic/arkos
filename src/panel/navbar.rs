@@ -2,9 +2,9 @@
 
 use super::theme::{Palette, RADIUS_SM};
 use eframe::egui::{
-    self, pos2, vec2, Color32, CursorIcon, Event, FontId, Frame, Key, KeyboardShortcut, Modifiers,
-    PointerButton, Rect, Sense, Stroke, StrokeKind, TextureId, TopBottomPanel, Ui, Vec2,
-    ViewportCommand, WidgetInfo, WidgetType,
+    self, pos2, vec2, Color32, CursorIcon, Event, FontId, Frame, Key, Modifiers, PointerButton,
+    Rect, Sense, Stroke, StrokeKind, TextureId, TopBottomPanel, Ui, Vec2, ViewportCommand,
+    WidgetInfo, WidgetType,
 };
 
 pub const HEIGHT: f32 = 44.0;
@@ -20,7 +20,7 @@ const BRAND_GAP: f32 = 8.0;
 const TAB_GAP: f32 = 10.0;
 const NAME: &str = "Arkos";
 const MAXIMIZE_FRAME_BUDGET: u8 = 8;
-const CLOSE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Q);
+const CLOSE_MODIFIERS: [Modifiers; 3] = [Modifiers::COMMAND, Modifiers::CTRL, Modifiers::MAC_CMD];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum Tab {
@@ -77,10 +77,9 @@ impl NavbarState {
         if let Some(maximized) = observed {
             self.maximized = maximized;
         }
-        if !self.maximized {
-            if let Some(size) = self.pending_inner_size.take() {
-                ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
-            }
+        if let Some(size) = self.pending_inner_size.filter(|_| !self.maximized) {
+            self.pending_inner_size = None;
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
         }
     }
 
@@ -139,36 +138,30 @@ pub fn show(
 
 fn draw(ui: &Ui, p: &Palette, logo: TextureId, state: &mut NavbarState) -> NavbarLayout {
     let navbar_rect = ui.max_rect();
-    let center = navbar_rect.center().y;
-    let start = navbar_rect.left() + HORIZONTAL_PADDING;
-    let bounds = |x, size: Vec2| Rect::from_min_size(pos2(x, center - size.y * 0.5), size);
-    let logo_rect = bounds(start, Vec2::splat(LOGO_SIZE));
+    let bounds =
+        |x, size: Vec2| Rect::from_min_size(pos2(x, navbar_rect.center().y - size.y * 0.5), size);
     let painter = ui.painter();
-    painter.image(
-        logo,
-        logo_rect,
-        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-        Color32::WHITE,
+    let logo_rect = bounds(
+        navbar_rect.left() + HORIZONTAL_PADDING,
+        Vec2::splat(LOGO_SIZE),
     );
+    let uv = Rect::from_min_size(egui::Pos2::ZERO, Vec2::splat(1.0));
+    painter.image(logo, logo_rect, uv, Color32::WHITE);
     let name = painter.layout_no_wrap(NAME.into(), FontId::proportional(15.0), p.text_bright);
     let name_rect = bounds(logo_rect.right() + BRAND_GAP, name.size());
     painter.galley(name_rect.min, name, p.text_bright);
 
-    let right = navbar_rect.right() - HORIZONTAL_PADDING;
-    let controls_start = right - 3.0 * CONTROL_WIDTH - 2.0 * GAP;
+    let controls_start = navbar_rect.right() - HORIZONTAL_PADDING - 3.0 * CONTROL_WIDTH - 2.0 * GAP;
     let control_rects = std::array::from_fn(|index| {
-        let x = controls_start + index as f32 * (CONTROL_WIDTH + GAP);
-        bounds(x, vec2(CONTROL_WIDTH, CONTROL_HEIGHT))
-    });
-
-    let tabs_start = name_rect.right() + TAB_GAP;
-    let labels = Tab::ALL.map(|tab| {
-        painter.layout_no_wrap(
-            tab.label().into(),
-            FontId::proportional(14.0),
-            Color32::PLACEHOLDER,
+        bounds(
+            controls_start + index as f32 * (CONTROL_WIDTH + GAP),
+            vec2(CONTROL_WIDTH, CONTROL_HEIGHT),
         )
     });
+    let tabs_start = name_rect.right() + TAB_GAP;
+    let font = FontId::proportional(14.0);
+    let labels = Tab::ALL
+        .map(|tab| painter.layout_no_wrap(tab.label().into(), font.clone(), Color32::PLACEHOLDER));
     let label_widths = labels.each_ref().map(|label| label.size().x.ceil());
     let label_width = label_widths.iter().sum::<f32>();
     let tab_count = Tab::ALL.len() as f32;
@@ -199,7 +192,7 @@ fn draw(ui: &Ui, p: &Palette, logo: TextureId, state: &mut NavbarState) -> Navba
         response.widget_info(|| {
             WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, tab.label())
         });
-        let color = if selected {
+        let (fill, color) = if selected {
             let fill = if ui.visuals().dark_mode {
                 p.bg_panel_2
             } else {
@@ -210,18 +203,11 @@ fn draw(ui: &Ui, p: &Palette, logo: TextureId, state: &mut NavbarState) -> Navba
             } else {
                 p.gold_dim
             };
-            painter.rect(
-                rect,
-                RADIUS_SM,
-                fill,
-                Stroke::new(1.0_f32, line),
-                StrokeKind::Inside,
-            );
-            p.gold_bright
+            (Some((fill, line)), p.gold_bright)
         } else {
-            hover_background(ui, p, &response);
-            p.text
+            (hover_style(p, &response), p.text)
         };
+        paint_button(ui, rect, fill);
         painter.with_clip_rect(rect).galley(
             rect.center() - label.size() * 0.5,
             label.clone(),
@@ -263,7 +249,7 @@ fn draw(ui: &Ui, p: &Palette, logo: TextureId, state: &mut NavbarState) -> Navba
             .on_hover_cursor(CursorIcon::PointingHand)
             .on_hover_text(tooltip);
         response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
-        hover_background(ui, p, &response);
+        paint_button(ui, rect, hover_style(p, &response));
         draw_control(ui, rect, index, state.maximized, p.text_bright);
         if response.clicked() {
             match index {
@@ -302,13 +288,18 @@ fn draw(ui: &Ui, p: &Palette, logo: TextureId, state: &mut NavbarState) -> Navba
     }
 }
 
-fn hover_background(ui: &Ui, p: &Palette, response: &egui::Response) {
-    if response.hovered() || response.has_focus() || response.is_pointer_button_down_on() {
+fn hover_style(p: &Palette, response: &egui::Response) -> Option<(Color32, Color32)> {
+    (response.hovered() || response.has_focus() || response.is_pointer_button_down_on())
+        .then_some((p.bg_panel_2, p.line_strong))
+}
+
+fn paint_button(ui: &Ui, rect: Rect, style: Option<(Color32, Color32)>) {
+    if let Some((fill, line)) = style {
         ui.painter().rect(
-            response.rect,
+            rect,
             RADIUS_SM,
-            p.bg_panel_2,
-            Stroke::new(1.0_f32, p.line_strong),
+            fill,
+            Stroke::new(1.0_f32, line),
             StrokeKind::Inside,
         );
     }
@@ -324,16 +315,14 @@ fn draw_control(ui: &Ui, rect: Rect, index: usize, maximized: bool, color: Color
         1 if maximized => {
             let front = Rect::from_min_max(center + vec2(-5.0, -2.0), center + vec2(2.0, 5.0));
             painter.rect_stroke(front, 0, stroke, StrokeKind::Inside);
-            painter.line(
-                vec![
-                    center + vec2(-2.0, -2.0),
-                    center + vec2(-2.0, -5.0),
-                    center + vec2(5.0, -5.0),
-                    center + vec2(5.0, 2.0),
-                    center + vec2(2.0, 2.0),
-                ],
-                stroke,
-            )
+            let back = [
+                (-2.0, -2.0),
+                (-2.0, -5.0),
+                (5.0, -5.0),
+                (5.0, 2.0),
+                (2.0, 2.0),
+            ];
+            painter.line(back.map(|(x, y)| center + vec2(x, y)).to_vec(), stroke)
         }
         1 => painter.rect_stroke(glyph, 0, stroke, StrokeKind::Inside),
         _ => {
@@ -360,9 +349,9 @@ fn shortcuts(ctx: &egui::Context, state: &mut NavbarState) {
             let action = match key {
                 Key::F11 if modifiers.is_none() => &mut maximize,
                 Key::Q
-                    if [CLOSE.modifiers, Modifiers::CTRL, Modifiers::MAC_CMD]
-                        .into_iter()
-                        .any(|binding| modifiers.matches_exact(binding)) =>
+                    if CLOSE_MODIFIERS
+                        .iter()
+                        .any(|&binding| modifiers.matches_exact(binding)) =>
                 {
                     &mut close
                 }
@@ -389,15 +378,14 @@ mod tests {
         maximized: Option<bool>,
         draw: impl FnMut(&egui::Context),
     ) -> Vec<ViewportCommand> {
+        let root = egui::ViewportId::ROOT;
         let mut input = egui::RawInput::default();
-        input
-            .viewports
-            .entry(egui::ViewportId::ROOT)
-            .or_default()
-            .maximized = maximized;
-        ctx.run(input, draw).viewport_output[&egui::ViewportId::ROOT]
+        input.viewports.entry(root).or_default().maximized = maximized;
+        ctx.run(input, draw)
+            .viewport_output
+            .remove(&root)
+            .unwrap()
             .commands
-            .clone()
     }
 
     #[test]

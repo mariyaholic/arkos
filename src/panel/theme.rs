@@ -43,10 +43,7 @@ const fn rgb(hex: u32) -> Color32 {
 }
 
 pub fn palette(theme: PanelTheme) -> &'static Palette {
-    match theme {
-        PanelTheme::Dark => &DARK,
-        PanelTheme::Light => &LIGHT,
-    }
+    [&DARK, &LIGHT][usize::from(theme == PanelTheme::Light)]
 }
 
 pub fn visuals(theme: PanelTheme) -> egui::Visuals {
@@ -101,9 +98,10 @@ pub fn apply(ctx: &egui::Context, theme: PanelTheme) {
     });
     ctx.set_visuals(visuals(theme));
     ctx.style_mut(|style| {
-        style.spacing.item_spacing = vec2(8.0, 6.0);
-        style.spacing.button_padding = vec2(12.0, 6.0);
-        style.spacing.interact_size.y = 32.0;
+        let spacing = &mut style.spacing;
+        spacing.item_spacing = vec2(8.0, 6.0);
+        spacing.button_padding = vec2(12.0, 6.0);
+        spacing.interact_size.y = 32.0;
     });
 }
 
@@ -112,15 +110,15 @@ mod tests {
     use super::*;
 
     fn luminance(color: Color32) -> f64 {
-        let linear = |channel: u8| {
+        let [r, g, b] = [color.r(), color.g(), color.b()].map(|channel| {
             let srgb = f64::from(channel) / 255.0;
             if srgb <= 0.04045 {
                 srgb / 12.92
             } else {
                 ((srgb + 0.055) / 1.055).powf(2.4)
             }
-        };
-        0.2126 * linear(color.r()) + 0.7152 * linear(color.g()) + 0.0722 * linear(color.b())
+        });
+        0.2126 * r + 0.7152 * g + 0.0722 * b
     }
 
     #[test]
@@ -128,8 +126,7 @@ mod tests {
         for p in [DARK, LIGHT] {
             for fg in [p.text, p.text_bright, p.muted, p.lavender] {
                 for bg in [p.bg_ground, p.bg_panel, p.bg_panel_2] {
-                    let a = luminance(fg);
-                    let b = luminance(bg);
+                    let (a, b) = (luminance(fg), luminance(bg));
                     let contrast = (a.max(b) + 0.05) / (a.min(b) + 0.05);
                     assert!(contrast >= 4.5, "{fg:?} on {bg:?}: {contrast:.2}:1");
                 }

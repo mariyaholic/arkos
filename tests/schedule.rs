@@ -8,11 +8,13 @@ use support::temp_dir;
 
 fn arkos(home: &Path, args: &[&str], quiet_test: Option<&str>) -> Output {
     let mut cmd = support::cli(home);
-    cmd.env_remove("ARKOS_QUIET_TEST");
-    if let Some(value) = quiet_test {
-        cmd.env("ARKOS_QUIET_TEST", value);
+    match quiet_test {
+        Some(value) => cmd.env("ARKOS_QUIET_TEST", value),
+        None => cmd.env_remove("ARKOS_QUIET_TEST"),
     }
-    cmd.args(args).output().unwrap()
+    .args(args)
+    .output()
+    .unwrap()
 }
 
 fn text(out: &Output) -> String {
@@ -20,7 +22,7 @@ fn text(out: &Output) -> String {
 }
 
 fn state(home: &Path) -> serde_json::Value {
-    serde_json::from_slice(&std::fs::read(home.join("schedule.json")).unwrap()).unwrap()
+    support::read_json(home.join("schedule.json"))
 }
 
 fn snapshots(home: &Path) -> Vec<(i64, Option<String>)> {
@@ -41,13 +43,11 @@ fn a_run_takes_a_labelled_snapshot_and_prunes_to_keep() {
     let volume = tree.to_string_lossy().into_owned();
 
     for _ in 0..3 {
-        let out = arkos(
-            &home,
-            &["schedule", "run", "--volume", &volume, "--keep", "2"],
-            None,
-        );
-        assert!(out.status.success(), "{}", text(&out));
-        assert!(text(&out).contains("snapshot="), "{}", text(&out));
+        let args = ["schedule", "run", "--volume", &volume, "--keep", "2"];
+        let out = arkos(&home, &args, None);
+        let text = text(&out);
+        assert!(out.status.success(), "{text}");
+        assert!(text.contains("snapshot="), "{text}");
     }
     let rows = snapshots(&home);
     assert_eq!(rows.len(), 2, "keep 2: {rows:?}");
@@ -107,18 +107,15 @@ fn the_run_uses_the_home_the_task_recorded() {
     let volume = tree.to_string_lossy().into_owned();
     let task_home_arg = task_home.to_string_lossy().into_owned();
 
-    let out = arkos(
-        &shell_home,
-        &[
-            "schedule",
-            "run",
-            "--volume",
-            &volume,
-            "--home",
-            &task_home_arg,
-        ],
-        None,
-    );
+    let args = [
+        "schedule",
+        "run",
+        "--volume",
+        &volume,
+        "--home",
+        &task_home_arg,
+    ];
+    let out = arkos(&shell_home, &args, None);
     assert!(out.status.success(), "{}", text(&out));
     assert_eq!(snapshots(&task_home).len(), 1);
     assert!(!shell_home.join("shimatsu.sqlite").exists());
@@ -136,8 +133,9 @@ fn install_is_windows_only_and_status_says_so() {
     let status = arkos(&home, &["schedule", "status", "--json"], None);
     assert!(status.status.success(), "{}", text(&status));
     let json = support::json(&status);
-    assert_eq!(json["registered"], serde_json::Value::Null);
-    assert_eq!(json["plan"], serde_json::Value::Null);
+    for field in ["registered", "plan"] {
+        assert_eq!(json[field], serde_json::Value::Null, "{field}");
+    }
 
     let removed = arkos(&home, &["schedule", "remove"], None);
     assert!(removed.status.success());

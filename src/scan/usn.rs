@@ -7,10 +7,12 @@ use crate::scan::paths::{
     attrs_are_placeholder, matches_any_exclude, normalize_display_path, normalize_ext,
 };
 use crate::scan::walk::{
-    commit_due, modified_epoch, ScanFilter, WalkStats, INSERT_DIR, INSERT_FILE, MAX_LOGGED_NAMES,
+    commit_due, modified_epoch, root_name, ScanFilter, WalkStats, INSERT_DIR, INSERT_FILE,
+    MAX_LOGGED_NAMES,
 };
 use rusqlite::{params, Connection};
 use std::collections::HashMap;
+use std::fmt;
 use std::io;
 use std::path::Path;
 use std::time::Instant;
@@ -43,7 +45,6 @@ pub fn filetime_to_unix(ft: u64) -> i64 {
 pub struct UsnRecord {
     pub frn: u64,
     pub parent: u64,
-    /// Update sequence number of the record.
     pub usn: i64,
     pub attrs: u32,
     /// USN record time as a FILETIME. This is the time of the last change, not of the last write.
@@ -63,14 +64,8 @@ impl UsnRecord {
     }
 }
 
-fn u16_at(b: &[u8], o: usize) -> u16 {
-    u16::from_le_bytes([b[o], b[o + 1]])
-}
-fn u32_at(b: &[u8], o: usize) -> u32 {
-    u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
-}
-fn u64_at(b: &[u8], o: usize) -> u64 {
-    u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
+fn bytes<const N: usize>(buf: &[u8], offset: usize) -> [u8; N] {
+    buf[offset..offset + N].try_into().unwrap()
 }
 
 /// Parse one `FSCTL_ENUM_USN_DATA` output buffer: an 8-byte next-FRN followed by records.
@@ -90,35 +85,32 @@ pub fn parse_usn_buffer(
     })?;
     let next = u64::from_le_bytes(*header);
     while rest.len() >= 60 {
-        let len = u32_at(rest, 0) as usize;
+        let len = u32::from_le_bytes(bytes(rest, 0)) as usize;
         let Some((record, tail)) = rest.split_at_checked(len).filter(|_| len >= 60) else {
             break;
         };
         rest = tail;
-        let (start, len) = (
-            usize::from(u16_at(record, 58)),
-            usize::from(u16_at(record, 56)),
-        );
-        if u16_at(record, 4) != 2 || len & 1 != 0 || start + len > record.len() {
+        let start = u16::from_le_bytes(bytes(record, 58)) as usize;
+        let len = u16::from_le_bytes(bytes(record, 56)) as usize;
+        if u16::from_le_bytes(bytes(record, 4)) != 2 || len & 1 != 0 || start + len > record.len() {
             continue;
         }
-        let units: Vec<u16> = record[start..start + len]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .copied()
-            .map(u16::from_le_bytes)
+        let units = record[start..start + len].as_chunks::<2>().0;
+        let mut valid_unicode = true;
+        let name = char::decode_utf16(units.iter().copied().map(u16::from_le_bytes))
+            .map(|ch| {
+                ch.unwrap_or_else(|_| {
+                    valid_unicode = false;
+                    char::REPLACEMENT_CHARACTER
+                })
+            })
             .collect();
-        let (name, valid_unicode) = match String::from_utf16(&units) {
-            Ok(name) => (name, true),
-            Err(_) => (String::from_utf16_lossy(&units), false),
-        };
         if !f(UsnRecord {
-            frn: u64_at(record, 8),
-            parent: u64_at(record, 16),
-            usn: u64_at(record, 24) as i64,
-            attrs: u32_at(record, 52),
-            timestamp: u64_at(record, 32),
+            frn: u64::from_le_bytes(bytes(record, 8)),
+            parent: u64::from_le_bytes(bytes(record, 16)),
+            usn: i64::from_le_bytes(bytes(record, 24)),
+            attrs: u32::from_le_bytes(bytes(record, 52)),
+            timestamp: u64::from_le_bytes(bytes(record, 32)),
             name,
             valid_unicode,
         }) {
@@ -135,7 +127,6 @@ pub struct FileStat {
     pub mtime: i64,
 }
 
-/// What the scan needs from a volume: enumeration and per-file stat by FRN.
 pub trait UsnSource {
     /// Visit every record on the volume, in FRN order. The visitor returns `false` to stop early.
     fn enumerate(&self, f: &mut dyn FnMut(UsnRecord) -> bool) -> io::Result<()>;
@@ -143,7 +134,6 @@ pub trait UsnSource {
     fn stat(&self, frn: u64) -> io::Result<FileStat>;
 }
 
-/// Result of an MFT scan attempt.
 #[derive(Debug)]
 pub enum UsnScan {
     Done(Box<(WalkStats, MftDiag)>),
@@ -151,7 +141,6 @@ pub enum UsnScan {
     TooManyDirs,
 }
 
-/// What the MFT reader saw, for the scan log of an experimental run.
 #[derive(Debug, Default, Clone)]
 pub struct MftDiag {
     /// Lowest and highest USN among the records seen in phase 1, with the range asked for.
@@ -172,37 +161,36 @@ pub struct MftDiag {
     pub finalize_ms: u64,
 }
 
-/// Most orphan parent FRNs kept for the log.
 const MAX_ORPHAN_SAMPLE: usize = 10;
 
-impl std::fmt::Display for MftDiag {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for MftDiag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let usn = match (self.usn_min, self.usn_max) {
             (Some(lo), Some(hi)) => format!("{lo}..{hi}"),
             _ => "none".to_owned(),
         };
-        let orphans: Vec<String> = self
+        let orphans: Vec<_> = self
             .orphan_parents
             .iter()
             .map(|p| format!("{p:#x}"))
             .collect();
-        write!(
-            f,
-            "mft_diag usn_seen={usn} usn_asked=0..max records_phase1={} records_phase2={} dirs={} \
-             orphan_dirs={} orphan_parent_frns=[{}] late_files={} phase1_ms={} resolve_ms={} \
-             dirs_ms={} phase2_ms={} finalize_ms={}",
-            self.records_phase1,
-            self.records_phase2,
-            self.dirs,
-            self.orphan_dirs,
-            orphans.join(","),
-            self.late_files,
-            self.phase1_ms,
-            self.resolve_ms,
-            self.dirs_ms,
-            self.phase2_ms,
-            self.finalize_ms
-        )
+        write!(f, "mft_diag usn_seen={usn} usn_asked=0..max")?;
+        macro_rules! fields {
+            ($($field:ident),* $(,)?) => {
+                $(write!(f, concat!(" ", stringify!($field), "={}"), self.$field)?;)*
+            };
+        }
+        fields!(records_phase1, records_phase2, dirs, orphan_dirs);
+        write!(f, " orphan_parent_frns=[{}]", orphans.join(","))?;
+        fields!(
+            late_files,
+            phase1_ms,
+            resolve_ms,
+            dirs_ms,
+            phase2_ms,
+            finalize_ms
+        );
+        Ok(())
     }
 }
 
@@ -258,7 +246,12 @@ pub fn scan_with_source(
     let mut nodes = HashMap::new();
     let mut bad_names: Vec<(u64, u64, String)> = Vec::new();
     let mut diag = MftDiag::default();
-    let t_phase1 = Instant::now();
+    let mut phase = Instant::now();
+    let mut phase_ms = || {
+        std::mem::replace(&mut phase, Instant::now())
+            .elapsed()
+            .as_millis() as u64
+    };
     src.enumerate(&mut |rec| {
         diag.records_phase1 += 1;
         diag.usn_min = Some(diag.usn_min.map_or(rec.usn, |m| m.min(rec.usn)));
@@ -273,19 +266,14 @@ pub fn scan_with_source(
         nodes.len() <= dir_limit
     })
     .map_err(enum_err)?;
-    diag.phase1_ms = t_phase1.elapsed().as_millis() as u64;
+    diag.phase1_ms = phase_ms();
     if nodes.len() > dir_limit {
         return Ok(UsnScan::TooManyDirs);
     }
-    let t_resolve = Instant::now();
 
     // Resolve every directory to a path, counting each excluded or orphaned directory once.
     let root_display = normalize_display_path(root);
-    let root_name = root
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| root_display.clone());
+    let root_name = root_name(root, &root_display);
     let mut resolved = HashMap::with_capacity(nodes.len() + 1);
     resolved.insert(root_frn, Res::Dir(root_display.clone(), 0));
     let mut frns: Vec<_> = nodes.keys().copied().collect();
@@ -333,8 +321,7 @@ pub fn scan_with_source(
         resolved.insert(frn, Res::Excluded);
     }
 
-    diag.resolve_ms = t_resolve.elapsed().as_millis() as u64;
-    let t_dirs = Instant::now();
+    diag.resolve_ms = phase_ms();
 
     let mut dirs: Vec<_> = resolved
         .iter()
@@ -383,8 +370,7 @@ pub fn scan_with_source(
     drop(nodes);
 
     diag.dirs = stats.dirs;
-    diag.dirs_ms = t_dirs.elapsed().as_millis() as u64;
-    let t_phase2 = Instant::now();
+    diag.dirs_ms = phase_ms();
 
     let mut totals: HashMap<i64, (i64, i64)> = HashMap::new();
     let mut db_err = None;
@@ -444,8 +430,7 @@ pub fn scan_with_source(
     if let Some(e) = db_err {
         return Err(e);
     }
-    diag.phase2_ms = t_phase2.elapsed().as_millis() as u64;
-    let t_finalize = Instant::now();
+    diag.phase2_ms = phase_ms();
 
     let mut update = conn
         .prepare_cached("UPDATE arkos_dirs SET bytes = ?1, files = ?2 WHERE id = ?3")
@@ -456,7 +441,7 @@ pub fn scan_with_source(
             .map_err(map_db_err)?;
     }
     tx.commit().map_err(map_db_err)?;
-    diag.finalize_ms = t_finalize.elapsed().as_millis() as u64;
+    diag.finalize_ms = phase_ms();
 
     stats.non_unicode.sort();
     Ok(UsnScan::Done(Box::new((stats, diag))))
@@ -466,6 +451,7 @@ pub fn scan_with_source(
 mod tests {
     use super::*;
     use crate::db::migrate;
+    use crate::top::collect_rows;
 
     const ROOT: u64 = 5;
 
@@ -481,8 +467,8 @@ mod tests {
         b[52..56].copy_from_slice(&attrs.to_le_bytes());
         b[56..58].copy_from_slice(&(name_bytes as u16).to_le_bytes());
         b[58..60].copy_from_slice(&60u16.to_le_bytes());
-        for (i, u) in name.iter().enumerate() {
-            b[60 + i * 2..62 + i * 2].copy_from_slice(&u.to_le_bytes());
+        for (slot, u) in b[60..].as_chunks_mut::<2>().0.iter_mut().zip(name) {
+            *slot = u.to_le_bytes();
         }
         b
     }
@@ -490,14 +476,20 @@ mod tests {
     #[test]
     fn parses_records_and_resume_frn() {
         let mut buf = 777u64.to_le_bytes().to_vec();
-        let n: Vec<u16> = "a.txt".encode_utf16().collect();
-        buf.extend(record_bytes(10, ROOT, 0x20, &n));
-        let bad = [0x0062u16, 0xD800, 0x0063]; // unpaired surrogate
-        buf.extend(record_bytes(11, ROOT, 0x10, &bad));
-        // A version 3 record is skipped by length.
-        let mut v3 = record_bytes(12, ROOT, 0x20, &n);
-        v3[4..6].copy_from_slice(&3u16.to_le_bytes());
-        buf.extend(v3);
+        for (version, frn, attrs, name) in [
+            (
+                2u16,
+                10,
+                0x20,
+                &"a.txt".encode_utf16().collect::<Vec<_>>()[..],
+            ),
+            (2, 11, 0x10, &[0x0062, 0xD800, 0x0063]),
+            (3, 12, 0x20, &"a.txt".encode_utf16().collect::<Vec<_>>()[..]),
+        ] {
+            let mut record = record_bytes(frn, ROOT, attrs, name);
+            record[4..6].copy_from_slice(&version.to_le_bytes());
+            buf.extend(record);
+        }
 
         let mut seen = Vec::new();
         let (next, stopped) = parse_usn_buffer(&buf, &mut |r| {
@@ -550,13 +542,13 @@ mod tests {
         }
 
         fn stat(&self, frn: u64) -> io::Result<FileStat> {
-            match self.sizes.get(&frn) {
-                Some(&size) => Ok(FileStat {
+            self.sizes
+                .get(&frn)
+                .map(|&size| FileStat {
                     size,
                     mtime: 1_700_000_000,
-                }),
-                None => Err(io::Error::from(io::ErrorKind::PermissionDenied)),
-            }
+                })
+                .ok_or_else(|| io::ErrorKind::PermissionDenied.into())
         }
     }
 
@@ -573,9 +565,7 @@ mod tests {
     }
 
     fn fake() -> Fake {
-        let dir = 0x10;
-        let file = 0x20;
-        let reparse_dir = 0x10 | 0x400;
+        let (dir, file, reparse_dir) = (ATTR_DIRECTORY, 0x20, ATTR_DIRECTORY | ATTR_REPARSE_POINT);
         let mut bad = rec(30, 10, file, "b\u{fffd}d");
         bad.valid_unicode = false;
         Fake {
@@ -650,45 +640,40 @@ mod tests {
         let (conn, id) = setup();
         let (stats, diag) = done(scan(&conn, id, &fake(), &globs, DIR_LIMIT));
 
-        let dirs: Vec<(String, i32, Option<i64>)> = conn
-            .prepare("SELECT path, depth, parent_id FROM arkos_dirs WHERE snapshot_id = ?1 ORDER BY depth, path")
-            .unwrap()
-            .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .unwrap()
-            .map(|r| r.unwrap())
-            .collect();
+        let dirs: Vec<(String, i32, Option<i64>)> = collect_rows(
+            &conn, "SELECT path, depth, parent_id FROM arkos_dirs WHERE snapshot_id = ?1 ORDER BY depth, path",
+            [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
         let paths: Vec<&str> = dirs.iter().map(|d| d.0.as_str()).collect();
         assert_eq!(paths, vec!["C:\\", "C:\\a", "C:\\a\\b"]);
         assert!(dirs[0].2.is_none() && dirs[1].2.is_some() && dirs[2].2.is_some());
 
-        let mut files: Vec<(String, i64, Option<String>)> = conn
-            .prepare(
-                "SELECT d.path || '|' || f.name, f.size, f.ext FROM arkos_files f
-                 JOIN arkos_dirs d ON d.id = f.dir_id ORDER BY 1",
-            )
-            .unwrap()
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .unwrap()
-            .map(|r| r.unwrap())
-            .collect();
+        let mut files: Vec<(String, i64, Option<String>)> = collect_rows(
+            &conn,
+            "SELECT d.path || '|' || f.name, f.size, f.ext FROM arkos_files f
+                    JOIN arkos_dirs d ON d.id = f.dir_id ORDER BY 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
         files.sort();
+        let files: Vec<_> = files
+            .iter()
+            .map(|(path, size, ext)| (path.as_str(), *size, ext.as_deref()))
+            .collect();
         assert_eq!(
             files,
-            vec![
-                (
-                    "C:\\a\\b|g.tar.GZ".to_owned(),
-                    200,
-                    Some("tar.gz".to_owned())
-                ),
-                ("C:\\a|f1.txt".to_owned(), 100, Some("txt".to_owned())),
-                ("C:\\|link".to_owned(), 0, None),
+            [
+                (r"C:\a\b|g.tar.GZ", 200, Some("tar.gz")),
+                (r"C:\a|f1.txt", 100, Some("txt")),
+                (r"C:\|link", 0, None),
             ]
         );
-        let a: (i64, i64) = conn
+        let a = conn
             .query_row(
                 "SELECT bytes, files FROM arkos_dirs WHERE path = 'C:\\a'",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
             )
             .unwrap();
         assert_eq!(a, (100, 1));
@@ -753,6 +738,14 @@ mod tests {
         assert_eq!(diag.late_files, 1);
     }
 
+    fn value<T: rusqlite::types::FromSql>(
+        conn: &Connection,
+        sql: &str,
+        args: impl rusqlite::Params,
+    ) -> T {
+        conn.query_row(sql, args, |r| r.get(0)).unwrap()
+    }
+
     #[test]
     fn a_cloud_placeholder_keeps_its_logical_size_and_is_counted() {
         let (conn, id) = setup();
@@ -769,13 +762,11 @@ mod tests {
         };
         let (stats, _) = done(scan(&conn, id, &src, &[], DIR_LIMIT));
         assert_eq!((stats.files, stats.bytes, stats.placeholders), (2, 4096, 1));
-        let ext: Option<String> = conn
-            .query_row(
-                "SELECT ext FROM arkos_files WHERE name = 'online.docx'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let ext: Option<String> = value(
+            &conn,
+            "SELECT ext FROM arkos_files WHERE name = 'online.docx'",
+            [],
+        );
         assert_eq!(ext.as_deref(), Some("docx"));
     }
 
@@ -786,13 +777,11 @@ mod tests {
             scan(&conn, id, &fake(), &[], 3).unwrap(),
             UsnScan::TooManyDirs
         ));
-        let n: i64 = conn
-            .query_row(
-                "SELECT count(*) FROM arkos_dirs WHERE snapshot_id = ?1",
-                [id],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let n: i64 = value(
+            &conn,
+            "SELECT count(*) FROM arkos_dirs WHERE snapshot_id = ?1",
+            [id],
+        );
         assert_eq!(n, 0);
     }
 
@@ -806,9 +795,9 @@ mod tests {
         .unwrap();
         assert!(scan(&conn, id, &fake(), &[], DIR_LIMIT).is_err());
         conn.execute_batch("BEGIN; COMMIT;").unwrap();
-        let n: i64 = conn
-            .query_row("SELECT count(*) FROM arkos_dirs", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(n, 0);
+        assert_eq!(
+            value::<i64>(&conn, "SELECT count(*) FROM arkos_dirs", []),
+            0
+        );
     }
 }

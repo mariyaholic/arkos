@@ -1,7 +1,8 @@
 //! Release checks and verified Windows installer updates.
 
 use crate::exit::{Error, Result};
-use crate::paths::atomic_write;
+use crate::fmt::unix_now;
+use crate::paths::{atomic_write, ignore_missing};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -53,16 +54,20 @@ impl FromStr for SemVer {
     fn from_str(version: &str) -> Result<Self> {
         let invalid = || Error::Input(format!("invalid semantic version {version:?}"));
         let value = version.strip_prefix('v').unwrap_or(version);
-        let value = match value.split_once('+') {
-            Some((base, metadata)) if identifiers_valid(metadata, false) => base,
-            Some(_) => return Err(invalid()),
-            None => value,
-        };
-        let (core, prerelease) = match value.split_once('-') {
-            Some((core, pre)) if identifiers_valid(pre, true) => (core, Some(pre.to_owned())),
-            Some(_) => return Err(invalid()),
-            None => (value, None),
-        };
+        let mut components = value.splitn(2, '+');
+        let value = components.next().unwrap_or_default();
+        if components
+            .next()
+            .is_some_and(|metadata| !identifiers_valid(metadata, false))
+        {
+            return Err(invalid());
+        }
+        let mut components = value.splitn(2, '-');
+        let core = components.next().unwrap_or_default();
+        let prerelease = components.next();
+        if prerelease.is_some_and(|pre| !identifiers_valid(pre, true)) {
+            return Err(invalid());
+        }
         let (major, rest) = core.split_once('.').ok_or_else(invalid)?;
         let (minor, patch) = rest.split_once('.').ok_or_else(invalid)?;
         let component = |part: &str| {
@@ -75,7 +80,7 @@ impl FromStr for SemVer {
             major: component(major)?,
             minor: component(minor)?,
             patch: component(patch)?,
-            prerelease,
+            prerelease: prerelease.map(str::to_owned),
         })
     }
 }
@@ -124,10 +129,8 @@ impl Ord for SemVer {
         (self.major, self.minor, self.patch)
             .cmp(&(other.major, other.minor, other.patch))
             .then_with(|| match (&self.prerelease, &other.prerelease) {
-                (None, None) => Ordering::Equal,
-                (None, Some(_)) => Ordering::Greater,
-                (Some(_), None) => Ordering::Less,
                 (Some(left), Some(right)) => compare_prereleases(left, right),
+                (left, right) => right.is_some().cmp(&left.is_some()),
             })
     }
 }
@@ -152,14 +155,12 @@ impl UpdateCheckMode {
     pub fn parse(mode: &str) -> Result<Self> {
         mode.parse()
     }
-
     fn error_backoff(self) -> u64 {
         match self {
             Self::Weekly => 24 * HOUR,
             Self::Off | Self::Manual | Self::Daily => 6 * HOUR,
         }
     }
-
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Off => "off",
@@ -227,27 +228,25 @@ impl UpdateState {
 
     /// Missing state has the same behavior as a fresh installation.
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
-        match fs::read(path) {
-            Ok(bytes) => {
-                if bytes.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
-                    return Err(Error::Input("update state must be a JSON object".into()));
-                }
-                serde_json::from_slice(&bytes)
-                    .map_err(|error| Error::Input(format!("invalid update state: {error}")))
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(source) => Err(Error::Io {
-                context: "read update state",
-                source,
-            }),
+        let Some(bytes) = ignore_missing(fs::read(path)).map_err(Error::io("read update state"))?
+        else {
+            return Ok(Self::default());
+        };
+        if bytes.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
+            return Err(Error::Input("update state must be a JSON object".into()));
         }
+        serde_json::from_slice(&bytes)
+            .map_err(|error| Error::Input(format!("invalid update state: {error}")))
     }
-
     pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
-        let path = path.as_ref();
         let bytes = serde_json::to_vec_pretty(self)
             .map_err(|error| Error::Input(format!("could not encode update state: {error}")))?;
-        atomic_write(path, &bytes, "arkos-update-state", "save update state")
+        atomic_write(
+            path.as_ref(),
+            &bytes,
+            "arkos-update-state",
+            "save update state",
+        )
     }
 }
 
@@ -263,10 +262,8 @@ pub fn should_auto_check(mode: UpdateCheckMode, state: &UpdateState, now_epoch: 
     {
         return true;
     }
-    if let Some(retry_after) = state
-        .retry_after_epoch
-        .filter(|&retry| retry <= now_epoch.saturating_add(mode.error_backoff()))
-    {
+    let max_retry = now_epoch.saturating_add(mode.error_backoff());
+    if let Some(retry_after) = state.retry_after_epoch.filter(|&retry| retry <= max_retry) {
         return now_epoch >= retry_after;
     }
     state
@@ -298,11 +295,11 @@ pub(crate) fn run_manual_check_with_prerelease(
     mode: UpdateCheckMode,
     allow_prerelease: Option<bool>,
 ) -> Result<UpdateCheckOutcome> {
-    let initial = UpdateState::load(state_path)?;
-    let effective_allow = allow_prerelease.unwrap_or(initial.allow_prerelease);
+    let effective_allow =
+        allow_prerelease.unwrap_or(UpdateState::load(state_path)?.allow_prerelease);
     let current = SemVer::parse(env!("CARGO_PKG_VERSION"))?;
     let checked = check_latest_release_with_prerelease(effective_allow);
-    let now = crate::fmt::unix_now() as u64;
+    let now = unix_now() as u64;
     // Reload before saving so concurrent preference updates are preserved.
     let mut state = UpdateState::load(state_path)?;
     if let Some(allow) = allow_prerelease {
@@ -377,10 +374,9 @@ pub fn resolve_redirect_location(base_url: &str, location: &str) -> Result<Strin
     } else {
         location.to_owned()
     };
-    if !is_allowed_download_host(&url) {
-        return Err(invalid());
-    }
-    Ok(url)
+    is_allowed_download_host(&url)
+        .then_some(url)
+        .ok_or_else(invalid)
 }
 
 fn download_url_parts(url: &str) -> Option<(&str, &str)> {
@@ -390,13 +386,14 @@ fn download_url_parts(url: &str) -> Option<(&str, &str)> {
     let rest = url.strip_prefix("https://")?;
     let (authority, resource) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
     let host = authority.strip_suffix(":443").unwrap_or(authority);
-    let allowed = [
+    const HOSTS: [&str; 3] = [
         "github.com",
         "objects.githubusercontent.com",
         "release-assets.githubusercontent.com",
-    ]
-    .iter()
-    .any(|allowed| host.eq_ignore_ascii_case(allowed));
+    ];
+    let allowed = HOSTS
+        .iter()
+        .any(|allowed| host.eq_ignore_ascii_case(allowed));
     (allowed && safe_download_resource(resource)).then_some((host, resource))
 }
 
@@ -436,11 +433,12 @@ pub fn parse_releases_atom(mut feed: &str) -> Result<(SemVer, String)> {
     while let Some((_, markup)) = feed.split_once('<') {
         feed = markup;
         // Text in comments and CDATA can contain markup that resembles a release link.
-        if let Some(end) = [("!--", "-->"), ("![CDATA[", "]]>"), ("?", "?>")]
-            .into_iter()
-            .find_map(|(start, end)| markup.starts_with(start).then_some(end))
+        const NON_CONTENT: [(&str, &str); 3] = [("!--", "-->"), ("![CDATA[", "]]>"), ("?", "?>")];
+        if let Some((_, end)) = NON_CONTENT
+            .iter()
+            .find(|(start, _)| markup.starts_with(start))
         {
-            let Some((_, rest)) = markup.split_once(end) else {
+            let Some((_, rest)) = markup.split_once(*end) else {
                 break;
             };
             feed = rest;
@@ -459,10 +457,9 @@ pub fn parse_releases_atom(mut feed: &str) -> Result<(SemVer, String)> {
             continue;
         }
         feed = &attributes[end + 1..];
-        let Some(url) = atom_link_href(&attributes[..end]) else {
-            continue;
-        };
-        let Some(version) = release_tag(url).and_then(|tag| SemVer::parse(tag).ok()) else {
+        let candidate = atom_link_href(&attributes[..end])
+            .and_then(|url| Some((SemVer::parse(release_tag(url)?).ok()?, url)));
+        let Some((version, url)) = candidate else {
             continue;
         };
         if latest
@@ -526,7 +523,6 @@ impl Sha256 {
             bytes: 0,
         }
     }
-
     pub fn update(&mut self, mut bytes: &[u8]) {
         self.bytes = self.bytes.wrapping_add(bytes.len() as u64);
         if self.used != 0 {
@@ -546,14 +542,10 @@ impl Sha256 {
         self.block[..tail.len()].copy_from_slice(tail);
         self.used = tail.len();
     }
-
     pub fn finalize_hex(mut self) -> String {
         let bit_length = self.bytes.wrapping_mul(8).to_be_bytes();
-        let padding_len = if self.used < 56 {
-            56 - self.used
-        } else {
-            120 - self.used
-        };
+        let end = if self.used < 56 { 56 } else { 120 };
+        let padding_len = end - self.used;
         let mut padding = [0; 64];
         padding[0] = 0x80;
         self.update(&padding[..padding_len]);
@@ -566,7 +558,6 @@ impl Sha256 {
         }
         hex
     }
-
     fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
         const K: [u32; 64] = [
             0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
@@ -646,12 +637,7 @@ pub fn verify_sha256(mut reader: impl Read, expected: &str) -> Result<bool> {
             Ok(0) => break,
             Ok(length) => hash.update(&buffer[..length]),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(source) => {
-                return Err(Error::Io {
-                    context: "read SHA-256 input",
-                    source,
-                })
-            }
+            Err(source) => return Err(Error::io("read SHA-256 input")(source)),
         }
     }
     Ok(hash.finalize_hex().eq_ignore_ascii_case(expected))
@@ -682,11 +668,10 @@ pub use windows::{check_latest_release_with_prerelease, install_update};
 #[cfg(windows)]
 mod windows {
     use super::*;
-    use crate::paths::temp_name;
-    use std::ffi::{c_void, OsStr};
+    use crate::paths::{temp_name, wide, win_ok};
+    use std::ffi::c_void;
     use std::fs::{File, OpenOptions};
     use std::io::Write;
-    use std::os::windows::ffi::OsStrExt;
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::os::windows::process::CommandExt;
     use std::process::Command;
@@ -722,42 +707,19 @@ mod windows {
             unsafe { WinHttpCloseHandle(self.0) };
         }
     }
-
     fn last_error(context: &'static str) -> Error {
-        Error::Io {
-            context,
-            source: io::Error::last_os_error(),
-        }
+        Error::io(context)(io::Error::last_os_error())
     }
-
-    fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
-        value.as_ref().encode_wide().chain(Some(0)).collect()
-    }
-
     fn check(ok: i32, context: &'static str) -> Result<()> {
-        if ok == 0 {
-            return Err(last_error(context));
-        }
-        Ok(())
+        win_ok(ok).map_err(Error::io(context))
     }
-
     fn session() -> Result<HttpHandle> {
-        let session = HttpHandle::new(
-            unsafe {
-                WinHttpOpen(
-                    wide(concat!("Arkos/", env!("CARGO_PKG_VERSION"))).as_ptr(),
-                    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                    null(),
-                    null(),
-                    0,
-                )
-            },
-            "open WinHTTP session",
-        )?;
-        check(
-            unsafe { WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, 15_000) },
-            "set WinHTTP timeouts",
-        )?;
+        let agent = wide(concat!("Arkos/", env!("CARGO_PKG_VERSION")));
+        let proxy = WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY;
+        let raw = unsafe { WinHttpOpen(agent.as_ptr(), proxy, null(), null(), 0) };
+        let session = HttpHandle::new(raw, "open WinHTTP session")?;
+        let ok = unsafe { WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, 15_000) };
+        check(ok, "set WinHTTP timeouts")?;
         Ok(session)
     }
 
@@ -778,84 +740,57 @@ mod windows {
                 wide(format!("/{target}"))
             };
 
-            let connection = HttpHandle::new(
-                unsafe { WinHttpConnect(session.0, wide(host).as_ptr(), 443, 0) },
-                "open WinHTTP connection",
-            )?;
-            let request = HttpHandle::new(
-                unsafe {
-                    WinHttpOpenRequest(
-                        connection.0,
-                        wide(method).as_ptr(),
-                        object.as_ptr(),
-                        null(),
-                        null(),
-                        null(),
-                        WINHTTP_FLAG_SECURE,
-                    )
-                },
-                "open WinHTTP request",
-            )?;
+            let raw = unsafe { WinHttpConnect(session.0, wide(host).as_ptr(), 443, 0) };
+            let connection = HttpHandle::new(raw, "open WinHTTP connection")?;
+            let verb = wide(method);
+            let raw = unsafe {
+                WinHttpOpenRequest(
+                    connection.0,
+                    verb.as_ptr(),
+                    object.as_ptr(),
+                    null(),
+                    null(),
+                    null(),
+                    WINHTTP_FLAG_SECURE,
+                )
+            };
+            let request = HttpHandle::new(raw, "open WinHTTP request")?;
             let disable = WINHTTP_DISABLE_REDIRECTS
                 | WINHTTP_DISABLE_COOKIES
                 | WINHTTP_DISABLE_AUTHENTICATION;
-            unsafe {
-                check(
-                    WinHttpSetOption(
-                        request.0,
-                        WINHTTP_OPTION_DISABLE_FEATURE,
-                        std::ptr::from_ref(&disable).cast(),
-                        size_of_val(&disable) as u32,
-                    ),
-                    "disable automatic WinHTTP redirects",
-                )?;
-                check(
-                    WinHttpSendRequest(request.0, null(), 0, null(), 0, 0, 0),
-                    "send WinHTTP request",
-                )?;
-                check(
-                    WinHttpReceiveResponse(request.0, null_mut()),
-                    "receive WinHTTP response",
-                )?;
-            }
+            let disable_ptr = std::ptr::from_ref(&disable).cast();
+            let size = size_of_val(&disable) as u32;
+            let ok = unsafe {
+                WinHttpSetOption(request.0, WINHTTP_OPTION_DISABLE_FEATURE, disable_ptr, size)
+            };
+            check(ok, "disable automatic WinHTTP redirects")?;
+            let ok = unsafe { WinHttpSendRequest(request.0, null(), 0, null(), 0, 0, 0) };
+            check(ok, "send WinHTTP request")?;
+            let ok = unsafe { WinHttpReceiveResponse(request.0, null_mut()) };
+            check(ok, "receive WinHTTP response")?;
             Ok(Self {
                 request,
                 _connection: connection,
             })
         }
-
+        unsafe fn header(&self, key: u32, buffer: *mut c_void, bytes: &mut u32) -> i32 {
+            // The caller supplies an output buffer of *bytes bytes, or null to size the header.
+            unsafe { WinHttpQueryHeaders(self.request.0, key, null(), buffer, bytes, null_mut()) }
+        }
         fn status(&self) -> Result<u32> {
             let mut status = 0u32;
             let mut bytes = size_of::<u32>() as u32;
+            let flags = WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER;
+            let buffer = std::ptr::from_mut(&mut status).cast();
             check(
-                unsafe {
-                    WinHttpQueryHeaders(
-                        self.request.0,
-                        WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                        null(),
-                        std::ptr::from_mut(&mut status).cast(),
-                        &mut bytes,
-                        null_mut(),
-                    )
-                },
+                unsafe { self.header(flags, buffer, &mut bytes) },
                 "read HTTP status",
             )?;
             Ok(status)
         }
-
         fn location(&self) -> Result<String> {
             let query = |buffer: *mut c_void, bytes: &mut u32| {
-                // The initial null buffer sizes the header. The second buffer holds UTF-16.
-                unsafe {
-                    WinHttpQueryHeaders(
-                        self.request.0,
-                        WINHTTP_QUERY_LOCATION,
-                        null(),
-                        buffer,
-                        bytes,
-                        null_mut(),
-                    )
-                }
+                self.header(WINHTTP_QUERY_LOCATION, buffer, bytes)
             };
             let mut bytes = 0;
             if query(null_mut(), &mut bytes) != 0 {
@@ -863,10 +798,7 @@ mod windows {
             }
             let error = io::Error::last_os_error();
             if error.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) {
-                return Err(Error::Io {
-                    context: "size HTTP Location header",
-                    source: error,
-                });
+                return Err(Error::io("size HTTP Location header")(error));
             }
             let mut value = vec![0u16; (bytes as usize).div_ceil(size_of::<u16>())];
             check(
@@ -876,28 +808,17 @@ mod windows {
             String::from_utf16(&value[..bytes as usize / size_of::<u16>()])
                 .map_err(|_| Error::Input("release redirect Location is not valid UTF-16".into()))
         }
-
         fn read(&self, buffer: &mut [u8]) -> Result<usize> {
             let mut read = 0;
-            check(
-                unsafe {
-                    WinHttpReadData(
-                        self.request.0,
-                        buffer.as_mut_ptr().cast(),
-                        buffer.len() as u32,
-                        &mut read,
-                    )
-                },
-                "read WinHTTP download",
-            )?;
+            let (ptr, len) = (buffer.as_mut_ptr().cast(), buffer.len() as u32);
+            let ok = unsafe { WinHttpReadData(self.request.0, ptr, len, &mut read) };
+            check(ok, "read WinHTTP download")?;
             Ok(read as usize)
         }
     }
-
     fn is_redirect(status: u32) -> bool {
         matches!(status, 301 | 302 | 303 | 307 | 308)
     }
-
     fn head_latest_release() -> Result<(SemVer, String)> {
         let session = session()?;
         let response = Response::send(&session, "HEAD", latest_release_url())?;
@@ -918,17 +839,15 @@ mod windows {
         }
         Ok((version, url))
     }
-
     pub fn check_latest_release_with_prerelease(
         allow_prerelease: bool,
     ) -> Result<(SemVer, String)> {
-        if !allow_prerelease {
-            return head_latest_release();
+        if allow_prerelease {
+            parse_releases_atom(&download_text(RELEASES_ATOM_URL, "Arkos releases feed")?)
+        } else {
+            head_latest_release()
         }
-        let feed = download_text(RELEASES_ATOM_URL, "Arkos releases feed")?;
-        parse_releases_atom(&feed)
     }
-
     fn download_text(url: &str, label: &str) -> Result<String> {
         let mut bytes = Vec::new();
         download(url, MAX_CHECKSUMS_BYTES, |chunk| {
@@ -937,7 +856,6 @@ mod windows {
         })?;
         String::from_utf8(bytes).map_err(|_| Error::Input(format!("{label} is not valid UTF-8")))
     }
-
     fn download(
         url: &str,
         max_bytes: usize,
@@ -997,17 +915,16 @@ mod windows {
         fn owner_and_system() -> io::Result<Self> {
             let mut descriptor = null_mut();
             // Use a protected DACL and inherit the owner and SYSTEM grants into files.
-            if unsafe {
+            let sddl = wide("D:P(A;OICI;GA;;;OW)(A;OICI;GA;;;SY)");
+            let ok = unsafe {
                 ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                    wide("D:P(A;OICI;GA;;;OW)(A;OICI;GA;;;SY)").as_ptr(),
+                    sddl.as_ptr(),
                     1,
                     &mut descriptor,
                     null_mut(),
                 )
-            } == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
+            };
+            win_ok(ok)?;
             Ok(Self(descriptor))
         }
     }
@@ -1053,7 +970,6 @@ mod windows {
             }
         }
     }
-
     fn sweep_stale_directories(root: &Path) {
         let Ok(entries) = fs::read_dir(root) else {
             return;
@@ -1084,7 +1000,6 @@ mod windows {
             }
         }
     }
-
     fn install(version: &SemVer, on_phase: &mut impl FnMut(UpdateInstallPhase)) -> Result<()> {
         if version
             .prerelease
@@ -1094,15 +1009,11 @@ mod windows {
             return Err(Error::Input("invalid installer version".into()));
         }
 
-        let root = fs::canonicalize(std::env::temp_dir()).map_err(|source| Error::Io {
-            context: "resolve temporary directory",
-            source,
-        })?;
+        let root = fs::canonicalize(std::env::temp_dir())
+            .map_err(Error::io("resolve temporary directory"))?;
         sweep_stale_directories(&root);
-        let mut temporary = UpdateDirectory::new(&root).map_err(|source| Error::Io {
-            context: "create private update directory",
-            source,
-        })?;
+        let mut temporary =
+            UpdateDirectory::new(&root).map_err(Error::io("create private update directory"))?;
         let asset = installer_asset_name(version);
         let installer = temporary.path.join(&asset);
 
@@ -1112,18 +1023,14 @@ mod windows {
         let expected = checksums
             .get(&asset)
             .ok_or_else(|| Error::Input(format!("missing SHA-256 for {asset}")))?;
-        let mut file = File::create_new(&installer).map_err(|source| Error::Io {
-            context: "create temporary installer",
-            source,
-        })?;
+        let mut file =
+            File::create_new(&installer).map_err(Error::io("create temporary installer"))?;
         download(
             &installer_download_url(version),
             MAX_INSTALLER_BYTES,
             |chunk| {
-                file.write_all(chunk).map_err(|source| Error::Io {
-                    context: "write temporary installer",
-                    source,
-                })
+                file.write_all(chunk)
+                    .map_err(Error::io("write temporary installer"))
             },
         )?;
         drop(file);
@@ -1134,10 +1041,7 @@ mod windows {
             .read(true)
             .share_mode(FILE_SHARE_READ)
             .open(&installer)
-            .map_err(|source| Error::Io {
-                context: "open temporary installer for verification",
-                source,
-            })?;
+            .map_err(Error::io("open temporary installer for verification"))?;
         if !verify_sha256(&verified, expected)? {
             return Err(Error::Refused(format!("SHA-256 mismatch for {asset}")));
         }
@@ -1153,14 +1057,10 @@ mod windows {
             .current_dir(&temporary.path)
             .creation_flags(DETACHED_PROCESS)
             .spawn()
-            .map_err(|source| Error::Io {
-                context: "launch verified Arkos installer",
-                source,
-            })?;
+            .map_err(Error::io("launch verified Arkos installer"))?;
         temporary.keep = true;
         Ok(())
     }
-
     pub fn install_update(
         version: &SemVer,
         mut on_phase: impl FnMut(UpdateInstallPhase),

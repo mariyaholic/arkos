@@ -3,16 +3,14 @@
 pub mod retention;
 
 use crate::exit::{Error, Result};
-use crate::paths::parent_dir;
+use crate::paths::{ignore_missing, parent_dir};
 use rusqlite::{config::DbConfig, Connection, OpenFlags, Transaction, TransactionBehavior};
 use serde::Serialize;
 use std::collections::BTreeMap;
-use std::fs;
-use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant};
+use std::{fs, io};
 
-/// Highest migration number assigned to any member of the shared ledger.
 pub const KNOWN_MAX_VERSION: u32 = 4;
 pub const ARKOS_MIGRATION: u32 = 1;
 
@@ -39,10 +37,7 @@ fn open_ledger(
     harden: bool,
 ) -> Result<(Connection, u32)> {
     let flags = if writable {
-        fs::create_dir_all(parent_dir(path)).map_err(|source| Error::Io {
-            context: "create ledger directory",
-            source,
-        })?;
+        fs::create_dir_all(parent_dir(path)).map_err(Error::io("create ledger directory"))?;
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE
     } else {
         OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -57,18 +52,18 @@ fn open_ledger(
         quick_check(&conn)?;
     }
     let ver = version(&conn)?;
-    conn.pragma_update(None, "foreign_keys", true)
+    conn.execute_batch("PRAGMA foreign_keys=ON;")
         .map_err(map_db_err)?;
     if writable {
         if ver == 0 {
-            conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")
+            conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL;")
                 .map_err(map_db_err)?;
         }
         enable_wal(&conn, timeout)?;
         conn.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=256;")
             .map_err(map_db_err)?;
     } else {
-        conn.pragma_update(None, "query_only", true)
+        conn.execute_batch("PRAGMA query_only=ON;")
             .map_err(map_db_err)?;
     }
 
@@ -83,20 +78,15 @@ fn enable_wal(conn: &Connection, timeout: Duration) -> Result<()> {
     loop {
         let result =
             conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get::<_, String>(0));
+        let left = timeout.saturating_sub(start.elapsed());
         match result.map_err(map_db_err) {
             Ok(mode) if mode.eq_ignore_ascii_case("wal") => return Ok(()),
             Ok(mode) => {
-                return Err(Error::Io {
-                    context: "enable WAL mode",
-                    source: io::Error::other(format!("expected WAL journal mode, got {mode}")),
-                })
+                let source = io::Error::other(format!("expected WAL journal mode, got {mode}"));
+                return Err(Error::io("enable WAL mode")(source));
             }
-            Err(error @ Error::Busy(_)) => {
-                let left = timeout.saturating_sub(start.elapsed());
-                if left.is_zero() {
-                    return Err(error);
-                }
-                std::thread::sleep(left.min(Duration::from_millis(25)));
+            Err(Error::Busy(_)) if !left.is_zero() => {
+                std::thread::sleep(left.min(Duration::from_millis(25)))
             }
             Err(error) => return Err(error),
         }
@@ -141,7 +131,6 @@ pub fn end_bulk_write(conn: &Connection) {
     let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
 }
 
-/// Open for writing, migrate, and sweep abandoned scans.
 pub fn open_and_migrate(path: &Path, locks_dir: &Path, busy_timeout_ms: u64) -> Result<Connection> {
     open_and_migrate_with(path, locks_dir, busy_timeout_ms, false)
 }
@@ -160,10 +149,7 @@ pub fn open_and_migrate_with(
 
 /// Open a ledger read-only. An absent file or an uninitialized Arkos schema yields `None`.
 pub fn open_read(path: &Path, busy_timeout_ms: u64) -> Result<Option<Connection>> {
-    if !path.try_exists().map_err(|source| Error::Io {
-        context: "open ledger",
-        source,
-    })? {
+    if !path.try_exists().map_err(Error::io("open ledger"))? {
         return Ok(None);
     }
     let (conn, ver) = open_ledger(path, busy_timeout_ms, false, false)?;
@@ -231,16 +217,23 @@ fn version(conn: &Connection) -> Result<u32> {
 
 /// Run `f` against one consistent SQLite snapshot.
 pub fn read_tx<T>(conn: &Connection, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    with_tx(conn, TransactionBehavior::Deferred, f)
+}
+
+fn with_tx<T>(
+    conn: &Connection,
+    mode: TransactionBehavior,
+    f: impl FnOnce() -> Result<T>,
+) -> Result<T> {
     if !conn.is_autocommit() {
         return f();
     }
-    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Deferred).map_err(map_db_err)?;
+    let tx = Transaction::new_unchecked(conn, mode).map_err(map_db_err)?;
     let out = f()?;
     tx.commit().map_err(map_db_err)?;
     Ok(out)
 }
 
-/// Map SQLite busy/locked errors to `Error::Busy` (exit 6).
 pub(crate) fn map_db_err(err: rusqlite::Error) -> Error {
     use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
     match err.sqlite_error_code() {
@@ -249,7 +242,6 @@ pub(crate) fn map_db_err(err: rusqlite::Error) -> Error {
     }
 }
 
-/// Ledger summary returned by `arkos db info`.
 #[derive(Debug, Serialize)]
 pub struct DbInfo {
     pub path: Option<String>,
@@ -263,7 +255,6 @@ pub struct DbInfo {
     pub counts: BTreeMap<String, i64>,
 }
 
-/// Collect table counts and file size metadata.
 pub fn info(conn: &Connection) -> Result<DbInfo> {
     let mut counts = BTreeMap::new();
     for table in ["arkos_snapshots", "arkos_dirs", "arkos_files"] {
@@ -274,24 +265,22 @@ pub fn info(conn: &Connection) -> Result<DbInfo> {
         }
     }
     let path = conn.path().filter(|s| !s.is_empty()).map(str::to_owned);
-    let wal_bytes = match &path {
-        Some(path) => file_size(Some(&format!("{path}-wal")))?,
-        None => 0,
-    };
+    let wal_path = path.as_ref().map(|path| format!("{path}-wal"));
+    let pragma = |name| conn.pragma_query_value(None, name, |r| r.get(0));
+    let wal_bytes = file_size(wal_path.as_deref())?;
     Ok(DbInfo {
         db_bytes: file_size(path.as_deref())?,
         path,
         user_version: conn.pragma_query_value(None, "user_version", |r| r.get(0))?,
         sqlite_version: conn.query_row("SELECT sqlite_version()", [], |r| r.get(0))?,
         wal_bytes,
-        page_size: conn.pragma_query_value(None, "page_size", |r| r.get(0))?,
-        page_count: conn.pragma_query_value(None, "page_count", |r| r.get(0))?,
-        freelist_count: conn.pragma_query_value(None, "freelist_count", |r| r.get(0))?,
+        page_size: pragma("page_size")?,
+        page_count: pragma("page_count")?,
+        freelist_count: pragma("freelist_count")?,
         counts,
     })
 }
 
-/// Run explicit `VACUUM` (`arkos db vacuum`), returning reclaimed bytes.
 pub fn vacuum(conn: &Connection) -> Result<i64> {
     let before = file_size(conn.path())?;
     conn.execute_batch("VACUUM;").map_err(map_db_err)?;
@@ -303,12 +292,7 @@ fn file_size(path: Option<&str>) -> Result<u64> {
     let Some(path) = path.filter(|p| !p.is_empty()) else {
         return Ok(0);
     };
-    match fs::metadata(path) {
-        Ok(meta) => Ok(meta.len()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(0),
-        Err(source) => Err(Error::Io {
-            context: "read ledger size",
-            source,
-        }),
-    }
+    Ok(ignore_missing(fs::metadata(path))
+        .map_err(Error::io("read ledger size"))?
+        .map_or(0, |meta| meta.len()))
 }

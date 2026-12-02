@@ -1,11 +1,10 @@
 //! Restricted TOML subset configuration loader for `arkos.toml`.
 
 use crate::exit::{Error, Result};
-use crate::paths::{atomic_write, lock_file, parent_dir};
+use crate::paths::{atomic_write, ignore_missing, lock_file, parent_dir};
 use crate::update::UpdateCheckMode;
 use std::fmt;
 use std::fs;
-use std::io;
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -23,7 +22,6 @@ impl PanelTheme {
             _ => Err(Error::Cli(format!("invalid panel_theme {val:?}"))),
         }
     }
-
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Dark => "dark",
@@ -52,25 +50,14 @@ impl WindowPreset {
     pub const MIN_SIZE: (f32, f32) = (560.0, 400.0);
 
     pub fn parse(val: &str) -> Result<Self> {
-        match val.to_ascii_lowercase().as_str() {
-            "compact" => Ok(Self::Compact),
-            "standard" => Ok(Self::Standard),
-            "wide" => Ok(Self::Wide),
-            "maximized" => Ok(Self::Maximized),
-            _ => Err(Error::Cli(format!("invalid window_preset {val:?}"))),
-        }
+        [Self::Compact, Self::Standard, Self::Wide, Self::Maximized]
+            .into_iter()
+            .find(|preset| preset.as_str().eq_ignore_ascii_case(val))
+            .ok_or_else(|| Error::Cli(format!("invalid window_preset {val:?}")))
     }
-
     pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Compact => "compact",
-            Self::Standard => "standard",
-            Self::Wide => "wide",
-            Self::Maximized => "maximized",
-        }
+        ["compact", "standard", "wide", "maximized"][self as usize]
     }
-
-    /// Logical inner size `(width, height)` for non-maximized presets (and restore size for Maximized).
     pub fn dimensions(self) -> (f32, f32) {
         match self {
             Self::Compact => (680.0, 480.0),
@@ -78,7 +65,6 @@ impl WindowPreset {
             Self::Wide => (1180.0, 760.0),
         }
     }
-
     pub fn starts_maximized(self) -> bool {
         matches!(self, Self::Maximized)
     }
@@ -126,17 +112,12 @@ impl Default for Config {
 }
 
 impl Config {
-    /// Load configuration from `path`, returning defaults when absent.
     pub fn load(path: &Path) -> Result<Self> {
         Self::parse(&read_config(path)?)
     }
-
-    /// Update or insert `update_check = "<mode>"` in `arkos.toml` atomically.
     pub fn set_update_check_policy(path: &Path, mode: UpdateCheckMode) -> Result<()> {
         Self::set_keys(path, &[("update_check", mode.as_str())])
     }
-
-    /// Update or insert `panel_theme` and `window_preset` in `arkos.toml` atomically.
     pub fn set_panel_preferences(
         path: &Path,
         theme: PanelTheme,
@@ -150,56 +131,36 @@ impl Config {
             ],
         )
     }
-
-    /// Update or insert only `panel_theme` in `arkos.toml` atomically.
     pub fn set_panel_theme(path: &Path, theme: PanelTheme) -> Result<()> {
         Self::set_keys(path, &[("panel_theme", theme.as_str())])
     }
-
-    /// Update or insert only `window_preset` in `arkos.toml` atomically.
     pub fn set_window_preset(path: &Path, preset: WindowPreset) -> Result<()> {
         Self::set_keys(path, &[("window_preset", preset.as_str())])
     }
-
     fn set_keys(path: &Path, updates: &[(&str, &str)]) -> Result<()> {
-        let io_error = |source| Error::Io {
-            context: "replace config",
-            source,
-        };
-        fs::create_dir_all(parent_dir(path)).map_err(io_error)?;
-        let _lock = lock_file(&path.with_extension("toml.lock")).map_err(io_error)?;
-        let mut seen = vec![false; updates.len()];
-        let mut content = String::new();
-        use fmt::Write as _;
-        for raw in read_config(path)?.lines() {
-            let updated = uncomment(raw)
-                .split_once('=')
-                .and_then(|(key, _)| updates.iter().position(|(k, _)| *k == key.trim()));
-            match updated {
-                Some(pos) if !seen[pos] => {
-                    let (key, value) = updates[pos];
-                    writeln!(content, "{key} = \"{value}\"").unwrap();
-                    seen[pos] = true;
+        const CONTEXT: &str = "replace config";
+        fs::create_dir_all(parent_dir(path)).map_err(Error::io(CONTEXT))?;
+        let _lock = lock_file(&path.with_extension("toml.lock")).map_err(Error::io(CONTEXT))?;
+        let mut updates: Vec<_> = updates
+            .iter()
+            .map(|(key, value)| (*key, Some(format!("{key} = \"{value}\"\n"))))
+            .collect();
+        let original = read_config(path)?;
+        let mut content = String::with_capacity(original.len());
+        for raw in original.lines() {
+            let key = uncomment(raw).split_once('=').map(|(key, _)| key.trim());
+            match updates.iter_mut().find(|(k, _)| Some(*k) == key) {
+                Some((_, line)) => content.push_str(line.take().as_deref().unwrap_or_default()),
+                None => {
+                    content.push_str(raw);
+                    content.push('\n');
                 }
-                Some(_) => {}
-                None => writeln!(content, "{raw}").unwrap(),
             }
         }
-        for ((key, value), done) in updates.iter().zip(seen) {
-            if !done {
-                writeln!(content, "{key} = \"{value}\"").unwrap();
-            }
-        }
+        content.extend(updates.into_iter().filter_map(|(_, line)| line));
         Self::parse(&content)?;
-        atomic_write(
-            path,
-            content.as_bytes(),
-            ".arkos.toml.tmp",
-            "replace config",
-        )
+        atomic_write(path, content.as_bytes(), ".arkos.toml.tmp", CONTEXT)
     }
-
-    /// Parse a simple key=value TOML subset.
     pub fn parse(text: &str) -> Result<Self> {
         let mut cfg = Self::default();
         for (idx, raw) in text.lines().enumerate() {
@@ -207,12 +168,9 @@ impl Config {
             if line.is_empty() || line.starts_with('[') {
                 continue;
             }
-            let Some((key, val)) = line.split_once('=') else {
-                return Err(Error::Cli(format!(
-                    "arkos.toml:{}: expected key = value",
-                    idx + 1
-                )));
-            };
+            let (key, val) = line.split_once('=').ok_or_else(|| {
+                Error::Cli(format!("arkos.toml:{}: expected key = value", idx + 1))
+            })?;
             let (key, val) = (key.trim(), val.trim());
             match key {
                 "snapshots_keep" => cfg.snapshots_keep = parse_range(key, val, 1, 12)?,
@@ -248,14 +206,9 @@ impl Config {
 }
 
 fn read_config(path: &Path) -> Result<String> {
-    match fs::read_to_string(path) {
-        Ok(text) => Ok(text),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
-        Err(source) => Err(Error::Io {
-            context: "read config",
-            source,
-        }),
-    }
+    Ok(ignore_missing(fs::read_to_string(path))
+        .map_err(Error::io("read config"))?
+        .unwrap_or_default())
 }
 
 fn split_unquoted(text: &str, delimiter: char) -> impl Iterator<Item = &str> {
@@ -313,12 +266,10 @@ fn parse_string_array(val: &str) -> Result<Vec<String>> {
         .and_then(|s| s.strip_suffix(']'))
         .map(str::trim)
         .ok_or_else(|| Error::Cli("excludes must be a string array".into()))?;
-    if inner.is_empty() {
-        return Ok(Vec::new());
-    }
     split_unquoted(inner, ',')
-        .map(str::trim)
+        .filter(|_| !inner.is_empty())
         .map(|s| {
+            let s = s.trim();
             quoted(s)
                 .map(str::to_owned)
                 .ok_or_else(|| Error::Cli(format!("invalid exclude glob literal: {s}")))

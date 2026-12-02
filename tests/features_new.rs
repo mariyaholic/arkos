@@ -1,6 +1,5 @@
 mod support;
 
-use arkos::db;
 use arkos::exit::{Error, Exit};
 use arkos::export::{export_csv_file, write_csv, ExportOptions};
 use arkos::fmt::join_display;
@@ -31,21 +30,19 @@ fn fixture() -> Env {
              INSERT INTO arkos_dirs(id, snapshot_id, path, name, depth, bytes, files)
              VALUES (1, 1, 'Root', 'Root', 0, 460, 7);",
     );
-    env.conn
-        .execute(
-            "UPDATE arkos_snapshots SET started_at = ?1, finished_at = ?2, files = 7,
+    support::exec(
+        &env.conn,
+        "UPDATE arkos_snapshots SET started_at = ?1, finished_at = ?2, files = 7,
                  dirs = 3, bytes = 460 WHERE id = 1",
-            params![FINISHED - DAY, FINISHED],
-        )
-        .unwrap();
-    env.conn
-        .execute(
-            "INSERT INTO arkos_dirs(id, snapshot_id, parent_id, path, name, depth, mtime, bytes, files)
+        params![FINISHED - DAY, FINISHED],
+    );
+    support::exec(
+        &env.conn,
+        "INSERT INTO arkos_dirs(id, snapshot_id, parent_id, path, name, depth, mtime, bytes, files)
              VALUES (2, 1, 1, ?1, 'Reports', 1, ?3, 260, 4),
                     (3, 1, 1, ?2, 'Reports!', 1, ?3, 200, 3)",
-            params![reports, other, FINISHED],
-        )
-        .unwrap();
+        params![reports, other, FINISHED],
+    );
     for (dir, name, bytes, mtime, ext) in [
         (2, CSV_NAME, 50, FINISHED, Some("txt")),
         (2, "Report1.TXT", 80, FINISHED - 7 * DAY, Some("txt")),
@@ -61,19 +58,14 @@ fn fixture() -> Env {
         (2, "README", 30, FINISHED - 365 * DAY - 1, None),
         (3, "Résumé.BIN", 10, FINISHED + 1, Some("bin")),
     ] {
-        env.conn
-            .execute(
-                "INSERT INTO arkos_files(snapshot_id, dir_id, name, size, mtime, ext)
+        support::exec(
+            &env.conn,
+            "INSERT INTO arkos_files(snapshot_id, dir_id, name, size, mtime, ext)
                  VALUES (1, ?1, ?2, ?3, ?4, ?5)",
-                params![dir, name, bytes, mtime, ext],
-            )
-            .unwrap();
+            params![dir, name, bytes, mtime, ext],
+        );
     }
     env
-}
-
-fn reader(env: &Env) -> Connection {
-    db::open_read(&env.paths.db, 1000).unwrap().unwrap()
 }
 
 fn csv(conn: &Connection, opts: &ExportOptions, count: u64) -> String {
@@ -105,7 +97,7 @@ fn search_options(pattern: &str) -> SearchOptions {
 #[test]
 fn csv_escapes_fields_and_writes_crlf_records() {
     let env = fixture();
-    let conn = reader(&env);
+    let conn = env.reader();
     let opts = ExportOptions {
         ext: Some(".TXT".into()),
         min_size: 49,
@@ -127,7 +119,7 @@ fn csv_escapes_fields_and_writes_crlf_records() {
 #[test]
 fn csv_filters_rows_and_includes_headers_for_empty_results() {
     let env = fixture();
-    let conn = reader(&env);
+    let conn = env.reader();
     let mut opts = ExportOptions {
         dirs: true,
         min_size: 250,
@@ -171,7 +163,7 @@ fn csv_filters_rows_and_includes_headers_for_empty_results() {
 #[test]
 fn csv_file_refuses_existing_paths() {
     let env = fixture();
-    let conn = reader(&env);
+    let conn = env.reader();
     let output = env.root.join("snapshot.csv");
     let opts = export_options();
     assert_eq!(export_csv_file(&conn, SNAPSHOT, &opts, &output).unwrap(), 7);
@@ -191,7 +183,7 @@ fn csv_file_refuses_existing_paths() {
 #[test]
 fn csv_and_search_reject_extension_filters_for_directories() {
     let env = fixture();
-    let conn = reader(&env);
+    let conn = env.reader();
     let export = ExportOptions {
         dirs: true,
         ext: Some("txt".into()),
@@ -244,7 +236,7 @@ fn treemap_refuses_a_dangling_output_symlink() {
 #[test]
 fn queries_require_a_complete_snapshot() {
     let env = fixture();
-    let conn = reader(&env);
+    let conn = env.reader();
     let output = env.root.join("invalid.csv");
     for id in [2, 3, 4, 999] {
         let mut out = Vec::new();
@@ -272,7 +264,7 @@ fn queries_require_a_complete_snapshot() {
 #[test]
 fn search_matches_names_and_full_paths_and_sorts_before_limiting() {
     let env = fixture();
-    let conn = reader(&env);
+    let conn = env.reader();
     let reports = join_display("Root", "Reports");
     let other = join_display("Root", "Reports!");
     let mut opts = search_options("rEPORT?.tXt");
@@ -312,7 +304,7 @@ fn search_matches_names_and_full_paths_and_sorts_before_limiting() {
 #[test]
 fn search_filters_sizes_extensions_and_directories() {
     let env = fixture();
-    let conn = reader(&env);
+    let conn = env.reader();
     let mut opts = SearchOptions {
         min_size: 80,
         max_size: Some(100),
@@ -362,7 +354,7 @@ fn search_filters_sizes_extensions_and_directories() {
 #[test]
 fn stats_rank_extensions_and_bucket_ages_at_snapshot_finish() {
     let env = fixture();
-    let conn = reader(&env);
+    let conn = env.reader();
     let stats = query_stats(&conn, SNAPSHOT, 1).unwrap();
     assert_eq!(stats.snapshot_id, SNAPSHOT);
     assert_eq!(
@@ -415,7 +407,7 @@ fn stats_rank_extensions_and_bucket_ages_at_snapshot_finish() {
 #[test]
 fn stats_handle_empty_and_zero_byte_snapshots_and_fall_back_to_start() {
     let env = fixture();
-    let conn = reader(&env);
+    let conn = env.reader();
     let empty = query_stats(&conn, 5, 10).unwrap();
     assert_eq!(
         (empty.total_files, empty.total_dirs, empty.total_bytes),
@@ -444,7 +436,7 @@ fn stats_handle_empty_and_zero_byte_snapshots_and_fall_back_to_start() {
 #[test]
 fn top_filtered_preserves_sorting_and_supports_extensionless_files() {
     let env = fixture();
-    let conn = reader(&env);
+    let conn = env.reader();
     let unfiltered = query_top(&conn, SNAPSHOT, false, TopBy::Size, 3).unwrap();
     let same = query_top_filtered(&conn, SNAPSHOT, false, TopBy::Size, None, 3).unwrap();
     assert_eq!(

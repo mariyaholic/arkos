@@ -5,7 +5,11 @@ mod support;
 use arkos::config::{Config, PanelTheme, WindowPreset};
 use arkos::exit::Exit;
 use arkos::heat::{MapColor, TypeGroup};
-use arkos::panel::{icon, navbar, theme, Options, Panel};
+use arkos::panel::{
+    icon,
+    navbar::{self, Tab},
+    theme, Options, Panel,
+};
 use arkos::update::UpdateState;
 use eframe::egui::{
     self, pos2, vec2, Context, Event, Key, Modifiers, PointerButton, RawInput, Rect,
@@ -34,24 +38,22 @@ fn frame(
             remaining = ctx.input(|input| input.events.clone());
         },
     );
-    let commands = output.viewport_output[&egui::ViewportId::ROOT]
-        .commands
-        .clone();
+    let mut viewports = output.viewport_output;
+    let commands = viewports.remove(&egui::ViewportId::ROOT).unwrap().commands;
     (layout.unwrap(), commands, remaining)
 }
 
 #[test]
 fn navbar_fits_both_themes_and_all_tested_sizes() {
-    let standard = WindowPreset::Standard.dimensions();
-    let compact = WindowPreset::Compact.dimensions();
-    for (theme, size) in [
-        (PanelTheme::Dark, standard),
-        (PanelTheme::Light, standard),
-        (PanelTheme::Dark, compact),
-        (PanelTheme::Light, compact),
-        (PanelTheme::Dark, WindowPreset::MIN_SIZE),
-        (PanelTheme::Light, WindowPreset::MIN_SIZE),
-    ] {
+    let sizes = [
+        WindowPreset::Standard.dimensions(),
+        WindowPreset::Compact.dimensions(),
+        WindowPreset::MIN_SIZE,
+    ];
+    for (theme, size) in [PanelTheme::Dark, PanelTheme::Light]
+        .into_iter()
+        .flat_map(|theme| sizes.map(|size| (theme, size)))
+    {
         let ctx = Context::default();
         theme::apply(&ctx, theme);
         let logo = icon::logo_texture(&ctx);
@@ -80,7 +82,7 @@ fn navbar_fits_both_themes_and_all_tested_sizes() {
         assert_eq!(layout.drag_rect.left(), layout.tab_rects[3].right());
         assert_eq!(layout.drag_rect.right(), layout.control_rects[0].left());
 
-        for (tab, rect) in navbar::Tab::ALL.into_iter().zip(layout.tab_rects) {
+        for (tab, rect) in Tab::ALL.into_iter().zip(layout.tab_rects) {
             assert_eq!(rect.height(), 32.0);
             assert_eq!(rect.center().y, nav.center().y);
             let label = ctx.fonts_mut(|fonts| {
@@ -153,18 +155,20 @@ fn f11_toggles_maximized_and_control_or_command_q_closes() {
             }],
         )
     };
-    assert_eq!(
-        key_frame(Key::F11, Modifiers::NONE, true, false).1,
-        [ViewportCommand::Maximized(true)]
-    );
-    assert!(key_frame(Key::F11, Modifiers::NONE, true, true)
-        .1
-        .is_empty());
-    key_frame(Key::F11, Modifiers::NONE, false, false);
-    assert_eq!(
-        key_frame(Key::F11, Modifiers::NONE, true, false).1,
-        [ViewportCommand::Maximized(false)]
-    );
+    for (pressed, repeat, expected) in [
+        (true, false, Some(true)),
+        (true, true, None),
+        (false, false, None),
+        (true, false, Some(false)),
+    ] {
+        let (_, commands, _) = key_frame(Key::F11, Modifiers::NONE, pressed, repeat);
+        if pressed {
+            assert_eq!(
+                commands,
+                expected.map(ViewportCommand::Maximized).as_slice()
+            );
+        }
+    }
     let (_, commands, remaining) = key_frame(Key::Escape, Modifiers::NONE, true, false);
     assert!(commands.is_empty());
     assert!(matches!(
@@ -191,15 +195,14 @@ fn all_tabs_fit_with_snapshot_data_at_minimum_compact_and_standard_sizes() {
     let mut env = Env::new("panel-layout");
     let root = tree(&env.root, &[(&format!("file.{}", "ext".repeat(45)), 512)]);
     let report = env.scan(&root);
-    env.conn
-        .execute(
-            "UPDATE arkos_snapshots SET label = ? WHERE id = ?",
-            ("A long snapshot label ".repeat(50), report.snapshot_id),
-        )
-        .unwrap();
+    support::exec(
+        &env.conn,
+        "UPDATE arkos_snapshots SET label = ? WHERE id = ?",
+        ("A long snapshot label ".repeat(50), report.snapshot_id),
+    );
 
     for theme in [PanelTheme::Dark, PanelTheme::Light] {
-        for tab in navbar::Tab::ALL {
+        for tab in Tab::ALL {
             let options = Options {
                 tab,
                 theme: Some(theme),
@@ -213,10 +216,10 @@ fn all_tabs_fit_with_snapshot_data_at_minimum_compact_and_standard_sizes() {
             ] {
                 view.size = size;
                 let output = view.draw();
-                if tab == navbar::Tab::Search {
+                if tab == Tab::Search {
                     let button = text_center(&output, "Search", true).expect("search button");
                     view.click(button);
-                    assert!(text_center(&view.draw(), "Path", true).is_some());
+                    assert!(view.has_text("Path"));
                 }
             }
         }
@@ -236,6 +239,17 @@ impl View {
             panel: Panel::new(env.paths.clone(), config, options).unwrap(),
             size: WindowPreset::MIN_SIZE,
         }
+    }
+
+    fn on_tab(env: &Env, config: Config, tab: Tab) -> Self {
+        Self::new(
+            env,
+            config,
+            Options {
+                tab,
+                ..Options::default()
+            },
+        )
     }
 
     fn render(&mut self, events: Vec<Event>) -> egui::FullOutput {
@@ -263,6 +277,10 @@ impl View {
     fn click(&mut self, pos: egui::Pos2) -> egui::FullOutput {
         self.render(vec![Event::PointerMoved(pos), click(pos, true)]);
         self.render(vec![click(pos, false)])
+    }
+
+    fn has_text(&mut self, label: &str) -> bool {
+        text_center(&self.draw(), label, true).is_some()
     }
 
     fn press(&mut self, label: &str, in_body: bool) -> egui::FullOutput {
@@ -296,7 +314,7 @@ fn click(pos: egui::Pos2, pressed: bool) -> Event {
 
 #[test]
 fn settings_refreshes_cached_update_state_on_entry_and_refresh_click() {
-    let env = support::Env::new("panel-update-state");
+    let env = Env::new("panel-update-state");
     let path = UpdateState::path(&env.paths.home);
     let save_error = |message: &str| {
         UpdateState {
@@ -307,18 +325,11 @@ fn settings_refreshes_cached_update_state_on_entry_and_refresh_click() {
         .unwrap();
     };
     save_error("Initial error");
-    let mut view = View::new(
-        &env,
-        Config::default(),
-        Options {
-            tab: navbar::Tab::Settings,
-            ..Options::default()
-        },
-    );
+    let mut view = View::on_tab(&env, Config::default(), Tab::Settings);
     view.size = (680.0, 480.0);
-    assert!(text_center(&view.draw(), "Initial error", true).is_some());
+    assert!(view.has_text("Initial error"));
     save_error("Reloaded on click");
-    assert!(text_center(&view.draw(), "Initial error", true).is_some());
+    assert!(view.has_text("Initial error"));
     assert!(text_center(&view.press("Refresh", true), "Reloaded on click", true).is_some());
     view.press("Treemap", false);
     save_error("Reloaded on entry");
@@ -328,7 +339,7 @@ fn settings_refreshes_cached_update_state_on_entry_and_refresh_click() {
 
 #[test]
 fn panel_reports_startup_errors_before_opening_a_window() {
-    let env = support::Env::new("panel-startup");
+    let env = Env::new("panel-startup");
     let panel = || {
         let mut cmd = cli(&env.paths.home);
         cmd.env_remove("EFRAME_SCREENSHOT_TO").arg("panel");
@@ -361,7 +372,7 @@ fn panel_reports_startup_errors_before_opening_a_window() {
         .unwrap();
     let output = panel().args(["--snapshot", "1"]).output().unwrap();
     code(&output, Exit::Busy.code());
-    env.conn.execute_batch("ROLLBACK;").unwrap();
+    batch(&env.conn, "ROLLBACK;");
 
     env.conn.pragma_update(None, "user_version", 999).unwrap();
     let output = panel().args(["--snapshot", "1"]).output().unwrap();
@@ -387,37 +398,24 @@ fn panel_preferences_round_trip_without_losing_other_settings() {
         assert_eq!(loaded.snapshots_keep, 6);
     }
 
-    let mut view = View::new(
-        &env,
-        Config::load(&config).unwrap(),
-        Options {
-            tab: navbar::Tab::Settings,
-            ..Options::default()
-        },
-    );
-    Config::set_window_preset(&config, WindowPreset::Wide).unwrap();
-    view.press("Light", true);
-    let loaded = Config::load(&config).unwrap();
-    assert_eq!(
+    let mut view = View::on_tab(&env, Config::load(&config).unwrap(), Tab::Settings);
+    let preferences = || {
+        let loaded = Config::load(&config).unwrap();
         (
             loaded.panel_theme,
             loaded.window_preset,
-            loaded.snapshots_keep
-        ),
-        (PanelTheme::Light, WindowPreset::Wide, 6)
-    );
+            loaded.snapshots_keep,
+        )
+    };
+    Config::set_window_preset(&config, WindowPreset::Wide).unwrap();
+    view.press("Light", true);
+    let expected = (PanelTheme::Light, WindowPreset::Wide, 6);
+    assert_eq!(preferences(), expected);
 
     Config::set_panel_theme(&config, PanelTheme::Dark).unwrap();
     view.press("Compact", true);
-    let loaded = Config::load(&config).unwrap();
-    assert_eq!(
-        (
-            loaded.panel_theme,
-            loaded.window_preset,
-            loaded.snapshots_keep
-        ),
-        (PanelTheme::Dark, WindowPreset::Compact, 6)
-    );
+    let expected = (PanelTheme::Dark, WindowPreset::Compact, 6);
+    assert_eq!(preferences(), expected);
 }
 
 #[test]
@@ -427,35 +425,27 @@ fn snapshot_controls_share_one_32_point_row_at_minimum_size() {
     let mut env = Env::new("panel-snapshot-row");
     let root = tree(&env.root, &[("sample.txt", 100)]);
     env.scan(&root);
-    env.conn
-        .execute(
-            "UPDATE arkos_snapshots SET label = ?",
-            ["Long snapshot name\n".repeat(50)],
-        )
-        .unwrap();
+    support::exec(
+        &env.conn,
+        "UPDATE arkos_snapshots SET label = ?",
+        ["Long snapshot name\n".repeat(50)],
+    );
     let mut view = View::new(&env, Config::default(), Options::default());
     view.ctx.enable_accesskit();
     let output = view.draw();
     let nodes = output.platform_output.accesskit_update.unwrap().nodes;
-    let bounds = |role, name: Option<&str>| {
-        nodes
+    let bounds = |role, accepts: fn(&egui::accesskit::Node) -> bool| {
+        let (_, node) = nodes
             .iter()
-            .find_map(|(_, node)| {
-                (node.role() == role
-                    && name.is_none_or(|name| node.label().or(node.value()) == Some(name)))
-                .then(|| node.bounds().unwrap())
-            })
-            .unwrap()
+            .find(|(_, n)| n.role() == role && accepts(n))
+            .unwrap();
+        node.bounds().unwrap()
     };
-    let label = bounds(Role::Label, Some("Snapshot"));
-    let combo = nodes
-        .iter()
-        .find_map(|(_, node)| {
-            (node.role() == Role::ComboBox && node.value().is_some_and(|v| v.starts_with("#")))
-                .then(|| node.bounds().unwrap())
-        })
-        .unwrap();
-    let refresh = bounds(Role::Button, Some("Refresh"));
+    let label = bounds(Role::Label, |n| n.label().or(n.value()) == Some("Snapshot"));
+    let combo = bounds(Role::ComboBox, |n| {
+        n.value().is_some_and(|v| v.starts_with("#"))
+    });
+    let refresh = bounds(Role::Button, |n| n.label().or(n.value()) == Some("Refresh"));
     for rect in [label, combo, refresh] {
         assert_eq!(rect.height(), 32.0, "{rect:?}");
         assert_eq!(rect.y0 + rect.y1, label.y0 + label.y1, "{rect:?}");
@@ -475,14 +465,7 @@ fn growth_alert_paths_use_the_space_left_by_the_numeric_columns() {
         alert_min_bytes: 1,
         ..Config::default()
     };
-    let mut view = View::new(
-        &env,
-        config,
-        Options {
-            tab: navbar::Tab::Stats,
-            ..Options::default()
-        },
-    );
+    let mut view = View::on_tab(&env, config, Tab::Stats);
     view.size = WindowPreset::Standard.dimensions();
     let output = view.draw();
     let path = root.join("backup").join("daily");
@@ -498,14 +481,7 @@ fn zero_percent_extension_has_a_track_without_a_gold_fill() {
     let mut env = Env::new("panel-extension-share");
     let root = tree(&env.root, &[("zero.txt", 0), ("sample.bin", 1024)]);
     env.scan(&root);
-    let mut view = View::new(
-        &env,
-        Config::default(),
-        Options {
-            tab: navbar::Tab::Stats,
-            ..Options::default()
-        },
-    );
+    let mut view = View::on_tab(&env, Config::default(), Tab::Stats);
     let output = view.draw();
     let zero = text_center(&output, "txt", true).unwrap();
     let full = text_center(&output, "bin", true).unwrap();
@@ -572,44 +548,43 @@ fn treemap_drills_down_and_drops_snapshot_state_on_switch_and_refresh() {
     assert!(text_center(&output, "Files here", true).is_some());
     assert!(text_center(&output, "other", true).is_none());
     view.press("alpha", true);
-    assert!(text_center(&view.draw(), "nested", true).is_some());
+    assert!(view.has_text("nested"));
     view.press("Root", true);
-    assert!(text_center(&view.draw(), "other", true).is_some());
+    assert!(view.has_text("other"));
     view.press("alpha", true);
     view.press("Search", false);
     view.press("Search", true);
-    assert!(text_center(&view.draw(), "Path", true).is_some());
+    assert!(view.has_text("Path"));
     view.press("Stats", false);
-    assert!(text_center(&view.draw(), "mp4", true).is_some());
+    assert!(view.has_text("mp4"));
 
     view.press(&format!("#{first} · Before"), true);
     view.press(&format!("#{second} · After"), true);
-    assert!(text_center(&view.draw(), "mkv", true).is_some());
-    assert!(text_center(&view.draw(), "mp4", true).is_none());
+    assert!(view.has_text("mkv"));
+    assert!(!view.has_text("mp4"));
     view.press("Search", false);
-    assert!(text_center(&view.draw(), "Path", true).is_none());
+    assert!(!view.has_text("Path"));
     view.press("Search", true);
-    assert!(text_center(&view.draw(), "Path", true).is_some());
+    assert!(view.has_text("Path"));
     view.press("Treemap", false);
     let colors = &theme::DARK;
     let hot = colors.bg_panel_2.lerp_to_gamma(colors.gold, 0.85);
     assert_eq!(tile_fill(&view.draw(), "beta"), hot);
     view.press("beta", true);
-    assert!(text_center(&view.draw(), "other", true).is_none());
+    assert!(!view.has_text("other"));
 
-    env.conn
-        .execute(
-            "UPDATE arkos_files SET ext = 'txt' WHERE snapshot_id = ? AND ext = 'mkv'",
-            [second],
-        )
-        .unwrap();
+    support::exec(
+        &env.conn,
+        "UPDATE arkos_files SET ext = 'txt' WHERE snapshot_id = ? AND ext = 'mkv'",
+        [second],
+    );
     view.press("Refresh", true);
-    assert!(text_center(&view.draw(), "other", true).is_some());
+    assert!(view.has_text("other"));
     assert_eq!(tile_fill(&view.draw(), "beta"), colors.bg_panel_2);
     view.press("Search", false);
-    assert!(text_center(&view.draw(), "Path", true).is_none());
+    assert!(!view.has_text("Path"));
     view.press("Stats", false);
-    assert!(text_center(&view.draw(), "txt", true).is_some());
+    assert!(view.has_text("txt"));
 }
 
 #[test]

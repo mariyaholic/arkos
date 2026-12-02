@@ -2,10 +2,11 @@
 //! A child alert suppresses its parent when it explains at least half of the parent's growth.
 
 use crate::db::{map_db_err, read_tx};
-use crate::diff::validate_diff_pair;
+use crate::diff::{diff_scope, dir_rows};
 use crate::exit::{Error, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
+use std::cmp::Reverse;
 use std::collections::HashMap;
 
 /// Thresholds for one alert run. A folder alerts when it grew by at least `min_bytes` and by at
@@ -39,7 +40,6 @@ pub struct AlertReport {
     pub min_bytes: i64,
     pub min_percent: u32,
     pub alerts: Vec<GrowthAlert>,
-    /// Alerts left out by `limit`.
     pub more: usize,
 }
 
@@ -60,10 +60,10 @@ pub fn latest_pair(
         )
         .optional()
         .map_err(map_db_err)?;
-    let Some(b) = newest else {
-        return Ok(None);
-    };
-    Ok(previous_of(conn, b)?.map(|a| (a, b)))
+    match newest {
+        Some(b) => Ok(previous_of(conn, b)?.map(|a| (a, b))),
+        None => Ok(None),
+    }
 }
 
 /// The completed snapshot of the same volume and root that came right before `snapshot`.
@@ -78,33 +78,6 @@ pub fn previous_of(conn: &Connection, snapshot: i64) -> Result<Option<i64>> {
     )
     .optional()
     .map_err(map_db_err)
-}
-
-struct Dir {
-    id: i64,
-    parent_id: Option<i64>,
-    bytes: i64,
-    files: i64,
-}
-
-fn dirs(conn: &Connection, snapshot: i64) -> Result<HashMap<String, Dir>> {
-    let mut stmt = conn
-        .prepare("SELECT id, parent_id, path, bytes, files FROM arkos_dirs WHERE snapshot_id = ?1")
-        .map_err(map_db_err)?;
-    let rows = stmt
-        .query_map([snapshot], |r| {
-            Ok((
-                r.get::<_, String>(2)?,
-                Dir {
-                    id: r.get(0)?,
-                    parent_id: r.get(1)?,
-                    bytes: r.get(3)?,
-                    files: r.get(4)?,
-                },
-            ))
-        })
-        .map_err(map_db_err)?;
-    rows.collect::<rusqlite::Result<_>>().map_err(map_db_err)
 }
 
 fn passes(before: Option<i64>, delta: i64, opts: &AlertOptions) -> bool {
@@ -125,15 +98,10 @@ pub fn growth_alerts(conn: &Connection, a: i64, b: i64, opts: AlertOptions) -> R
         ));
     }
     read_tx(conn, || {
-        let volume = validate_diff_pair(conn, a, b)?;
-        let root: String = conn
-            .query_row("SELECT root FROM arkos_snapshots WHERE id = ?1", [b], |r| {
-                r.get(0)
-            })
-            .map_err(map_db_err)?;
-        let before = dirs(conn, a)?;
+        let (volume, root) = diff_scope(conn, a, b)?;
+        let before: HashMap<_, _> = dir_rows(conn, a)?;
         let mut candidates = HashMap::new();
-        for (path, dir) in dirs(conn, b)? {
+        for (path, dir) in dir_rows::<Vec<_>>(conn, b)? {
             let old = before.get(&path);
             let before_bytes = old.map_or(0, |o| o.bytes);
             let delta = dir.bytes - before_bytes;
@@ -141,7 +109,7 @@ pub fn growth_alerts(conn: &Connection, a: i64, b: i64, opts: AlertOptions) -> R
                 candidates.insert(
                     dir.id,
                     (
-                        dir.parent_id,
+                        dir.parent,
                         GrowthAlert {
                             path,
                             before_bytes,
@@ -170,9 +138,7 @@ pub fn growth_alerts(conn: &Connection, a: i64, b: i64, opts: AlertOptions) -> R
         }
         let mut alerts: Vec<_> = candidates.into_values().map(|(_, alert)| alert).collect();
         alerts.sort_by(|x, y| {
-            y.delta_bytes
-                .cmp(&x.delta_bytes)
-                .then_with(|| x.path.cmp(&y.path))
+            (Reverse(x.delta_bytes), &x.path).cmp(&(Reverse(y.delta_bytes), &y.path))
         });
         let more = alerts.len().saturating_sub(opts.limit);
         alerts.truncate(opts.limit);

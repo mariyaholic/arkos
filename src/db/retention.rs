@@ -1,9 +1,9 @@
 //! Snapshot retention, abandoned-scan sweeper, and bounded incremental vacuum.
 
-use super::{map_db_err, table_exists};
+use super::{map_db_err, table_exists, with_tx};
 use crate::exit::Result;
 use crate::lock::VolumeLock;
-use rusqlite::{params, Connection, Transaction, TransactionBehavior};
+use rusqlite::{params, Connection, TransactionBehavior};
 use serde::Serialize;
 use std::path::Path;
 
@@ -36,25 +36,16 @@ pub fn sweep_abandoned_with_locks(conn: &Connection, locks_dir: &Path, now: i64)
         return Ok(0);
     }
     // Recheck under a write transaction because SQLite can reuse a deleted snapshot ID.
-    let tx = conn
-        .is_autocommit()
-        .then(|| Transaction::new_unchecked(conn, TransactionBehavior::Immediate))
-        .transpose()
-        .map_err(map_db_err)?;
-    let mut changed = 0;
-    for (id, _, _) in running_rows(conn)?.into_iter().filter(is_dead) {
-        changed += conn.execute(
-            "UPDATE arkos_snapshots SET state = 'abandoned', finished_at = ?1 WHERE id = ?2 AND state = 'running'",
-            params![now, id],
-        ).map_err(map_db_err)?;
-    }
-    if let Some(tx) = tx {
-        tx.commit().map_err(map_db_err)?;
-    }
-    Ok(changed)
+    with_tx(conn, TransactionBehavior::Immediate, || {
+        let mut changed = 0;
+        for (id, _, _) in running_rows(conn)?.into_iter().filter(is_dead) {
+            let sql = "UPDATE arkos_snapshots SET state = 'abandoned', finished_at = ?1 WHERE id = ?2 AND state = 'running'";
+            changed += conn.execute(sql, params![now, id]).map_err(map_db_err)?;
+        }
+        Ok(changed)
+    })
 }
 
-/// A snapshot that a prune would delete.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PruneCandidate {
     pub id: i64,
@@ -112,17 +103,16 @@ pub fn prune_completed(conn: &Connection, volume_filter: Option<&str>, keep: u32
             params![volume_filter, keep],
         )
         .map_err(map_db_err)?;
-    if deleted > 0 {
-        let pragma = |name| {
-            conn.pragma_query_value::<u64, _>(None, name, |r| r.get(0))
-                .map_err(map_db_err)
-        };
-        if pragma("freelist_count")?.saturating_mul(pragma("page_size")?)
+    let pragma = |name| {
+        conn.pragma_query_value::<u64, _>(None, name, |r| r.get(0))
+            .map_err(map_db_err)
+    };
+    if deleted > 0
+        && pragma("freelist_count")?.saturating_mul(pragma("page_size")?)
             > INCREMENTAL_VACUUM_THRESHOLD_BYTES
-        {
-            conn.execute_batch("PRAGMA incremental_vacuum(2048);")
-                .map_err(map_db_err)?;
-        }
+    {
+        conn.execute_batch("PRAGMA incremental_vacuum(2048);")
+            .map_err(map_db_err)?;
     }
     Ok(deleted)
 }

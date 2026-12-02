@@ -5,25 +5,21 @@ mod support;
 
 use arkos::diff::diff_snapshots;
 use std::time::Instant;
-use support::fixture::{generate, Spec};
+use support::fixture::Spec;
 use support::Env;
 
 const FILES: usize = 100_000;
 
 fn fixture(env: &Env) -> std::path::PathBuf {
-    let tree = env.root.join("tree");
-    std::fs::create_dir_all(&tree).unwrap();
-    generate(
-        &tree,
-        &Spec {
+    support::generated_tree(
+        &env.root,
+        Spec {
             files: FILES,
             dirs: 12_000,
             depth: 12,
             seed: 1,
         },
     )
-    .unwrap();
-    tree
 }
 
 #[test]

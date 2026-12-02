@@ -32,29 +32,23 @@ fn rasterize(side: usize) -> Vec<u8> {
     const SAMPLES: usize = 4;
     let mut rgba = Vec::with_capacity(side * side * 4);
     let step = 32.0 / (side * SAMPLES) as f32;
-    for y in 0..side {
-        for x in 0..side {
-            let mut sum = [0u32; 3];
-            let mut covered = 0;
-            for sample in 0..SAMPLES * SAMPLES {
-                let sample_extent =
-                    |pixel, offset| ((pixel * SAMPLES + offset) as f32 + 0.5) * step;
-                let x = sample_extent(x, sample % SAMPLES);
-                let y = sample_extent(y, sample / SAMPLES);
-                let dx = x - x.clamp(7.0, 25.0);
-                let dy = y - y.clamp(7.0, 25.0);
-                if dx * dx + dy * dy > 49.0 {
-                    continue;
-                }
-                let color = color_at(x, y);
-                for (total, channel) in sum.iter_mut().zip(color.to_array()) {
-                    *total += u32::from(channel);
+    let coordinate = |pixel, offset| ((pixel * SAMPLES + offset) as f32 + 0.5) * step;
+    for index in 0..side * side {
+        let (mut rgb, mut covered) = ([0; 3], 0);
+        for sample in 0..SAMPLES * SAMPLES {
+            let x = coordinate(index % side, sample % SAMPLES);
+            let y = coordinate(index / side, sample / SAMPLES);
+            let dx = x - x.clamp(7.0, 25.0);
+            let dy = y - y.clamp(7.0, 25.0);
+            if dx * dx + dy * dy <= 49.0 {
+                for (sum, channel) in rgb.iter_mut().zip(color_at(x, y).to_array()) {
+                    *sum += u32::from(channel);
                 }
                 covered += 1;
             }
-            rgba.extend(sum.map(|total| (total / covered.max(1)) as u8));
-            rgba.push((covered * 255 / (SAMPLES * SAMPLES) as u32) as u8);
         }
+        rgba.extend(rgb.map(|sum| (sum / covered.max(1)) as u8));
+        rgba.push((covered * 255 / (SAMPLES * SAMPLES) as u32) as u8);
     }
     rgba
 }
@@ -115,11 +109,11 @@ mod windows {
                 return None;
             }
             let icons = [(ICON_BIG, LARGE_SIZE), (ICON_SMALL, SMALL_SIZE)].map(|(kind, size)| {
-                let icon = create_icon(size, rasterize(size));
+                let icon = create_icon(size);
+                // WM_SETICON borrows the icon until it is replaced or the window closes.
                 let previous = if icon.is_null() {
                     null_mut()
                 } else {
-                    // WM_SETICON borrows the new icon for the lifetime of the window.
                     unsafe {
                         SendMessageW(hwnd, WM_SETICON, kind as usize, icon as LPARAM) as HICON
                     }
@@ -151,7 +145,8 @@ mod windows {
         }
     }
 
-    fn create_icon(side: usize, mut bgra: Vec<u8>) -> HICON {
+    fn create_icon(side: usize) -> HICON {
+        let mut bgra = rasterize(side);
         let stride = side.div_ceil(16) * 2;
         let mut mask = vec![0u8; stride * side];
         for (index, pixel) in bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
@@ -162,16 +157,7 @@ mod windows {
             }
         }
         // CreateIcon copies the aligned 1-bit mask and the 32-bit BGRA pixels.
-        unsafe {
-            CreateIcon(
-                null_mut(),
-                side as i32,
-                side as i32,
-                1,
-                32,
-                mask.as_ptr(),
-                bgra.as_ptr(),
-            )
-        }
+        let side = side as i32;
+        unsafe { CreateIcon(null_mut(), side, side, 1, 32, mask.as_ptr(), bgra.as_ptr()) }
     }
 }

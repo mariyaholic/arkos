@@ -1,6 +1,6 @@
 //! JSONL log with three rotated copies.
 
-use crate::paths::{lock_file, parent_dir};
+use crate::paths::{ignore_missing, lock_file, parent_dir};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -19,33 +19,24 @@ impl Logger {
             path: logs_dir.join("arkos.log"),
         }
     }
-
-    /// Append a log event when the log is writable.
     pub fn event(&self, kind: &str, message: &str) {
         let _ = self.try_event(kind, message);
     }
-
     fn try_event(&self, kind: &str, message: &str) -> io::Result<()> {
         fs::create_dir_all(parent_dir(&self.path))?;
         let _lock = lock_file(&self.path.with_extension("log.lock"))?;
-        match fs::metadata(&self.path) {
-            Ok(meta) if meta.len() >= MAX_LOG_BYTES => self.rotate()?,
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
+        if ignore_missing(fs::metadata(&self.path))?.is_some_and(|meta| meta.len() >= MAX_LOG_BYTES)
+        {
+            self.rotate()?;
         }
-        let line = serde_json::json!({
-            "at": crate::fmt::unix_now(),
-            "kind": kind,
-            "message": message,
-        });
+        let at = crate::fmt::unix_now();
+        let line = serde_json::json!({ "at": at, "kind": kind, "message": message });
         OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.path)?
             .write_all(format!("{line}\n").as_bytes())
     }
-
     fn rotate(&self) -> io::Result<()> {
         for idx in (0..LOG_KEEP).rev() {
             let src = if idx == 0 {
@@ -54,11 +45,7 @@ impl Logger {
                 self.path.with_extension(format!("log.{idx}"))
             };
             let dst = self.path.with_extension(format!("log.{}", idx + 1));
-            match fs::rename(src, dst) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
+            ignore_missing(fs::rename(src, dst))?;
         }
         Ok(())
     }

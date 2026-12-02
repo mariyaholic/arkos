@@ -69,10 +69,10 @@ fn a_version_past_the_suite_table_is_refused_without_writing() {
     let root = temp_dir("suite-newer");
     let paths = Paths::from_home(root.join("home"));
     paths.ensure_dirs().unwrap();
-    Connection::open(&paths.db)
-        .unwrap()
-        .execute_batch("PRAGMA user_version = 5;")
-        .unwrap();
+    support::batch(
+        &Connection::open(&paths.db).unwrap(),
+        "PRAGMA user_version = 5;",
+    );
 
     let err = db::open_and_migrate(&paths.db, &paths.locks, 500).unwrap_err();
     assert!(

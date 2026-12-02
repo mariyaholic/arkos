@@ -2,21 +2,21 @@
 
 use crate::exit::{Error, Result};
 use crate::scan::paths::normalize_display_path;
-use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
+use std::{fs, io};
 
-/// Normalized scan target describing volume key (`C:`) and concrete root path.
 #[derive(Debug, Clone)]
 pub struct ScanTarget {
     pub volume: String,
     pub root: PathBuf,
 }
 
-/// Normalize `--volume` and optional `--path` into a canonical scan target.
 pub fn resolve_target(volume: &str, subpath: Option<&Path>) -> Result<ScanTarget> {
-    let (norm_vol, base_root) = parse_volume(volume.trim())?;
-    let root = subpath.map_or_else(|| base_root.clone(), |sub| base_root.join(sub));
+    let (volume, base_root) = parse_volume(volume.trim())?;
+    let root = match subpath {
+        Some(sub) => base_root.join(sub),
+        None => base_root,
+    };
     if is_network_path(&root) {
         return Err(Error::Unsupported(format!(
             "lock.unsupported_fs: network share not supported: {}",
@@ -27,10 +27,7 @@ pub fn resolve_target(volume: &str, subpath: Option<&Path>) -> Result<ScanTarget
         if source.kind() == io::ErrorKind::NotFound {
             Error::Input(format!("scan root does not exist: {}", root.display()))
         } else {
-            Error::Io {
-                context: "read scan root",
-                source,
-            }
+            Error::io("read scan root")(source)
         }
     })?;
     if !meta.is_dir() {
@@ -39,13 +36,9 @@ pub fn resolve_target(volume: &str, subpath: Option<&Path>) -> Result<ScanTarget
             root.display()
         )));
     }
-    Ok(ScanTarget {
-        volume: norm_vol,
-        root,
-    })
+    Ok(ScanTarget { volume, root })
 }
 
-/// Return the ledger key for a drive, volume GUID, or directory.
 pub fn volume_key(input: &str) -> Result<String> {
     parse_volume(input.trim()).map(|(key, _)| key)
 }
@@ -80,10 +73,7 @@ fn parse_volume(input: &str) -> Result<(String, PathBuf)> {
                 io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
             ) =>
         {
-            return Err(Error::Io {
-                context: "resolve scan volume",
-                source,
-            });
+            return Err(Error::io("resolve scan volume")(source));
         }
         _ => None,
     };
@@ -148,7 +138,6 @@ pub fn is_elevated() -> bool {
 
 #[cfg(all(windows, feature = "mft"))]
 pub fn is_ntfs(root: &Path) -> bool {
-    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW;
 
     let Some(first) = root.components().next() else {
@@ -158,10 +147,7 @@ pub fn is_ntfs(root: &Path) -> bool {
     if !vol_str.ends_with('\\') {
         vol_str.push('\\');
     }
-    let wide: Vec<u16> = std::ffi::OsStr::new(&vol_str)
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
+    let wide = crate::paths::wide(vol_str);
     let mut fs_name = [0u16; 32];
     let ok = unsafe {
         GetVolumeInformationW(
@@ -175,12 +161,6 @@ pub fn is_ntfs(root: &Path) -> bool {
             fs_name.len() as u32,
         )
     };
-    if ok == 0 {
-        return false;
-    }
-    let end = fs_name
-        .iter()
-        .position(|&c| c == 0)
-        .unwrap_or(fs_name.len());
-    String::from_utf16_lossy(&fs_name[..end]).eq_ignore_ascii_case("NTFS")
+    let name = fs_name.split(|&c| c == 0).next().unwrap_or_default();
+    ok != 0 && String::from_utf16_lossy(name).eq_ignore_ascii_case("NTFS")
 }

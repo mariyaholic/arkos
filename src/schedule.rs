@@ -6,11 +6,8 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Task Scheduler path of the one Arkos task.
 pub const TASK_NAME: &str = r"\mariyaholic\Arkos quiet snapshot";
-/// Minutes of no user input before the task may start.
 pub const IDLE_MINUTES: u32 = 5;
-/// Seconds between quiet checks while a scheduled scan runs.
 pub const WATCH_SECONDS: u64 = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
@@ -34,19 +31,19 @@ pub enum Weekday {
 
 impl Weekday {
     fn xml(self) -> &'static str {
-        match self {
-            Weekday::Mon => "Monday",
-            Weekday::Tue => "Tuesday",
-            Weekday::Wed => "Wednesday",
-            Weekday::Thu => "Thursday",
-            Weekday::Fri => "Friday",
-            Weekday::Sat => "Saturday",
-            Weekday::Sun => "Sunday",
-        }
+        const NAMES: [&str; 7] = [
+            "Monday",
+            "Tuesday",
+            "Wednesday",
+            "Thursday",
+            "Friday",
+            "Saturday",
+            "Sunday",
+        ];
+        NAMES[self as usize]
     }
 }
 
-/// What `schedule install` registers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Plan {
     pub volume: String,
@@ -102,12 +99,10 @@ pub fn quote_arg(arg: &str) -> String {
         if c == '\\' {
             backslashes += 1;
         } else {
-            let escapes = if c == '"' {
-                backslashes * 2 + 1
-            } else {
-                backslashes
-            };
-            out.extend(std::iter::repeat_n('\\', escapes));
+            if c == '"' {
+                backslashes = backslashes * 2 + 1;
+            }
+            out.extend(std::iter::repeat_n('\\', backslashes));
             out.push(c);
             backslashes = 0;
         }
@@ -117,7 +112,6 @@ pub fn quote_arg(arg: &str) -> String {
     out
 }
 
-/// The arguments the task passes to `arkos.exe`.
 pub fn run_arguments(plan: &Plan) -> Vec<String> {
     let mut args = ["schedule", "run", "--volume", &plan.volume]
         .map(str::to_owned)
@@ -134,9 +128,7 @@ pub fn run_arguments(plan: &Plan) -> Vec<String> {
     args
 }
 
-/// The Task Scheduler 1.2 definition for `plan`. The action starts `conhost.exe --headless` so
-/// the console program runs without a window in the user's session, where the fullscreen check
-/// can see the screen.
+/// Use a headless console in the user's session so the fullscreen check can see the screen.
 pub fn task_xml(plan: &Plan) -> String {
     let schedule = match plan.every {
         Every::Daily => "<ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay>".to_owned(),
@@ -202,17 +194,12 @@ pub fn task_xml(plan: &Plan) -> String {
     )
 }
 
-/// How the last `schedule run` ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Outcome {
-    /// A snapshot was taken.
     Scanned,
-    /// The run did not start a scan.
     Skipped,
-    /// A scan started and was stopped; its snapshot is marked abandoned on the next open.
     Stopped,
-    /// The scan failed.
     Failed,
 }
 
@@ -226,8 +213,7 @@ pub struct RunRecord {
     pub pruned: Option<usize>,
 }
 
-/// `<home>/schedule.json`: the installed plan and the last run. Status reads it, so it never has
-/// to parse localised `schtasks` output.
+/// Schedule status comes from this file because schtasks output is localized.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct State {
     pub plan: Option<Plan>,
@@ -246,19 +232,13 @@ impl State {
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default()
     }
-
     pub fn save(&self, home: &Path) -> Result<()> {
         let bytes = serde_json::to_vec_pretty(self).map_err(|e| Error::Cli(e.to_string()))?;
-        atomic_write(
-            &Self::path(home),
-            &bytes,
-            "arkos-schedule",
-            "write schedule state",
-        )
+        let path = Self::path(home);
+        atomic_write(&path, &bytes, "arkos-schedule", "write schedule state")
     }
 }
 
-/// Power as the quiet check sees it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Power {
     Ac,
@@ -266,19 +246,15 @@ pub enum Power {
     Unknown,
 }
 
-/// What holds the screen, from `SHQueryUserNotificationState`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
     /// Nothing blocks a background job (desktop, locked, screen saver, quiet hours).
     Free,
-    /// A fullscreen Direct3D game.
     Game,
-    /// A fullscreen app, a presentation, or an app in Windows' fullscreen mode.
     Fullscreen,
     Unknown,
 }
 
-/// Why a scheduled scan must not run now, or `None` when it may.
 pub fn quiet_reason(power: Power, screen: Screen) -> Option<&'static str> {
     match (power, screen) {
         (Power::Battery, _) => Some("on battery"),
@@ -320,11 +296,9 @@ fn power() -> Power {
 
 #[cfg(target_os = "linux")]
 fn power() -> Power {
-    let Ok(entries) = fs::read_dir("/sys/class/power_supply") else {
-        return Power::Unknown;
-    };
-    let mut mains = None;
-    for entry in entries.flatten() {
+    let entries = fs::read_dir("/sys/class/power_supply");
+    let mut mains = Power::Unknown;
+    for entry in entries.into_iter().flatten().flatten() {
         let dir = entry.path();
         let kind = fs::read_to_string(dir.join("type")).unwrap_or_default();
         if kind.trim() != "Mains" {
@@ -333,11 +307,11 @@ fn power() -> Power {
         let online = fs::read_to_string(dir.join("online")).unwrap_or_default();
         match online.trim() {
             "1" => return Power::Ac,
-            "0" => mains = Some(Power::Battery),
+            "0" => mains = Power::Battery,
             _ => {}
         }
     }
-    mains.unwrap_or(Power::Unknown)
+    mains
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
@@ -392,10 +366,7 @@ fn run_schtasks(action: &str, extra: &[&std::ffi::OsStr]) -> Result<std::process
         .args([action, "/TN", TASK_NAME])
         .args(extra)
         .output()
-        .map_err(|source| Error::Io {
-            context: "run schtasks",
-            source,
-        })
+        .map_err(Error::io("run schtasks"))
 }
 
 #[cfg(windows)]
@@ -412,7 +383,6 @@ fn require_task_success(what: &str, out: &std::process::Output) -> Result<()> {
 
 #[cfg(windows)]
 pub fn install(plan: &Plan) -> Result<()> {
-    use std::ffi::OsStr;
     let bytes: Vec<_> = [0xff, 0xfe]
         .into_iter()
         .chain(task_xml(plan).encode_utf16().flat_map(u16::to_le_bytes))
@@ -422,10 +392,8 @@ pub fn install(plan: &Plan) -> Result<()> {
         .join(crate::paths::temp_name("arkos-schedule-task"))
         .with_extension("xml");
     atomic_write(&file, &bytes, "arkos-task-xml", "write the task definition")?;
-    let output = run_schtasks(
-        "/Create",
-        &[OsStr::new("/XML"), file.as_os_str(), OsStr::new("/F")],
-    );
+    let xml = file.as_os_str();
+    let output = run_schtasks("/Create", &["/XML".as_ref(), xml, "/F".as_ref()]);
     let _ = fs::remove_file(file);
     require_task_success("create the task", &output?)
 }
@@ -444,7 +412,7 @@ pub fn remove() -> Result<bool> {
     if task_exists()? != Some(true) {
         return Ok(false);
     }
-    let output = run_schtasks("/Delete", &[std::ffi::OsStr::new("/F")])?;
+    let output = run_schtasks("/Delete", &["/F".as_ref()])?;
     require_task_success("delete the task", &output)?;
     Ok(true)
 }
@@ -480,7 +448,6 @@ mod tests {
             exe: PathBuf::from(r"C:\Program Files\Arkos\arkos.exe"),
         }
     }
-
     #[test]
     fn times_are_normalised_and_checked() {
         for (time, expected) in [("3:05", "03:05"), ("23:59", "23:59")] {
@@ -490,7 +457,6 @@ mod tests {
             assert!(parse_time(bad).is_err(), "{bad}");
         }
     }
-
     #[test]
     fn arguments_quote_like_windows_expects() {
         for (arg, expected) in [
@@ -503,7 +469,6 @@ mod tests {
             assert_eq!(quote_arg(arg), expected);
         }
     }
-
     #[test]
     fn the_task_is_unelevated_idle_ac_only_and_headless() {
         let xml = task_xml(&plan());
@@ -525,28 +490,26 @@ mod tests {
         assert!(!xml.contains("HighestAvailable"));
         assert!(!xml.contains("--mode"), "the run picks the walk itself");
     }
-
     #[test]
     fn daily_tasks_repeat_every_day() {
         let mut p = plan();
         p.every = Every::Daily;
         assert!(task_xml(&p).contains("<DaysInterval>1</DaysInterval>"));
     }
-
     #[test]
     fn battery_and_fullscreen_keep_the_scan_away() {
-        assert_eq!(quiet_reason(Power::Ac, Screen::Free), None);
-        assert_eq!(quiet_reason(Power::Unknown, Screen::Unknown), None);
-        assert_eq!(
-            quiet_reason(Power::Battery, Screen::Free),
-            Some("on battery")
-        );
+        for (power, screen, reason) in [
+            (Power::Ac, Screen::Free, None),
+            (Power::Unknown, Screen::Unknown, None),
+            (Power::Battery, Screen::Free, Some("on battery")),
+        ] {
+            assert_eq!(quiet_reason(power, screen), reason);
+        }
         assert!(quiet_reason(Power::Ac, Screen::Game)
             .unwrap()
             .contains("game"));
         assert!(quiet_reason(Power::Unknown, Screen::Fullscreen).is_some());
     }
-
     #[test]
     fn state_round_trips_and_a_missing_file_reads_empty() {
         let dir = std::env::temp_dir().join(crate::paths::temp_name("arkos-schedule-test"));

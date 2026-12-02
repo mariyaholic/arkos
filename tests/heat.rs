@@ -11,8 +11,7 @@ use support::Env;
 const DAY: u64 = 86_400;
 
 fn write(path: &Path, bytes: usize, age_days: u64) {
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, vec![b'x'; bytes]).unwrap();
+    support::write(path, vec![b'x'; bytes]);
     let when = SystemTime::now() - Duration::from_secs(age_days * DAY);
     File::options()
         .write(true)
@@ -35,12 +34,15 @@ fn dirs(env: &Env, snapshot: i64) -> Vec<(i64, Option<i64>, String)> {
 fn heat_adds_files_up_the_mapped_tree() {
     let mut env = Env::new("heat-tree");
     let tree = env.root.join("tree");
-    write(&tree.join("old/archive.zip"), 3000, 800);
-    write(&tree.join("old/deep/notes.txt"), 1000, 800);
-    write(&tree.join("new/clip.mp4"), 4000, 0);
-    write(&tree.join("readme.md"), 100, 10);
-    let report = env.scan(&tree);
-    let id = report.snapshot_id;
+    for (path, bytes, age_days) in [
+        ("old/archive.zip", 3000, 800),
+        ("old/deep/notes.txt", 1000, 800),
+        ("new/clip.mp4", 4000, 0),
+        ("readme.md", 100, 10),
+    ] {
+        write(&tree.join(path), bytes, age_days);
+    }
+    let id = env.scan(&tree).snapshot_id;
     let rows = dirs(&env, id);
     let by_name = |name: &str| rows.iter().find(|r| r.2 == name).unwrap().0;
 

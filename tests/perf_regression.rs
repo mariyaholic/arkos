@@ -1,10 +1,7 @@
 mod support;
 
-use arkos::config::Config;
 use arkos::diff::{diff_snapshots, ChangeKind::*};
 use arkos::exit::Exit;
-use arkos::logging::Logger;
-use arkos::scan::{run_scan, ScanMode};
 use std::cmp::Reverse;
 use std::fs;
 use std::sync::mpsc;
@@ -29,28 +26,14 @@ fn writer_error_shuts_down_walk_workers() {
                  BEGIN SELECT RAISE(ABORT, 'injected walk writer error'); END;",
         );
 
-        let err = run_scan(
-            &mut env.conn,
-            &env.paths,
-            &Config::default(),
-            &Logger::new(&env.paths.logs),
-            &tree.to_string_lossy(),
-            None,
-            None,
-            ScanMode::Walk,
-            &[],
-        )
-        .unwrap_err();
+        let err = env.try_scan(&tree, &[]).unwrap_err();
         assert!(err.to_string().contains("injected walk writer error"));
-        let outcome: (String, i64, i64) = env
-            .conn
-            .query_row(
-                "SELECT state, (SELECT count(*) FROM arkos_dirs), (SELECT count(*) FROM arkos_files)
-                 FROM arkos_snapshots",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .unwrap();
+        let sql =
+            "SELECT state, (SELECT count(*) FROM arkos_dirs), (SELECT count(*) FROM arkos_files)
+                   FROM arkos_snapshots";
+        let outcome: (String, i64, i64) = support::row(&env.conn, sql, [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        });
         assert_eq!(outcome, ("failed".into(), 0, 0));
         done.send(()).unwrap();
     });
@@ -63,20 +46,19 @@ fn writer_error_shuts_down_walk_workers() {
 #[test]
 fn diff_matches_files_even_when_directory_totals_are_equal() {
     let mut env = Env::new("diff-paired");
-    let tree = env.root.join("tree");
-    let write = |path, size| write_sparse(&at(&tree, path), size).unwrap();
-    for (path, size) in [
-        ("stable/old.bin", 10),
-        ("stable/keep.bin", 3),
-        ("removed/gone.bin", 20),
-        ("grow/up.bin", 5),
-        ("shrink/down.bin", 19),
-        ("shrink/obsolete.bin", 2),
-        ("shape", 12),
-        ("untouched.bin", 7),
-    ] {
-        write(path, size);
-    }
+    let tree = support::tree(
+        &env.root,
+        &[
+            ("stable/old.bin", 10),
+            ("stable/keep.bin", 3),
+            ("removed/gone.bin", 20),
+            ("grow/up.bin", 5),
+            ("shrink/down.bin", 19),
+            ("shrink/obsolete.bin", 2),
+            ("shape", 12),
+            ("untouched.bin", 7),
+        ],
+    );
     fs::create_dir(at(&tree, "a-empty")).unwrap();
     let a = env.scan(&tree).snapshot_id;
 
@@ -86,25 +68,27 @@ fn diff_matches_files_even_when_directory_totals_are_equal() {
     for path in ["stable/old.bin", "shrink/obsolete.bin", "shape"] {
         fs::remove_file(at(&tree, path)).unwrap();
     }
-    for (path, size) in [
-        ("stable/new.bin", 10),
-        ("added/new.bin", 30),
-        ("grow/up.bin", 29),
-        ("grow/bonus.bin", 1),
-        ("shrink/down.bin", 4),
-        ("shape/child.bin", 12),
-    ] {
-        write(path, size);
-    }
+    support::write_files(
+        &tree,
+        &[
+            ("stable/new.bin", 10),
+            ("added/new.bin", 30),
+            ("grow/up.bin", 29),
+            ("grow/bonus.bin", 1),
+            ("shrink/down.bin", 4),
+            ("shape/child.bin", 12),
+        ],
+    );
     let b = env.scan(&tree).snapshot_id;
 
     let report = diff_snapshots(&env.conn, a, b, 0, usize::MAX).unwrap();
     let path = |relative: &str| {
-        if relative.is_empty() {
-            tree.to_string_lossy().into_owned()
+        let path = if relative.is_empty() {
+            tree.clone()
         } else {
-            at(&tree, relative).to_string_lossy().into_owned()
-        }
+            at(&tree, relative)
+        };
+        path.to_string_lossy().into_owned()
     };
     let dirs = report
         .dirs

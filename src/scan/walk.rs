@@ -9,6 +9,7 @@ use crate::scan::paths::{
 use rusqlite::{params, Connection};
 use std::collections::HashMap;
 use std::fs::{self, Metadata};
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{mpsc, Condvar, Mutex};
@@ -26,7 +27,6 @@ pub(crate) fn commit_due(ops: usize, since: Instant) -> bool {
 /// Most non-Unicode names kept for the scan log; the rest are only counted.
 pub(crate) const MAX_LOGGED_NAMES: usize = 50;
 
-/// Summary returned after streaming scan rows for a snapshot.
 #[derive(Debug, Default, Clone)]
 pub struct WalkStats {
     pub dirs: u64,
@@ -42,7 +42,6 @@ pub struct WalkStats {
     pub non_unicode_total: u64,
 }
 
-/// What the walk leaves out: name or path globs, and exact directories.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ScanFilter<'a> {
     pub globs: &'a [String],
@@ -158,7 +157,6 @@ impl WorkQueue {
     }
 }
 
-/// Walk `root` with bounded workers and stream entries into `conn` under `snapshot_id`.
 pub fn walk_into_snapshot(
     conn: &mut Connection,
     snapshot_id: i64,
@@ -170,12 +168,7 @@ pub fn walk_into_snapshot(
         context: "stat scan root",
         source,
     })?;
-    let root_name = root
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| normalize_display_path(root));
-
+    let root_name = root_name(root, &normalize_display_path(root));
     let ctx = WalkCtx {
         queue: WorkQueue::new(WorkItem {
             token: 1,
@@ -185,9 +178,6 @@ pub fn walk_into_snapshot(
             depth: 0,
         }),
         next_token: AtomicU64::new(2),
-        denied: AtomicU64::new(0),
-        placeholders: AtomicU64::new(0),
-        skipped: AtomicU64::new(0),
         non_unicode: Mutex::default(),
         filter,
         has_path_globs: filter.globs.iter().any(|p| is_path_glob(p)),
@@ -208,18 +198,12 @@ pub fn walk_into_snapshot(
     (stats.non_unicode_total, stats.non_unicode) =
         ctx.non_unicode.into_inner().expect("non-unicode list");
     stats.non_unicode.sort();
-    stats.denied = ctx.denied.into_inner();
-    stats.skipped = ctx.skipped.into_inner();
-    stats.placeholders = ctx.placeholders.into_inner();
     Ok(stats)
 }
 
 struct WalkCtx<'a> {
     queue: WorkQueue,
     next_token: AtomicU64,
-    denied: AtomicU64,
-    skipped: AtomicU64,
-    placeholders: AtomicU64,
     non_unicode: Mutex<(u64, Vec<String>)>,
     filter: ScanFilter<'a>,
     has_path_globs: bool,
@@ -241,7 +225,7 @@ impl WalkCtx<'_> {
         let result = worker.unwrap_or_else(|_| {
             Err(Error::Io {
                 context: "walk directory worker",
-                source: std::io::Error::other("worker panicked"),
+                source: io::Error::other("worker panicked"),
             })
         });
         if let Err(error) = result {
@@ -253,26 +237,21 @@ impl WalkCtx<'_> {
     fn read(&self, item: WorkItem) -> Result<(DirBatch, Vec<WorkItem>)> {
         let open_path = to_os_open_path(&item.path);
         let mut batch = DirBatch {
-            token: item.token,
-            parent_token: item.parent_token,
-            path: normalize_display_path(&item.path),
-            name: item.name,
-            depth: item.depth,
             mtime: fs::symlink_metadata(&open_path)
                 .ok()
                 .and_then(|m| modified_epoch(&m)),
+            item,
             files: Vec::new(),
             children: 0,
+            denied: 0,
+            skipped: 0,
+            placeholders: 0,
         };
+        let item = &batch.item;
         let read_dir = match fs::read_dir(&open_path) {
             Ok(rd) => rd,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
-                ) =>
-            {
-                self.denied.fetch_add(1, Relaxed);
+            Err(e) if matches!(e.kind(), ErrorKind::PermissionDenied | ErrorKind::NotFound) => {
+                batch.denied += 1;
                 return Ok((batch, Vec::new()));
             }
             Err(source) => {
@@ -285,24 +264,21 @@ impl WalkCtx<'_> {
 
         let mut children = Vec::new();
         for entry_res in read_dir {
-            let entry = match entry_res {
-                Ok(e) => e,
-                Err(_) => {
-                    self.denied.fetch_add(1, Relaxed);
-                    continue;
-                }
+            let Ok(entry) = entry_res else {
+                batch.denied += 1;
+                continue;
             };
             // Lossy names can collide with real names in the ledger.
             let entry_name = match entry.file_name().into_string() {
                 Ok(name) => name,
                 Err(raw) => {
-                    self.skipped.fetch_add(1, Relaxed);
+                    batch.skipped += 1;
                     let mut names = self.non_unicode.lock().expect("non-unicode list");
                     names.0 += 1;
                     if names.1.len() < MAX_LOGGED_NAMES {
                         names.1.push(format!(
                             "{}{}{}",
-                            batch.path,
+                            normalize_display_path(&item.path),
                             std::path::MAIN_SEPARATOR,
                             raw.to_string_lossy()
                         ));
@@ -325,25 +301,22 @@ impl WalkCtx<'_> {
                     self.filter.globs,
                 )
             {
-                self.skipped.fetch_add(1, Relaxed);
+                batch.skipped += 1;
                 continue;
             }
 
             // Windows supplies the attributes in the directory listing. Unix reads link metadata.
-            let meta = match entry.metadata() {
-                Ok(m) => m,
-                Err(_) => {
-                    self.denied.fetch_add(1, Relaxed);
-                    continue;
-                }
+            let Ok(meta) = entry.metadata() else {
+                batch.denied += 1;
+                continue;
             };
-
-            let placeholder = !meta.is_dir() && is_placeholder(&meta);
+            let attrs = attributes(&meta);
+            let placeholder = !meta.is_dir() && super::paths::attrs_are_placeholder(attrs);
             if placeholder {
-                self.placeholders.fetch_add(1, Relaxed);
+                batch.placeholders += 1;
             }
             // Store links with size zero and no extension.
-            let link = !placeholder && is_reparse_or_symlink(&meta);
+            let link = !placeholder && (meta.file_type().is_symlink() || attrs & 0x0400 != 0);
             if meta.is_dir() && !link {
                 let token = self.next_token.fetch_add(1, Relaxed);
                 children.push(WorkItem {
@@ -354,11 +327,7 @@ impl WalkCtx<'_> {
                     depth: item.depth + 1,
                 });
             } else {
-                let ext = if link {
-                    None
-                } else {
-                    normalize_ext(&entry_name)
-                };
+                let ext = (!link).then(|| normalize_ext(&entry_name)).flatten();
                 batch.files.push(FileEntry {
                     name: entry_name,
                     size: if link { 0 } else { meta.len() as i64 },
@@ -398,7 +367,7 @@ fn consume_and_insert(
             loop {
                 let Ok(batch) = rx.recv() else { break true };
                 let batch = batch?;
-                let parent_id = batch.parent_token.map(|token| {
+                let parent_id = batch.item.parent_token.map(|token| {
                     let (id, remaining) = token_to_id
                         .get_mut(&token)
                         .expect("parent batch precedes its children");
@@ -415,9 +384,9 @@ fn consume_and_insert(
                     .execute(params![
                         snapshot_id,
                         parent_id,
-                        batch.path,
-                        batch.name,
-                        batch.depth,
+                        normalize_display_path(&batch.item.path),
+                        batch.item.name,
+                        batch.item.depth,
                         batch.mtime,
                         dir_bytes,
                         dir_files as i64
@@ -425,13 +394,16 @@ fn consume_and_insert(
                     .map_err(map_db_err)?;
                 let dir_id = tx.last_insert_rowid();
                 if batch.children > 0 {
-                    token_to_id.insert(batch.token, (dir_id, batch.children));
+                    token_to_id.insert(batch.item.token, (dir_id, batch.children));
                 }
                 for f in batch.files {
                     insert_file
                         .execute(params![snapshot_id, dir_id, f.name, f.size, f.mtime, f.ext])
                         .map_err(map_db_err)?;
                 }
+                stats.denied += batch.denied;
+                stats.skipped += batch.skipped;
+                stats.placeholders += batch.placeholders;
                 stats.dirs += 1;
                 stats.files += dir_files as u64;
                 stats.bytes += dir_bytes as u64;
@@ -451,14 +423,19 @@ fn consume_and_insert(
 
 #[derive(Debug)]
 struct DirBatch {
-    token: u64,
-    parent_token: Option<u64>,
-    path: String,
-    name: String,
-    depth: i32,
+    item: WorkItem,
+    denied: u64,
+    skipped: u64,
+    placeholders: u64,
     mtime: Option<i64>,
     files: Vec<FileEntry>,
     children: usize,
+}
+
+pub(super) fn root_name(root: &Path, display: &str) -> String {
+    root.file_name()
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| display.to_owned(), |s| s.to_string_lossy().into_owned())
 }
 
 pub(super) fn modified_epoch(meta: &Metadata) -> Option<i64> {
@@ -469,30 +446,14 @@ pub(super) fn modified_epoch(meta: &Metadata) -> Option<i64> {
 }
 
 #[cfg(windows)]
-fn is_placeholder(meta: &Metadata) -> bool {
+fn attributes(meta: &Metadata) -> u32 {
     use std::os::windows::fs::MetadataExt;
-    crate::scan::paths::attrs_are_placeholder(meta.file_attributes())
+    meta.file_attributes()
 }
 
 #[cfg(not(windows))]
-fn is_placeholder(_meta: &Metadata) -> bool {
-    false
-}
-
-fn is_reparse_or_symlink(meta: &Metadata) -> bool {
-    meta.file_type().is_symlink() || has_reparse_attr(meta)
-}
-
-#[cfg(windows)]
-fn has_reparse_attr(meta: &Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-}
-
-#[cfg(not(windows))]
-fn has_reparse_attr(_meta: &Metadata) -> bool {
-    false
+fn attributes(_: &Metadata) -> u32 {
+    0
 }
 
 #[cfg(test)]

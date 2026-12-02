@@ -58,17 +58,9 @@ pub fn normalize_windows_verbatim_path(path: &str) -> String {
     verbatim
 }
 
-/// `FILE_ATTRIBUTE_OFFLINE`: the data is not available locally.
-const ATTR_OFFLINE: u32 = 0x0000_1000;
-/// `FILE_ATTRIBUTE_RECALL_ON_OPEN`: opening the file brings the data back.
-const ATTR_RECALL_ON_OPEN: u32 = 0x0004_0000;
-/// `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS`: reading the data brings it back (cloud placeholders).
-const ATTR_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
-
-/// True when Windows file attributes mark a cloud placeholder: a file whose data lives online.
-/// Its logical size is still reported, so the scan counts the file and keeps that size.
+/// Offline files and files recalled on open or read retain their logical size.
 pub fn attrs_are_placeholder(attrs: u32) -> bool {
-    attrs & (ATTR_OFFLINE | ATTR_RECALL_ON_OPEN | ATTR_RECALL_ON_DATA_ACCESS) != 0
+    attrs & (0x0000_1000 | 0x0004_0000 | 0x0040_0000) != 0
 }
 
 /// Strip Windows `\\?\` display prefix so stored `arkos_dirs.path` stays human-readable.
@@ -86,28 +78,22 @@ pub fn normalize_display_path(path: &Path) -> String {
     raw.into_owned()
 }
 
-/// Compound archive suffixes stored as a single extension.
-const COMPOUND_EXTS: [&str; 7] = [
-    "tar.gz", "tar.bz2", "tar.xz", "tar.zst", "tar.lz", "tar.lzma", "tar.z",
-];
-
-/// Return the lowercase extension, keeping recognized compound archive suffixes whole.
 pub fn normalize_ext(file_name: &str) -> Option<String> {
     let (stem, ext) = file_name.rsplit_once('.')?;
     if stem.is_empty() || ext.is_empty() {
         return None;
     }
-    if let Some((base, archive)) = stem.rsplit_once('.') {
-        if !base.is_empty() && archive.eq_ignore_ascii_case("tar") {
-            if let Some(suffix) = COMPOUND_EXTS
-                .into_iter()
-                .find(|s| ext.eq_ignore_ascii_case(&s[4..]))
-            {
-                return Some(suffix.to_owned());
-            }
-        }
+    let ext = ext.to_ascii_lowercase();
+    if matches!(
+        ext.as_str(),
+        "gz" | "bz2" | "xz" | "zst" | "lz" | "lzma" | "z"
+    ) && stem
+        .rsplit_once('.')
+        .is_some_and(|(base, kind)| !base.is_empty() && kind.eq_ignore_ascii_case("tar"))
+    {
+        return Some(format!("tar.{ext}"));
     }
-    Some(ext.to_ascii_lowercase())
+    Some(ext)
 }
 
 pub(crate) fn is_path_glob(pattern: &str) -> bool {
@@ -149,35 +135,34 @@ fn glob_match_ci(pattern: &str, text: &str) -> bool {
 mod tests {
     use super::*;
 
+    fn verbatim(input: String, expected: String) {
+        assert_eq!(normalize_windows_verbatim_path(&input), expected);
+    }
+
     #[test]
     fn long_drive_paths_use_backslashes_and_resolve_dot_segments() {
         let name = "x".repeat(230);
-        let path = format!(r"C:/../folder/.\other\../{name}/");
-        assert_eq!(
-            normalize_windows_verbatim_path(&path),
-            format!(r"\\?\C:\folder\{name}\")
+        verbatim(
+            format!(r"C:/../folder/.\other\../{name}/"),
+            format!(r"\\?\C:\folder\{name}\"),
         );
     }
 
     #[test]
     fn long_unc_paths_resolve_dot_segments_within_the_share() {
         let name = "x".repeat(230);
-        let path = format!(r"//server\share/../folder\./../{name}");
-        assert_eq!(
-            normalize_windows_verbatim_path(&path),
-            format!(r"\\?\UNC\server\share\{name}")
+        verbatim(
+            format!(r"//server\share/../folder\./../{name}"),
+            format!(r"\\?\UNC\server\share\{name}"),
         );
     }
 
     #[test]
     fn verbatim_prefix_threshold_uses_utf16_path_length() {
         let short = format!("C:/{}", "é".repeat(236));
-        assert_eq!(normalize_windows_verbatim_path(&short), short);
-        let boundary = format!("C:/{}", "é".repeat(237));
-        assert_eq!(
-            normalize_windows_verbatim_path(&boundary),
-            format!(r"\\?\C:\{}", "é".repeat(237))
-        );
+        verbatim(short.clone(), short);
+        let name = "é".repeat(237);
+        verbatim(format!("C:/{name}"), format!(r"\\?\C:\{name}"));
     }
 
     #[test]
@@ -196,11 +181,14 @@ mod tests {
 
     #[test]
     fn placeholder_attributes_are_recognised() {
-        for attrs in [0x0040_0000, 0x0004_0020, 0x1000] {
-            assert!(attrs_are_placeholder(attrs));
-        }
-        for attrs in [0x20, 0x410] {
-            assert!(!attrs_are_placeholder(attrs));
+        for (attrs, expected) in [
+            (0x40_0000, true),
+            (0x4_0020, true),
+            (0x1000, true),
+            (0x20, false),
+            (0x410, false),
+        ] {
+            assert_eq!(attrs_are_placeholder(attrs), expected);
         }
     }
 

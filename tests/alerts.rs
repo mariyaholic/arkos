@@ -17,8 +17,7 @@ fn opts(min_bytes: i64, min_percent: u32) -> AlertOptions {
 }
 
 fn write(path: &Path, bytes: usize) {
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, vec![b'x'; bytes]).unwrap();
+    support::write(path, vec![b'x'; bytes]);
 }
 
 fn rel(path: &str, root: &Path) -> String {
@@ -113,17 +112,11 @@ fn the_limit_counts_what_it_leaves_out() {
         write(&tree.join(format!("d{i}/f.bin")), (300 + i) * 1024);
     }
     let second = env.scan(&tree).snapshot_id;
-    let report = growth_alerts(
-        &env.conn,
-        first,
-        second,
-        AlertOptions {
-            min_bytes: 256 * KIB,
-            min_percent: 20,
-            limit: 2,
-        },
-    )
-    .unwrap();
+    let options = AlertOptions {
+        limit: 2,
+        ..opts(256 * KIB, 20)
+    };
+    let report = growth_alerts(&env.conn, first, second, options).unwrap();
     // No single folder holds half of the root's growth, so the root alerts too, and it is the
     // largest; then the largest of the three folders.
     let paths: Vec<String> = report.alerts.iter().map(|a| rel(&a.path, &tree)).collect();

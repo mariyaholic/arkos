@@ -9,7 +9,6 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
 use std::path::Path;
 
-/// Compiled feature matrix exposed in `arkos probe`.
 #[derive(Debug, Serialize)]
 pub struct CompiledFeatures {
     pub mft: bool,
@@ -17,7 +16,6 @@ pub struct CompiledFeatures {
     pub ipc: bool,
 }
 
-/// Budget ceilings declared by `docs/specs/arkos-m0.md` §2 & §6.
 #[derive(Debug, Serialize)]
 pub struct Budgets {
     pub mft_1m_ms: u64,
@@ -29,7 +27,7 @@ pub struct Budgets {
 }
 
 /// Measured slots (`null` until populated by a real benchmark run).
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 pub struct Measured {
     pub mft_1m_ms: Option<u64>,
     pub walk_files_per_s: Option<u64>,
@@ -42,7 +40,6 @@ pub struct Measured {
     pub method: &'static str,
 }
 
-/// Complete probe payload returned by `arkos probe`.
 #[derive(Debug, Serialize)]
 pub struct ProbeDoc {
     pub v: u32,
@@ -55,7 +52,6 @@ pub struct ProbeDoc {
     pub measured: Measured,
 }
 
-/// Build the probe document reflecting compile-time features accurately.
 pub fn build_probe_doc() -> ProbeDoc {
     let compiled = CompiledFeatures {
         mft: cfg!(all(windows, feature = "mft")),
@@ -87,15 +83,9 @@ pub fn build_probe_doc() -> ProbeDoc {
             binary_bytes: 8_000_000,
         },
         measured: Measured {
-            mft_1m_ms: None,
-            walk_files_per_s: None,
-            peak_bytes: None,
-            db_bytes_per_1m_snapshot: None,
-            diff_1m_ms: None,
-            binary_bytes: None,
             fixture: "gen_tree --files 1000000 --dirs 120000 --depth 12",
-            at: None,
             method: "scripts/measure.ps1",
+            ..Measured::default()
         },
     }
 }
@@ -125,7 +115,6 @@ pub fn status_probe_exit_with_locks(conn: &Connection, locks_dir: &Path) -> Resu
     })
 }
 
-/// One `running` snapshot as `arkos status` shows it.
 #[derive(Debug, Serialize)]
 pub struct RunningScan {
     pub id: i64,
@@ -134,7 +123,6 @@ pub struct RunningScan {
     pub health: String,
 }
 
-/// List live scans and describe the health of each heartbeat.
 pub fn running_scans(conn: &Connection, locks_dir: &Path) -> Result<Vec<RunningScan>> {
     let now = crate::fmt::unix_now();
     let mut scans = Vec::new();
@@ -171,7 +159,6 @@ fn probe_after_running(conn: &Connection, running: bool) -> Result<Exit> {
 #[cfg(test)]
 mod tests {
     use super::build_probe_doc;
-
     #[test]
     fn probe_reports_walk_only_when_built_without_windows_mft() {
         let doc = build_probe_doc();

@@ -311,7 +311,7 @@ fn update_state_reports_corruption_and_cleans_up_failed_writes() {
     ] {
         fs::write(&path, invalid).unwrap();
         assert!(matches!(UpdateState::load(&path), Err(Error::Input(_))));
-        assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
+        assert_eq!(support::read_text(&path), invalid);
     }
     fs::write(&path, r#"{"allow_prerelease":true,"unknown_field":42}"#).unwrap();
     assert_eq!(

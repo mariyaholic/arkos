@@ -2,10 +2,10 @@
 
 use crate::fmt::format_size;
 use crate::tree::html_escape;
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::fmt::Write;
 
-/// Width and height of the SVG `viewBox`.
 pub const VIEW_W: f64 = 1000.0;
 pub const VIEW_H: f64 = 600.0;
 /// Rectangles smaller than this in either direction are not emitted; their bytes stay in the parent.
@@ -29,7 +29,6 @@ pub struct DirRow {
     pub bytes: i64,
 }
 
-/// An axis-aligned rectangle in `viewBox` units.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rect {
     pub x: f64,
@@ -48,7 +47,6 @@ impl Rect {
     }
 }
 
-/// Result of laying out and drawing a map.
 pub struct Rendered {
     pub svg: String,
     /// Rectangles emitted, headers and file blocks included.
@@ -115,6 +113,7 @@ struct Ctx<'a> {
     max_depth: i32,
     svg: String,
     rects: usize,
+    top: Vec<(usize, usize)>,
 }
 
 impl Ctx<'_> {
@@ -135,13 +134,12 @@ impl Ctx<'_> {
         if files_here > 0 {
             items.push((files_here, Item::Files));
         }
-        items.sort_by(|a, b| {
-            b.0.cmp(&a.0).then_with(|| match (&a.1, &b.1) {
-                (Item::Dir(x), Item::Dir(y)) => self.rows[*x].path.cmp(&self.rows[*y].path),
-                (Item::Dir(_), Item::Files) => std::cmp::Ordering::Less,
-                (Item::Files, Item::Dir(_)) => std::cmp::Ordering::Greater,
-                _ => std::cmp::Ordering::Equal,
-            })
+        items.sort_by_key(|(bytes, item)| {
+            let path = match item {
+                Item::Dir(i) => Some(self.rows[*i].path.as_str()),
+                Item::Files => None,
+            };
+            (Reverse(*bytes), path.is_none(), path)
         });
         items
     }
@@ -197,7 +195,6 @@ impl Ctx<'_> {
         self.emit_rect(rect, class, &title);
     }
 
-    /// Draw directory `idx` in `r`, then its children inside it.
     fn place(&mut self, idx: usize, r: Rect, level: i32, color: usize) {
         let row = &self.rows[idx];
         let title = format!("{} · {}", row.path, format_size(row.bytes));
@@ -211,23 +208,42 @@ impl Ctx<'_> {
         if level >= self.max_depth {
             return;
         }
-        let items = self.items(idx);
-        if items.is_empty() {
-            return;
-        }
         let top = if labelled { HEADER_H } else { PAD };
         let inner = Rect::new(r.x + PAD, r.y + top, r.w - 2.0 * PAD, r.h - top - PAD);
+        self.place_children(idx, inner, level + 1, Some(color), self.items(idx));
+    }
+
+    fn place_children(
+        &mut self,
+        parent: usize,
+        inner: Rect,
+        level: i32,
+        color: Option<usize>,
+        items: Vec<(i64, Item)>,
+    ) {
         let rects = Self::tile(&items, inner);
-        for ((bytes, item), cr) in items.into_iter().zip(rects) {
-            if cr.w < MIN_SIDE || cr.h < MIN_SIDE {
-                continue;
-            }
+        let mut rank = 0;
+        for ((bytes, item), rect) in items.into_iter().zip(rects) {
+            let visible = rect.w >= MIN_SIDE && rect.h >= MIN_SIDE;
             match item {
-                Item::Dir(k) => self.place(k, cr, level + 1, color),
-                Item::Files => {
-                    let class = format!("c{color} f l{}", (level + 1).min(5));
-                    self.emit_files(idx, cr, bytes, &class);
+                Item::Dir(index) => {
+                    let tile_color = color.unwrap_or(rank % COLOR_CLASSES);
+                    rank += 1;
+                    if visible {
+                        if color.is_none() {
+                            self.top.push((index, tile_color));
+                        }
+                        self.place(index, rect, level, tile_color);
+                    }
                 }
+                Item::Files if visible => {
+                    let class = color.map_or_else(
+                        || "cf f l1".to_owned(),
+                        |c| format!("c{c} f l{}", level.min(5)),
+                    );
+                    self.emit_files(parent, rect, bytes, &class);
+                }
+                Item::Files => {}
             }
         }
     }
@@ -251,37 +267,17 @@ pub fn render(rows: &[DirRow], max_depth: i32) -> Option<Rendered> {
         max_depth,
         svg: String::with_capacity(64 * 1024),
         rects: 0,
+        top: Vec::new(),
     };
     let items = ctx.items(root);
     if items.is_empty() {
         return None;
     }
-    let view = Rect::new(0.0, 0.0, VIEW_W, VIEW_H);
-    let rects = Ctx::tile(&items, view);
-    let mut top = Vec::new();
-    let mut next_color = 0usize;
-    for ((bytes, item), r) in items.into_iter().zip(rects) {
-        // Colours go by rank among folders, so the legend and the map agree even when a folder
-        // is too small to draw.
-        match item {
-            Item::Dir(k) => {
-                let color = next_color % COLOR_CLASSES;
-                next_color += 1;
-                if r.w >= MIN_SIDE && r.h >= MIN_SIDE {
-                    top.push((k, color));
-                    ctx.place(k, r, 1, color);
-                }
-            }
-            Item::Files if r.w >= MIN_SIDE && r.h >= MIN_SIDE => {
-                ctx.emit_files(root, r, bytes, "cf f l1");
-            }
-            Item::Files => {}
-        }
-    }
+    ctx.place_children(root, Rect::new(0.0, 0.0, VIEW_W, VIEW_H), 1, None, items);
     Some(Rendered {
         svg: ctx.svg,
         rects: ctx.rects,
-        top,
+        top: ctx.top,
     })
 }
 

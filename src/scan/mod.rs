@@ -16,6 +16,7 @@ use crate::progress::Reporter;
 use crate::rollup::rollup_snapshot;
 use crate::scan::paths::normalize_display_path;
 use crate::scan::walk::{ScanFilter, WalkStats};
+use crate::top::collect_rows;
 use crate::volumes::{is_elevated, is_ntfs, resolve_target};
 use clap::ValueEnum;
 use rusqlite::{params, Connection};
@@ -23,7 +24,6 @@ use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-/// Requested scanner mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum ScanMode {
     Auto,
@@ -53,7 +53,6 @@ pub struct ScanOutcome {
     pub note: Option<String>,
 }
 
-/// Outcome returned after completing a snapshot scan.
 #[derive(Debug, Serialize)]
 pub struct ScanReport {
     pub snapshot_id: i64,
@@ -73,7 +72,6 @@ pub struct ScanReport {
     pub size_basis: &'static str,
 }
 
-/// Execute a full snapshot scan against `volume` (and optional `subpath`), returning `ScanReport`.
 #[allow(clippy::too_many_arguments)]
 pub fn run_scan(
     conn: &mut Connection,
@@ -100,7 +98,6 @@ pub fn run_scan(
     )
 }
 
-/// Same as [`run_scan`], reporting progress through `progress`.
 #[allow(clippy::too_many_arguments)]
 pub fn run_scan_with_progress(
     conn: &mut Connection,
@@ -148,16 +145,12 @@ pub(crate) fn scan_with_finish(
     progress.set_heartbeat(lock.heartbeat());
 
     // The volume lock lets us reclaim rows from scans that died after the sweep at open.
-    let dead = {
-        let mut stmt = conn
-            .prepare("SELECT id FROM arkos_snapshots WHERE volume = ?1 AND state = 'running'")
-            .map_err(map_db_err)?;
-        let rows = stmt
-            .query_map([&target.volume], |r| r.get(0))
-            .map_err(map_db_err)?;
-        rows.collect::<rusqlite::Result<Vec<i64>>>()
-            .map_err(map_db_err)?
-    };
+    let dead: Vec<i64> = collect_rows(
+        conn,
+        "SELECT id FROM arkos_snapshots WHERE volume = ?1 AND state = 'running'",
+        [&target.volume],
+        |r| r.get(0),
+    )?;
     for id in dead {
         conn.execute(
             "UPDATE arkos_snapshots SET state = 'abandoned', finished_at = ?1
@@ -211,17 +204,16 @@ pub(crate) fn scan_with_finish(
 
     let scan_t0 = Instant::now();
     begin_bulk_write(conn)?;
-    let scan_res = match resolved_mode {
-        "mft" => {
-            mft::mft_into_snapshot_ready(conn, snapshot_id, &target.root, filter, progress, true)
-        }
-        _ => walk::walk_into_snapshot(conn, snapshot_id, &target.root, filter, progress).map(
-            |stats| ScanOutcome {
+    let scan_res = if resolved_mode == "mft" {
+        mft::mft_into_snapshot_ready(conn, snapshot_id, &target.root, filter, progress, true)
+    } else {
+        walk::walk_into_snapshot(conn, snapshot_id, &target.root, filter, progress).map(|stats| {
+            ScanOutcome {
                 stats,
                 mode: "walk",
                 note: None,
-            },
-        ),
+            }
+        })
     };
     end_bulk_write(conn);
     progress.finish();
@@ -244,27 +236,34 @@ pub(crate) fn scan_with_finish(
         mode: ran_mode,
         note,
     } = scan_res.map_err(|err| fail(conn, err))?;
-
+    let WalkStats {
+        dirs,
+        files,
+        bytes,
+        denied,
+        skipped,
+        placeholders,
+        non_unicode,
+        non_unicode_total,
+    } = stats;
     if let Some(note) = &note {
         logger.event("scan_note", &format!("snapshot={snapshot_id} {note}"));
     }
-    if stats.non_unicode_total > 0 {
+    if non_unicode_total > 0 {
         logger.event(
             "skipped_non_unicode",
             &format!(
-                "snapshot={snapshot_id} names={} total={}",
-                stats.non_unicode.join(" | "),
-                stats.non_unicode_total
+                "snapshot={snapshot_id} names={} total={non_unicode_total}",
+                non_unicode.join(" | ")
             ),
         );
     }
 
-    if stats.placeholders > 0 {
+    if placeholders > 0 {
         logger.event(
             "cloud_placeholders",
             &format!(
-                "snapshot={snapshot_id} placeholders={} counted with logical size",
-                stats.placeholders
+                "snapshot={snapshot_id} placeholders={placeholders} counted with logical size"
             ),
         );
     }
@@ -282,11 +281,11 @@ pub(crate) fn scan_with_finish(
          WHERE id = ?9 AND state = 'running'",
             params![
                 unix_now(),
-                stats.files as i64,
-                stats.dirs as i64,
-                stats.bytes as i64,
-                stats.denied as i64,
-                stats.skipped as i64,
+                files as i64,
+                dirs as i64,
+                bytes as i64,
+                denied as i64,
+                skipped as i64,
                 scan_ms as i64,
                 ran_mode,
                 snapshot_id,
@@ -300,14 +299,13 @@ pub(crate) fn scan_with_finish(
         log_failure(&err);
         return Err(err);
     }
-    let warning =
-        (stats.denied > 0).then(|| format!("{} directories were not readable", stats.denied));
+    let warning = (denied > 0).then(|| format!("{denied} directories were not readable"));
 
     logger.event(
         "scan_complete",
         &format!(
-            "snapshot={snapshot_id} volume={} mode={ran_mode} files={} dirs={} bytes={} denied={} placeholders={} scan_ms={scan_ms} rollup_ms={rollup_ms}",
-            target.volume, stats.files, stats.dirs, stats.bytes, stats.denied, stats.placeholders
+            "snapshot={snapshot_id} volume={} mode={ran_mode} files={files} dirs={dirs} bytes={bytes} denied={denied} placeholders={placeholders} scan_ms={scan_ms} rollup_ms={rollup_ms}",
+            target.volume
         ),
     );
 
@@ -316,12 +314,12 @@ pub(crate) fn scan_with_finish(
         volume: target.volume,
         root: root_str,
         mode: ran_mode.to_owned(),
-        dirs: stats.dirs,
-        files: stats.files,
-        bytes: stats.bytes,
-        denied: stats.denied,
-        skipped: stats.skipped,
-        placeholders: stats.placeholders,
+        dirs,
+        files,
+        bytes,
+        denied,
+        skipped,
+        placeholders,
         scan_ms,
         rollup_ms,
         warning,
@@ -354,14 +352,12 @@ fn fail_snapshot(conn: &mut Connection, snapshot_id: i64, scan_ms: u64) {
     let now = unix_now();
     let cleanup = (|| -> rusqlite::Result<()> {
         let tx = conn.transaction()?;
-        tx.execute(
-            "DELETE FROM arkos_files WHERE snapshot_id = ?1",
-            [snapshot_id],
-        )?;
-        tx.execute(
-            "DELETE FROM arkos_dirs WHERE snapshot_id = ?1",
-            [snapshot_id],
-        )?;
+        for table in ["arkos_files", "arkos_dirs"] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE snapshot_id = ?1"),
+                [snapshot_id],
+            )?;
+        }
         tx.execute(
             "UPDATE arkos_snapshots SET state = 'failed', finished_at = ?1, scan_ms = ?2
              WHERE id = ?3",

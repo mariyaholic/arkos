@@ -17,9 +17,9 @@ use crate::top::require_complete_snapshot;
 use crate::treemap::{self, DirRow};
 use crate::update::{available_update, SemVer, UpdateState};
 use eframe::egui::{
-    self, vec2, Align2, Color32, CursorIcon, FontId, Frame, Key, PointerButton, Rect,
-    ResizeDirection, Sense, Stroke, StrokeKind, TextStyle, TextWrapMode, Ui, ViewportCommand,
-    WidgetText,
+    self, vec2, Align2, Button, Color32, ComboBox, Context, CursorIcon, FontId, Frame, Key, Label,
+    PointerButton, Rect, ResizeDirection, RichText, ScrollArea, Sense, Stroke, StrokeKind,
+    TextStyle, TextWrapMode, Ui, ViewportCommand, WidgetText,
 };
 use eframe::icon_data::IconDataExt;
 use navbar::{NavbarLayout, NavbarState, Tab};
@@ -94,12 +94,13 @@ pub fn run(paths: Paths, config: Config, options: Options) -> Result<()> {
         source: io::Error::other(error.to_string()),
     })?;
 
-    capture_result.map_or(Ok(()), |result| {
-        result.take().unwrap_or_else(|| {
-            Err(Error::Input(
-                "the panel closed before the screenshot was captured".into(),
-            ))
-        })
+    let Some(result) = capture_result else {
+        return Ok(());
+    };
+    result.take().unwrap_or_else(|| {
+        Err(Error::Input(
+            "the panel closed before the screenshot was captured".into(),
+        ))
     })
 }
 
@@ -127,7 +128,7 @@ pub struct Panel {
 }
 
 impl eframe::App for Panel {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.show(ctx);
     }
 
@@ -147,14 +148,16 @@ impl Panel {
     pub fn new(paths: Paths, config: Config, options: Options) -> Result<Self> {
         let theme = options.theme.unwrap_or(config.panel_theme);
         let preset = options.preset.unwrap_or(config.window_preset);
-        let mut snapshots = read_snapshots(&paths, &config);
-        if let Some(id) = options.snapshot {
-            let rows = snapshots?;
-            if !rows.iter().any(|row| row.id == id) {
-                return Err(missing_snapshot(id));
+        let snapshots = match options.snapshot {
+            None => read_snapshots(&paths, &config),
+            Some(id) => {
+                let rows = read_snapshots(&paths, &config)?;
+                if !rows.iter().any(|row| row.id == id) {
+                    return Err(missing_snapshot(id));
+                }
+                Ok(rows)
             }
-            snapshots = Ok(rows);
-        }
+        };
         let selected = options.snapshot.or_else(|| latest(&snapshots));
         let capture = options.screenshot.map(Capture::new).transpose()?;
         let update_state = UpdateState::load(UpdateState::path(&paths.home));
@@ -179,7 +182,7 @@ impl Panel {
     }
 
     /// Draw the panel and return the bounds of its content area.
-    pub fn show(&mut self, ctx: &egui::Context) -> Rect {
+    pub fn show(&mut self, ctx: &Context) -> Rect {
         let logo = self.logo.get_or_insert_with(|| {
             theme::apply(ctx, self.theme);
             icon::logo_texture(ctx)
@@ -228,7 +231,7 @@ impl Panel {
                 let height = ui.spacing().interact_size.y;
                 let label = ui.add_sized(
                     [text_width(ui, "Snapshot", TextStyle::Body), height],
-                    egui::Label::new("Snapshot"),
+                    Label::new("Snapshot"),
                 );
                 if let Ok(rows) = &self.snapshots {
                     let text = rows
@@ -243,27 +246,19 @@ impl Panel {
                         - spacing.button_padding.x * 2.0
                         - spacing.icon_width
                         - spacing.icon_spacing;
-                    let text = WidgetText::from(text).into_galley(
-                        ui,
-                        Some(TextWrapMode::Truncate),
-                        text_width.max(0.0),
-                        TextStyle::Button,
-                    );
-                    let combo = egui::ComboBox::from_id_salt("snapshot")
-                        .width(width)
-                        .selected_text(text)
-                        .truncate()
-                        .show_ui(ui, |ui| {
-                            ui.set_max_width(width);
-                            for row in rows {
-                                let entry = egui::Button::new(row.label())
-                                    .selected(selected == Some(row.id))
-                                    .truncate();
-                                if ui.add(entry).on_hover_text(&row.root).clicked() {
-                                    selected = Some(row.id);
-                                }
+                    let wrap = Some(TextWrapMode::Truncate);
+                    let text = WidgetText::from(text);
+                    let text = text.into_galley(ui, wrap, text_width.max(0.0), TextStyle::Button);
+                    let combo = ComboBox::from_id_salt("snapshot").width(width);
+                    let combo = combo.selected_text(text).truncate().show_ui(ui, |ui| {
+                        ui.set_max_width(width);
+                        for row in rows {
+                            let entry = Button::new(row.label()).selected(selected == Some(row.id));
+                            if ui.add(entry.truncate()).on_hover_text(&row.root).clicked() {
+                                selected = Some(row.id);
                             }
-                        });
+                        }
+                    });
                     combo.response.labelled_by(label.id);
                 }
                 ui.button("Refresh").clicked()
@@ -309,16 +304,15 @@ impl Panel {
         if self.capture.is_none() && previous != self.map_color {
             cache.color_change = Some((previous, time));
         }
-        let (previous, blend) = match cache.color_change {
-            Some((previous, started)) if time - started < COLOR_TRANSITION => {
+        let (mut previous, mut blend) = (self.map_color, 1.0);
+        if let Some((from, started)) = cache.color_change {
+            let progress = (time - started) / COLOR_TRANSITION;
+            if time - started < COLOR_TRANSITION {
                 ui.ctx().request_repaint();
-                (
-                    previous,
-                    egui::emath::easing::cubic_in_out(((time - started) / COLOR_TRANSITION) as f32),
-                )
+                previous = from;
+                blend = egui::emath::easing::cubic_in_out(progress as f32);
             }
-            _ => (self.map_color, 1.0),
-        };
+        }
         let map = match cache.map.get_or_insert_with(|| {
             with_snapshot(&self.paths, &self.config, id, |conn| load_map(conn, id))
         }) {
@@ -373,21 +367,15 @@ impl Panel {
                     - 2.0 * margin.sum().x;
                 let extension_width = (edit_width * 0.22).clamp(24.0, 82.0);
                 let query_width = (edit_width - extension_width).clamp(24.0, 360.0);
-                let mut lost_focus = false;
-                for (label, text, hint, width) in [
-                    ("Query", &mut self.query, "Name, path, or glob", query_width),
-                    ("Extension", &mut self.extension, "All", extension_width),
-                ] {
+                let mut edit = |label, text, hint, width| {
                     ui.label(label);
-                    lost_focus |= ui
-                        .add(
-                            egui::TextEdit::singleline(text)
-                                .hint_text(hint)
-                                .margin(margin)
-                                .desired_width(width),
-                        )
-                        .lost_focus();
-                }
+                    let input = egui::TextEdit::singleline(text)
+                        .hint_text(hint)
+                        .margin(margin);
+                    ui.add(input.desired_width(width)).lost_focus()
+                };
+                let lost_focus = edit("Query", &mut self.query, "Name, path, or glob", query_width)
+                    | edit("Extension", &mut self.extension, "All", extension_width);
                 ui.button("Search").clicked()
                     || (lost_focus && ui.input(|input| input.key_pressed(Key::Enter)))
             })
@@ -418,14 +406,14 @@ impl Panel {
                         format!("Showing the {SEARCH_LIMIT} largest matches."),
                     );
                 }
-                egui::ScrollArea::vertical().show(ui, |ui| {
+                ScrollArea::vertical().show(ui, |ui| {
                     let width = 92.0;
                     let path_width = remaining_width(ui, width, width);
                     grid(ui, "search-results", |ui| {
                         for (width, label) in
                             [(width, "Size"), (width, "Extension"), (path_width, "Path")]
                         {
-                            cell(ui, width, egui::RichText::new(label).strong());
+                            cell(ui, width, RichText::new(label).strong());
                         }
                         ui.end_row();
                         for hit in hits {
@@ -463,7 +451,7 @@ impl Panel {
             Ok(pair) => pair,
             Err(error) => return show_error(ui, colors, error),
         };
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        ScrollArea::vertical().show(ui, |ui| {
             if let Some(growth) = growth {
                 ui.heading(format!("Growth since #{}", growth.snapshot_a));
                 ui.colored_label(
@@ -481,12 +469,11 @@ impl Panel {
                 let path_width = remaining_width(ui, delta_width, percent_width);
                 grid(ui, "growth-alerts", |ui| {
                     for alert in &growth.alerts {
-                        let delta = egui::RichText::new(format_delta(alert.delta_bytes)).color(colors.gold);
+                        let delta = RichText::new(format_delta(alert.delta_bytes)).color(colors.gold);
                         let percent = alert.percent.map_or_else(|| "new".into(), |p| format!("+{p:.0}%"));
                         cell(ui, delta_width, delta);
                         cell(ui, percent_width, percent);
-                        ui.add_sized([path_width, 0.0], egui::Label::new(&alert.path).truncate())
-                            .on_hover_text(&alert.path);
+                        cell(ui, path_width, &alert.path).on_hover_text(&alert.path);
                         ui.end_row();
                     }
                 });
@@ -508,8 +495,8 @@ impl Panel {
             for ext in &stats.extensions {
                 ui.horizontal(|ui| {
                     let share = format!("{:.1}% · {}", ext.share_pct, format_size(ext.bytes));
-                    ui.add_sized([92.0, 18.0], egui::Label::new(&ext.ext).truncate())
-                        .on_hover_text(&ext.ext);
+                    let label = Label::new(&ext.ext).truncate();
+                    ui.add_sized([92.0, 18.0], label).on_hover_text(&ext.ext);
                     let width = width_before(ui, text_width(ui, &share, TextStyle::Body), 360.0);
                     share_bar(ui, colors, width, (ext.share_pct / 100.0) as f32);
                     ui.label(share);
@@ -614,7 +601,7 @@ fn remaining_width(ui: &Ui, first: f32, second: f32) -> f32 {
 }
 
 fn cell(ui: &mut Ui, width: f32, text: impl Into<WidgetText>) -> egui::Response {
-    ui.add_sized([width, 0.0], egui::Label::new(text).truncate())
+    ui.add_sized([width, 0.0], Label::new(text).truncate())
 }
 
 fn grid(ui: &mut Ui, id: &str, draw: impl FnOnce(&mut Ui)) {
@@ -627,13 +614,8 @@ fn grid(ui: &mut Ui, id: &str, draw: impl FnOnce(&mut Ui)) {
 fn share_bar(ui: &mut Ui, colors: &Palette, width: f32, share: f32) {
     let (track, _) = ui.allocate_exact_size(vec2(width, 18.0), Sense::hover());
     let painter = ui.painter();
-    painter.rect(
-        track,
-        2,
-        colors.bg_input,
-        Stroke::new(1.0_f32, colors.line_subtle),
-        StrokeKind::Inside,
-    );
+    let stroke = Stroke::new(1.0_f32, colors.line_subtle);
+    painter.rect(track, 2, colors.bg_input, stroke, StrokeKind::Inside);
     let inner = track.shrink(1.0);
     let fill_w = inner.width() * share.clamp(0.0, 1.0);
     if fill_w >= 1.0 {
@@ -662,7 +644,7 @@ fn choose<T: Copy + Eq>(
 fn map_color_picker(ui: &mut Ui, colors: &Palette, color: &mut MapColor) {
     ui.horizontal_wrapped(|ui| {
         ui.label("Colour");
-        egui::ComboBox::from_id_salt("map-color")
+        ComboBox::from_id_salt("map-color")
             .selected_text(color.label())
             .show_ui(ui, |ui| {
                 for choice in [MapColor::Depth, MapColor::Age]
@@ -754,11 +736,8 @@ struct Snapshot {
 
 impl Snapshot {
     fn label(&self) -> String {
-        format!(
-            "#{} · {}",
-            self.id,
-            self.label.as_deref().unwrap_or(&self.root)
-        )
+        let name = self.label.as_deref().unwrap_or(&self.root);
+        format!("#{} · {name}", self.id)
     }
 }
 
@@ -790,23 +769,19 @@ fn read_snapshots(paths: &Paths, config: &Config) -> Result<Vec<Snapshot>> {
     let Some(conn) = open_read(&paths.db, config.busy_timeout_ms)? else {
         return Ok(Vec::new());
     };
+    let sql = "SELECT id, root, label, bytes, files, dirs FROM arkos_snapshots
+               WHERE state = 'complete' ORDER BY started_at DESC, id DESC";
     read_tx(&conn, || {
-        rows(
-            &conn,
-            "SELECT id, root, label, bytes, files, dirs FROM arkos_snapshots
-         WHERE state = 'complete' ORDER BY started_at DESC, id DESC",
-            [],
-            |row| {
-                Ok(Snapshot {
-                    id: row.get(0)?,
-                    root: row.get(1)?,
-                    label: row.get(2)?,
-                    bytes: row.get(3)?,
-                    files: row.get(4)?,
-                    dirs: row.get(5)?,
-                })
-            },
-        )
+        rows(&conn, sql, [], |row| {
+            Ok(Snapshot {
+                id: row.get(0)?,
+                root: row.get(1)?,
+                label: row.get(2)?,
+                bytes: row.get(3)?,
+                files: row.get(4)?,
+                dirs: row.get(5)?,
+            })
+        })
     })
 }
 
@@ -819,21 +794,17 @@ struct MapData {
 
 fn load_map(conn: &Connection, id: i64) -> Result<Option<MapData>> {
     require_complete_snapshot(conn, id)?;
-    let mut rows = rows(
-        conn,
-        MAP_QUERY,
-        params![id, MAP_DEPTH, MAP_DIR_LIMIT + 1],
-        |row| {
-            Ok(DirRow {
-                id: row.get(0)?,
-                parent_id: row.get(1)?,
-                path: row.get(2)?,
-                name: row.get(3)?,
-                depth: row.get(4)?,
-                bytes: row.get(5)?,
-            })
-        },
-    )?;
+    let params = params![id, MAP_DEPTH, MAP_DIR_LIMIT + 1];
+    let mut rows = rows(conn, MAP_QUERY, params, |row| {
+        Ok(DirRow {
+            id: row.get(0)?,
+            parent_id: row.get(1)?,
+            path: row.get(2)?,
+            name: row.get(3)?,
+            depth: row.get(4)?,
+            bytes: row.get(5)?,
+        })
+    })?;
     let truncated = rows.len() > MAP_DIR_LIMIT;
     rows.truncate(MAP_DIR_LIMIT);
     let Some(root) = rows.iter().position(|row| row.depth == 0) else {
@@ -955,7 +926,7 @@ impl MapData {
                     ui.label("/");
                     &dir.name
                 };
-                let button = egui::Button::new(name).small().truncate();
+                let button = Button::new(name).small().truncate();
                 if ui.add(button).on_hover_text(&dir.path).clicked() {
                     next = crumb;
                 }
@@ -975,11 +946,16 @@ impl MapData {
         zoom: &mut Option<i64>,
     ) {
         let colors = style.colors;
-        if area.width() < 4.0 || area.height() < 4.0 {
+        let fits = |rect: Rect| rect.width() >= 4.0 && rect.height() >= 4.0;
+        if !fits(area) {
             return;
         }
         let dir = &self.rows[index];
-        let children = self.children.get(&dir.id).map_or(&[][..], Vec::as_slice);
+        let children = self
+            .children
+            .get(&dir.id)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         let inner = if index == root {
             area
         } else {
@@ -988,10 +964,8 @@ impl MapData {
             } else {
                 colors.bg_panel_2
             };
-            let (fill, note) = style.fill(
-                base,
-                style.heat.and_then(|heat| heat.cumulative.get(&dir.id)),
-            );
+            let heat = style.heat.and_then(|heat| heat.cumulative.get(&dir.id));
+            let (fill, note) = style.fill(base, heat);
             let border = if dir.depth == 1 {
                 colors.gold_dim
             } else {
@@ -1003,16 +977,15 @@ impl MapData {
                 .interact(area, ui.id().with(dir.id), Sense::click())
                 .on_hover_text(tooltip)
                 .on_hover_cursor(CursorIcon::PointingHand);
-            tile.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &dir.name)
-            });
+            let button = egui::WidgetType::Button;
+            tile.widget_info(|| egui::WidgetInfo::labeled(button, true, &dir.name));
             if tile.clicked() {
                 *zoom = Some(dir.id);
                 ui.ctx().request_repaint();
             }
             Rect::from_min_max(area.min + vec2(2.0, 20.0), area.max - vec2(2.0, 2.0))
         };
-        if (children.is_empty() && index != root) || inner.width() < 4.0 || inner.height() < 4.0 {
+        if (children.is_empty() && index != root) || !fits(inner) {
             return;
         }
 
@@ -1031,41 +1004,30 @@ impl MapData {
             .iter()
             .map(|(bytes, _)| *bytes as f64 * scale)
             .collect();
-        let rectangles = treemap::squarify(
-            &areas,
-            treemap::Rect {
-                x: 0.0,
-                y: 0.0,
-                w,
-                h,
-            },
-        );
-        for ((bytes, child), tile) in tiles.into_iter().zip(rectangles) {
-            let rect = Rect::from_min_size(
-                inner.min + vec2(tile.x as f32, tile.y as f32),
-                vec2(tile.w as f32, tile.h as f32),
-            )
-            .intersect(inner)
-            .shrink(1.0);
+        let bounds = treemap::Rect {
+            x: 0.0,
+            y: 0.0,
+            w,
+            h,
+        };
+        for ((bytes, child), tile) in tiles.into_iter().zip(treemap::squarify(&areas, bounds)) {
+            let min = inner.min + vec2(tile.x as f32, tile.y as f32);
+            let size = vec2(tile.w as f32, tile.h as f32);
+            let rect = Rect::from_min_size(min, size).intersect(inner).shrink(1.0);
             if let Some(child) = child {
                 self.paint(ui, style, rect, child, root, zoom);
-            } else if rect.width() >= 4.0 && rect.height() >= 4.0 {
+            } else if fits(rect) {
                 let label = if self.truncated {
                     "Other files and folders"
                 } else {
                     "Files here"
                 };
-                let (fill, note) = style.fill(
-                    colors.bg_input,
-                    style.heat.and_then(|heat| heat.own.get(&dir.id)),
-                );
+                let heat = style.heat.and_then(|heat| heat.own.get(&dir.id));
+                let (fill, note) = style.fill(colors.bg_input, heat);
                 paint_tile(ui, colors, rect, fill, colors.gold_dim, label);
+                let tooltip = format!("{} · {label} · {}{note}", dir.path, format_size(bytes));
                 ui.interact(rect, ui.id().with((dir.id, "files")), Sense::hover())
-                    .on_hover_text(format!(
-                        "{} · {label} · {}{note}",
-                        dir.path,
-                        format_size(bytes)
-                    ));
+                    .on_hover_text(tooltip);
             }
         }
     }
@@ -1079,16 +1041,11 @@ fn paint_tile(
     border: egui::Color32,
     label: &str,
 ) {
-    let painter = ui.painter().with_clip_rect(rect.shrink(1.0));
-    ui.painter().rect(
-        rect,
-        0,
-        fill,
-        Stroke::new(1.0_f32, border),
-        StrokeKind::Inside,
-    );
+    let painter = ui.painter();
+    let stroke = Stroke::new(1.0_f32, border);
+    painter.rect(rect, 0, fill, stroke, StrokeKind::Inside);
     if rect.width() >= 32.0 && rect.height() >= 19.0 {
-        painter.text(
+        painter.with_clip_rect(rect.shrink(1.0)).text(
             rect.min + vec2(5.0, 3.0),
             Align2::LEFT_TOP,
             label,
@@ -1098,7 +1055,7 @@ fn paint_tile(
     }
 }
 
-fn resize_edges(ctx: &egui::Context, navbar: &NavbarLayout, state: &NavbarState) {
+fn resize_edges(ctx: &Context, navbar: &NavbarLayout, state: &NavbarState) {
     if !state.can_move_or_resize()
         || ctx.is_using_pointer()
         || ctx.dragged_id().is_some()
@@ -1106,27 +1063,22 @@ fn resize_edges(ctx: &egui::Context, navbar: &NavbarLayout, state: &NavbarState)
     {
         return;
     }
-    let (pointer, pressed) = ctx.input(|input| {
-        (
-            input.pointer.latest_pos(),
-            input.pointer.button_pressed(PointerButton::Primary),
-        )
-    });
-    let Some(pos) = pointer else { return };
-    let screen = ctx.viewport_rect();
-    if !screen.contains(pos)
-        || navbar
-            .tab_rects
-            .iter()
-            .chain(&navbar.control_rects)
-            .any(|r| r.contains(pos))
+    let edge = ctx.viewport_rect();
+    let inner = edge.shrink(navbar::RESIZE_MARGIN);
+    let pos = ctx
+        .pointer_latest_pos()
+        .filter(|&pos| edge.contains(pos) && !inner.contains(pos));
+    let Some(pos) = pos else { return };
+    if navbar
+        .tab_rects
+        .iter()
+        .chain(&navbar.control_rects)
+        .any(|r| r.contains(pos))
     {
         return;
     }
-    let left = pos.x < screen.left() + navbar::RESIZE_MARGIN;
-    let right = pos.x > screen.right() - navbar::RESIZE_MARGIN;
-    let top = pos.y < screen.top() + navbar::RESIZE_MARGIN;
-    let bottom = pos.y > screen.bottom() - navbar::RESIZE_MARGIN;
+    let (left, right) = (pos.x < inner.left(), pos.x > inner.right());
+    let (top, bottom) = (pos.y < inner.top(), pos.y > inner.bottom());
     use CursorIcon::{ResizeHorizontal, ResizeNeSw, ResizeNwSe, ResizeVertical};
     use ResizeDirection::*;
     let (direction, cursor) = match (top, bottom, left, right) {
@@ -1141,7 +1093,7 @@ fn resize_edges(ctx: &egui::Context, navbar: &NavbarLayout, state: &NavbarState)
         _ => return,
     };
     ctx.set_cursor_icon(cursor);
-    if pressed {
+    if ctx.input(|input| input.pointer.button_pressed(PointerButton::Primary)) {
         ctx.send_viewport_cmd(ViewportCommand::BeginResize(direction));
     }
 }
@@ -1177,7 +1129,7 @@ impl Capture {
         })
     }
 
-    fn update(&mut self, ctx: &egui::Context) {
+    fn update(&mut self, ctx: &Context) {
         if ctx.output(|output| output.num_completed_passes != 0) || self.result.borrow().is_some() {
             return;
         }
@@ -1185,22 +1137,24 @@ impl Capture {
             let image = ctx.input(|input| {
                 input.events.iter().find_map(|event| match event {
                     egui::Event::Screenshot {
-                        viewport_id, image, ..
-                    } if *viewport_id == egui::ViewportId::ROOT => Some(image.clone()),
+                        viewport_id: egui::ViewportId::ROOT,
+                        image,
+                        ..
+                    } => Some(image.clone()),
                     _ => None,
                 })
             });
-            let result = image
-                .map(|image| save_screenshot(&self.path, &image))
-                .or_else(|| {
-                    (requested_at.elapsed() >= SCREENSHOT_TIMEOUT).then(|| {
-                        let error = io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "the renderer did not return a screenshot",
-                        );
-                        Err(screenshot_io("capture panel screenshot", error))
-                    })
-                });
+            let result = match image {
+                Some(image) => Some(save_screenshot(&self.path, &image)),
+                None if requested_at.elapsed() >= SCREENSHOT_TIMEOUT => {
+                    let source = io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "the renderer did not return a screenshot",
+                    );
+                    Some(Err(screenshot_io("capture panel screenshot", source)))
+                }
+                None => None,
+            };
             if let Some(result) = result {
                 self.result.replace(Some(result));
                 ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -1241,22 +1195,21 @@ fn save_screenshot(path: &Path, image: &egui::ColorImage) -> Result<()> {
         let mut temporary = tempfile::Builder::new()
             .prefix(".arkos-screenshot-")
             .tempfile_in(parent_dir(path))?;
-        let [width, height] = image.size;
-        let width = u32::try_from(width).map_err(io::Error::other)?;
-        let height = u32::try_from(height).map_err(io::Error::other)?;
+        let [width, height] = image
+            .size
+            .map(|side| u32::try_from(side).map_err(io::Error::other));
         let rgba = image
             .pixels
             .iter()
             .flat_map(|pixel| pixel.to_array())
             .collect();
         let icon = egui::IconData {
-            width,
-            height,
+            width: width?,
+            height: height?,
             rgba,
         };
         let png = icon.to_png_bytes().map_err(io::Error::other)?;
         temporary.write_all(&png)?;
-        temporary.flush()?;
         temporary.as_file().sync_all()?;
         temporary.persist_noclobber(path)?;
         Ok(())
@@ -1274,16 +1227,18 @@ fn save_screenshot(path: &Path, image: &egui::ColorImage) -> Result<()> {
 mod tests {
     use super::*;
 
+    type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
+
     #[test]
-    fn capture_repaints_and_closes_on_timeout(
-    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn capture_repaints_and_closes_on_timeout() -> TestResult {
         let dir = tempfile::tempdir()?;
         let mut capture = Capture::new(dir.path().join("panel.png"))?;
-        let ctx = egui::Context::default();
+        let ctx = Context::default();
         let mut frame = || ctx.run(egui::RawInput::default(), |ctx| capture.update(ctx));
         let root = egui::ViewportId::ROOT;
-        assert!(frame().viewport_output[&root].commands.is_empty());
-        assert!(frame().viewport_output[&root].commands.is_empty());
+        for _ in 0..2 {
+            assert!(frame().viewport_output[&root].commands.is_empty());
+        }
         assert!(matches!(
             frame().viewport_output[&root].commands.as_slice(),
             [ViewportCommand::Screenshot(_)]
@@ -1307,8 +1262,7 @@ mod tests {
     }
 
     #[test]
-    fn screenshot_writes_a_png_and_preserves_a_concurrent_output(
-    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn screenshot_writes_a_png_and_preserves_a_concurrent_output() -> TestResult {
         let dir = tempfile::tempdir()?;
         let output = dir.path().join("panel.png");
         let capture = Capture::new(output.clone())?;

@@ -39,13 +39,8 @@ pub fn volume_root_letter(root: &Path) -> Option<char> {
     let s = normalize_display_path(root);
     let mut chars = s.chars();
     let letter = chars.next().filter(char::is_ascii_alphabetic)?;
-    if chars.next() != Some(':') {
-        return None;
-    }
-    match chars.as_str() {
-        "" | "\\" | "/" => Some(letter.to_ascii_uppercase()),
-        _ => None,
-    }
+    (chars.next() == Some(':') && matches!(chars.as_str(), "" | "\\" | "/"))
+        .then(|| letter.to_ascii_uppercase())
 }
 
 /// Read USN records on an elevated NTFS volume or walk a subtree.
@@ -110,15 +105,13 @@ pub(super) fn mft_into_snapshot_ready(
     })
 }
 
-/// Windows volume and file handles for USN enumeration.
 #[cfg(all(windows, feature = "mft"))]
 mod win {
     use crate::scan::usn::{filetime_to_unix, parse_usn_buffer, FileStat, UsnRecord, UsnSource};
-    use std::ffi::c_void;
     use std::io;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::path::Path;
-    use std::ptr;
+    use std::ptr::{null, null_mut};
     use windows_sys::Win32::Foundation::{
         ERROR_HANDLE_EOF, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE,
     };
@@ -131,7 +124,6 @@ mod win {
     use windows_sys::Win32::System::Ioctl::{FSCTL_ENUM_USN_DATA, MFT_ENUM_DATA_V0};
     use windows_sys::Win32::System::IO::DeviceIoControl;
 
-    /// Output buffer for one `FSCTL_ENUM_USN_DATA` call.
     const BUF_BYTES: usize = 64 * 1024;
     const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 
@@ -150,10 +142,10 @@ mod win {
                 wide.as_ptr(),
                 access,
                 share,
-                ptr::null(),
+                null(),
                 OPEN_EXISTING,
                 flags,
-                ptr::null_mut(),
+                null_mut(),
             )
         })
     }
@@ -209,12 +201,12 @@ mod win {
                     DeviceIoControl(
                         self.0.as_raw_handle(),
                         FSCTL_ENUM_USN_DATA,
-                        &input as *const MFT_ENUM_DATA_V0 as *const c_void,
-                        std::mem::size_of::<MFT_ENUM_DATA_V0>() as u32,
-                        buf.as_mut_ptr() as *mut c_void,
+                        (&raw const input).cast(),
+                        std::mem::size_of_val(&input) as u32,
+                        buf.as_mut_ptr().cast(),
                         BUF_BYTES as u32,
                         &mut returned,
-                        ptr::null_mut(),
+                        null_mut(),
                     )
                 };
                 if ok == 0 {
@@ -225,9 +217,8 @@ mod win {
                         Err(error)
                     };
                 }
-                let bytes = unsafe {
-                    std::slice::from_raw_parts(buf.as_ptr() as *const u8, returned as usize)
-                };
+                let bytes =
+                    unsafe { std::slice::from_raw_parts(buf.as_ptr().cast(), returned as usize) };
                 let (next, stopped) = parse_usn_buffer(bytes, f)?;
                 if stopped {
                     return Ok(());
@@ -248,7 +239,7 @@ mod win {
                     &id,
                     FILE_READ_ATTRIBUTES,
                     SHARE_ALL,
-                    ptr::null(),
+                    null(),
                     FILE_FLAG_BACKUP_SEMANTICS,
                 )
             })?;
@@ -268,27 +259,30 @@ mod tests {
 
     #[test]
     fn only_a_volume_root_can_use_usn() {
-        assert_eq!(volume_root_letter(Path::new("C:\\")), Some('C'));
-        assert_eq!(volume_root_letter(Path::new("d:")), Some('D'));
-        assert_eq!(volume_root_letter(Path::new("C:\\Users")), None);
-        assert_eq!(volume_root_letter(Path::new("/tmp")), None);
-        assert_eq!(volume_root_letter(Path::new("\\\\server\\share")), None);
+        for (path, letter) in [
+            (r"C:\", Some('C')),
+            ("d:", Some('D')),
+            (r"C:\Users", None),
+            ("/tmp", None),
+            (r"\\server\share", None),
+        ] {
+            assert_eq!(volume_root_letter(Path::new(path)), letter);
+        }
     }
 
     #[test]
     fn readiness_table() {
-        assert!(check_ready(true, true, true).is_ok());
-        assert!(matches!(
-            check_ready(false, true, true),
-            Err(Error::Unsupported(_))
-        ));
-        assert!(matches!(
-            check_ready(true, false, true),
-            Err(Error::Unsupported(_))
-        ));
-        assert!(matches!(
-            check_ready(true, true, false),
-            Err(Error::Refused(_))
-        ));
+        use crate::exit::Exit;
+        for (built, ntfs, elevated, expected) in [
+            (true, true, true, Ok(())),
+            (false, true, true, Err(Exit::Unsupported)),
+            (true, false, true, Err(Exit::Unsupported)),
+            (true, true, false, Err(Exit::Refused)),
+        ] {
+            assert_eq!(
+                check_ready(built, ntfs, elevated).map_err(|e| e.exit()),
+                expected
+            );
+        }
     }
 }

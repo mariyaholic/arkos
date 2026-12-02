@@ -53,33 +53,21 @@ pub fn search_snapshot(
         if opts.limit == 0 {
             return Ok(Vec::new());
         }
-        let extension = opts.ext.as_deref().and_then(normalize_extension_filter);
         let sql = if opts.dirs {
-            "SELECT path, name, bytes, files, mtime, NULL
-         FROM arkos_dirs WHERE snapshot_id = ?1 AND bytes BETWEEN ?2 AND ?3
-         ORDER BY bytes DESC"
-                .to_owned()
+            "SELECT path, name, bytes, files, mtime, NULL FROM arkos_dirs
+             WHERE snapshot_id = ?1 AND bytes BETWEEN ?2 AND ?3 ORDER BY bytes DESC"
         } else {
-            let extension_clause = if opts.ext.is_some() {
-                "AND f.ext IS ?4"
-            } else {
-                ""
-            };
-            format!(
-                "SELECT d.path, f.name, f.size, NULL, f.mtime, f.ext
-             FROM arkos_files f JOIN arkos_dirs d ON d.id = f.dir_id
-             WHERE f.snapshot_id = ?1 AND f.size BETWEEN ?2 AND ?3 {extension_clause}
-             ORDER BY f.size DESC"
-            )
+            "SELECT d.path, f.name, f.size, NULL, f.mtime, f.ext FROM arkos_files f
+             JOIN arkos_dirs d ON d.id = f.dir_id WHERE f.snapshot_id = ?1
+             AND f.size BETWEEN ?2 AND ?3 AND (NOT ?4 OR f.ext IS ?5) ORDER BY f.size DESC"
         };
-        let mut stmt = conn.prepare(&sql).map_err(map_db_err)?;
-        let mut rows = if !opts.dirs && opts.ext.is_some() {
-            stmt.query(params![snapshot_id, opts.min_size, max_size, extension])
-        } else {
-            stmt.query(params![snapshot_id, opts.min_size, max_size])
-        }
-        .map_err(map_db_err)?;
-
+        let has_ext = opts.ext.is_some();
+        let ext = opts.ext.as_deref().and_then(normalize_extension_filter);
+        let args = params![snapshot_id, opts.min_size, max_size, has_ext, ext];
+        let mut stmt = conn.prepare(sql).map_err(map_db_err)?;
+        let mut rows = stmt
+            .query(if opts.dirs { &args[..3] } else { args })
+            .map_err(map_db_err)?;
         let pattern = opts.pattern.to_lowercase();
         let glob = pattern.contains(['*', '?']);
         let matches = |text: &str| {
@@ -95,11 +83,7 @@ pub fn search_snapshot(
         let mut best = BinaryHeap::<(Reverse<i64>, _, _, _, _)>::new();
         while let Some(row) = rows.next().map_err(map_db_err)? {
             let bytes: i64 = row.get(2).map_err(map_db_err)?;
-            if best.len() == opts.limit
-                && best
-                    .peek()
-                    .is_some_and(|(Reverse(cutoff), ..)| bytes < *cutoff)
-            {
+            if best.len() == opts.limit && bytes < best.peek().unwrap().0 .0 {
                 break;
             }
 

@@ -18,15 +18,6 @@ pub struct ExportOptions {
     pub limit: Option<usize>,
 }
 
-impl ExportOptions {
-    fn validate(&self) -> Result<()> {
-        if self.dirs && self.ext.is_some() {
-            return Err(Error::Cli("--ext cannot be combined with --dirs".into()));
-        }
-        Ok(())
-    }
-}
-
 /// Write the header and matching rows from a completed snapshot, returning the data row count.
 pub fn write_csv<W: Write>(
     conn: &Connection,
@@ -61,46 +52,37 @@ fn write_csv_with<W: Write>(
     opts: &ExportOptions,
     open: impl FnOnce() -> Result<W>,
 ) -> Result<u64> {
-    opts.validate()?;
+    if opts.dirs && opts.ext.is_some() {
+        return Err(Error::Cli("--ext cannot be combined with --dirs".into()));
+    }
     read_tx(conn, || {
         require_complete_snapshot(conn, snapshot_id)?;
         let mut out = open()?;
         let limit = opts
             .limit
             .map_or(-1, |n| i64::try_from(n).unwrap_or(i64::MAX));
-        let extension = opts.ext.as_deref().and_then(normalize_extension_filter);
         let (sql, header) = if opts.dirs {
             (
-                "SELECT path, bytes, mtime, files, depth
-             FROM arkos_dirs WHERE snapshot_id = ?1 AND bytes >= ?2
-             ORDER BY bytes DESC, path ASC LIMIT ?3"
-                    .to_owned(),
+                "SELECT path, bytes, mtime, files, depth FROM arkos_dirs
+              WHERE snapshot_id = ?1 AND bytes >= ?2 ORDER BY bytes DESC, path ASC LIMIT ?3",
                 "path,bytes,files,depth,mtime\r\n",
             )
         } else {
-            let extension_clause = if opts.ext.is_some() {
-                "AND f.ext IS ?4"
-            } else {
-                ""
-            };
             (
-                format!(
-                    "SELECT d.path, f.size, f.mtime, f.name, f.ext
-                 FROM arkos_files f JOIN arkos_dirs d ON d.id = f.dir_id
-                 WHERE f.snapshot_id = ?1 AND f.size >= ?2 {extension_clause}
-                 ORDER BY f.size DESC, d.path ASC, f.name ASC LIMIT ?3"
-                ),
+                "SELECT d.path, f.size, f.mtime, f.name, f.ext FROM arkos_files f
+              JOIN arkos_dirs d ON d.id = f.dir_id WHERE f.snapshot_id = ?1
+              AND f.size >= ?2 AND (NOT ?4 OR f.ext IS ?5)
+              ORDER BY f.size DESC, d.path ASC, f.name ASC LIMIT ?3",
                 "path,size,mtime,ext\r\n",
             )
         };
-        let mut stmt = conn.prepare(&sql).map_err(map_db_err)?;
-        let mut rows = if !opts.dirs && opts.ext.is_some() {
-            stmt.query(params![snapshot_id, opts.min_size, limit, extension])
-        } else {
-            stmt.query(params![snapshot_id, opts.min_size, limit])
-        }
-        .map_err(map_db_err)?;
-
+        let has_ext = opts.ext.is_some();
+        let ext = opts.ext.as_deref().and_then(normalize_extension_filter);
+        let args = params![snapshot_id, opts.min_size, limit, has_ext, ext];
+        let mut stmt = conn.prepare(sql).map_err(map_db_err)?;
+        let mut rows = stmt
+            .query(if opts.dirs { &args[..3] } else { args })
+            .map_err(map_db_err)?;
         out.write_all(header.as_bytes()).map_err(csv_error)?;
         let mut count = 0;
         while let Some(row) = rows.next().map_err(map_db_err)? {

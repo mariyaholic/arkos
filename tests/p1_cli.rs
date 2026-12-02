@@ -36,10 +36,11 @@ fn diff_top_is_one_ranked_list_across_dirs_and_files() {
         &[("a/f.bin", 1000), ("b/f.bin", 2000), ("c/f.bin", 3000)],
     );
     let s2 = env.scan(&tree);
-    let all = diff_snapshots(&env.conn, s1.snapshot_id, s2.snapshot_id, 0, 100).unwrap();
+    let diff = |limit| diff_snapshots(&env.conn, s1.snapshot_id, s2.snapshot_id, 0, limit).unwrap();
+    let all = diff(100);
     assert!(all.dirs.len() + all.files.len() > 4);
     for top in [1usize, 3, 4] {
-        let r = diff_snapshots(&env.conn, s1.snapshot_id, s2.snapshot_id, 0, top).unwrap();
+        let r = diff(top);
         assert_eq!(r.dirs.len() + r.files.len(), top, "top={top}");
     }
     // The kept entries are the three largest absolute deltas of the full list.
@@ -53,7 +54,7 @@ fn diff_top_is_one_ranked_list_across_dirs_and_files() {
         v.sort_unstable_by(|a, b| b.cmp(a));
         v
     };
-    let r = diff_snapshots(&env.conn, s1.snapshot_id, s2.snapshot_id, 0, 3).unwrap();
+    let r = diff(3);
     assert_eq!(deltas(&r), deltas(&all)[..3].to_vec());
 }
 
@@ -106,20 +107,23 @@ fn prune_cli_dry_run_yes_and_neither() {
     };
     assert_eq!(count(), 3);
 
-    let out = arkos(&home, &["prune", "--keep", "1", "--dry-run"]);
-    code(&out, 0);
-    assert!(stdout(&out).contains("would delete 2"));
-    assert_eq!(count(), 3);
-
-    let out = arkos(&home, &["prune", "--keep", "1"]);
-    code(&out, 2);
-    assert!(stdout(&out).contains("would delete 2"));
-    assert!(stderr(&out).contains("--yes"));
-    assert_eq!(count(), 3);
-
-    let out = arkos(&home, &["prune", "--keep", "1", "--yes"]);
-    code(&out, 0);
-    assert_eq!(count(), 1);
+    let base = ["prune", "--keep", "1"];
+    for (flag, exit, kept) in [
+        (Some("--dry-run"), 0, 3),
+        (None, 2, 3),
+        (Some("--yes"), 0, 1),
+    ] {
+        let args = base.into_iter().chain(flag).collect::<Vec<_>>();
+        let out = arkos(&home, &args);
+        code(&out, exit);
+        if kept == 3 {
+            assert!(stdout(&out).contains("would delete 2"));
+        }
+        if flag.is_none() {
+            assert!(stderr(&out).contains("--yes"));
+        }
+        assert_eq!(count(), kept);
+    }
 }
 
 #[test]

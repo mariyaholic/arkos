@@ -11,13 +11,14 @@ use arkos::elevated::{data_chain, enter, enter_forced};
 use arkos::exit::Error;
 use arkos::paths::{PathEnvironment, Paths};
 use arkos::volumes::is_elevated;
+use std::fs;
 use std::path::{Path, PathBuf};
 use support::{temp_dir, TempDir};
 
 struct Setup {
     paths: Paths,
     chain: Vec<PathBuf>,
-    _dir: TempDir,
+    root: TempDir,
 }
 
 fn setup(name: &str) -> Setup {
@@ -33,7 +34,7 @@ fn setup(name: &str) -> Setup {
     Setup {
         paths,
         chain,
-        _dir: dir,
+        root: dir,
     }
 }
 
@@ -77,10 +78,8 @@ fn clean_chain_is_created_and_pinned() {
 #[test]
 fn a_junction_at_logs_is_refused_and_named() {
     let s = setup("elev-junction");
-    std::fs::create_dir_all(&s.paths.home).unwrap();
-    std::fs::create_dir_all(&s.paths.locks).unwrap();
-    let target = s.paths.home.parent().unwrap().join("elsewhere");
-    std::fs::create_dir_all(&target).unwrap();
+    support::mkdir(&s.paths.locks);
+    let target = support::mkdir(s.root.join("elsewhere"));
     redirect(&s.paths.logs, &target);
     let msg = refused(enter_forced(&s.paths, &s.chain));
     assert!(msg.contains("logs"), "{msg}");
@@ -93,9 +92,7 @@ fn a_junction_at_logs_is_refused_and_named() {
 #[test]
 fn a_redirected_home_is_refused() {
     let s = setup("elev-home");
-    let base = s.paths.home.parent().unwrap().to_path_buf();
-    let target = base.join("elsewhere");
-    std::fs::create_dir_all(&target).unwrap();
+    let target = support::mkdir(s.root.join("elsewhere"));
     redirect(&s.paths.home, &target);
     let msg = refused(enter_forced(&s.paths, &s.chain));
     assert!(msg.contains("home"), "{msg}");
@@ -105,9 +102,9 @@ fn a_redirected_home_is_refused() {
 fn a_hard_linked_log_is_refused() {
     let s = setup("elev-hardlink");
     s.paths.ensure_dirs().unwrap();
-    let outside = s.paths.home.parent().unwrap().join("outside.txt");
-    std::fs::write(&outside, b"x").unwrap();
-    std::fs::hard_link(&outside, s.paths.logs.join("arkos.log")).unwrap();
+    let outside = s.root.join("outside.txt");
+    fs::write(&outside, b"x").unwrap();
+    fs::hard_link(&outside, s.paths.logs.join("arkos.log")).unwrap();
     let msg = refused(enter_forced(&s.paths, &s.chain));
     assert!(
         msg.contains("arkos.log") && msg.contains("hard link"),
@@ -119,28 +116,27 @@ fn a_hard_linked_log_is_refused() {
 fn a_hard_linked_ledger_or_lock_is_refused() {
     let s = setup("elev-hardlink2");
     s.paths.ensure_dirs().unwrap();
-    let outside = s.paths.home.parent().unwrap().join("outside.txt");
-    std::fs::write(&outside, b"x").unwrap();
+    let outside = s.root.join("outside.txt");
+    fs::write(&outside, b"x").unwrap();
     let lock = arkos::lock::lock_path_for(&s.paths.locks, "C:");
-    std::fs::hard_link(&outside, &lock).unwrap();
-    let msg = refused(enter_forced(&s.paths, &s.chain));
-    assert!(msg.contains(".lock"), "{msg}");
-    std::fs::remove_file(&lock).unwrap();
-    std::fs::hard_link(&outside, &s.paths.db).unwrap();
-    let msg = refused(enter_forced(&s.paths, &s.chain));
-    assert!(msg.contains("shimatsu.sqlite"), "{msg}");
+    for (path, label) in [(&lock, ".lock"), (&s.paths.db, "shimatsu.sqlite")] {
+        fs::hard_link(&outside, path).unwrap();
+        let msg = refused(enter_forced(&s.paths, &s.chain));
+        assert!(msg.contains(label), "{msg}");
+        fs::remove_file(path).unwrap();
+    }
 }
 
 #[test]
 fn ordinary_files_pass() {
     let s = setup("elev-files");
     s.paths.ensure_dirs().unwrap();
-    std::fs::write(s.paths.logs.join("arkos.log"), b"{}\n").unwrap();
-    std::fs::write(s.paths.logs.join("arkos.log.1"), b"{}\n").unwrap();
+    fs::write(s.paths.logs.join("arkos.log"), b"{}\n").unwrap();
+    fs::write(s.paths.logs.join("arkos.log.1"), b"{}\n").unwrap();
     let lock = arkos::lock::lock_path_for(&s.paths.locks, "C:");
-    std::fs::write(&lock, b"").unwrap();
-    std::fs::write(arkos::lock::heartbeat_path(&lock), b"1 2").unwrap();
-    std::fs::write(&s.paths.db, b"").unwrap();
+    fs::write(&lock, b"").unwrap();
+    fs::write(arkos::lock::heartbeat_path(&lock), b"1 2").unwrap();
+    fs::write(&s.paths.db, b"").unwrap();
     enter_forced(&s.paths, &s.chain).unwrap();
 }
 
@@ -152,21 +148,21 @@ fn a_pinned_folder_cannot_be_renamed_until_released() {
     let pinned = enter_forced(&s.paths, &s.chain).unwrap();
     // Files inside a pinned folder can still be created, rotated and removed.
     let log = s.paths.logs.join("arkos.log");
-    std::fs::write(&log, b"{}\n").unwrap();
-    std::fs::rename(&log, s.paths.logs.join("arkos.log.1")).expect("rotate a log while pinned");
-    std::fs::remove_file(s.paths.logs.join("arkos.log.1")).expect("delete a log while pinned");
+    fs::write(&log, b"{}\n").unwrap();
+    fs::rename(&log, s.paths.logs.join("arkos.log.1")).expect("rotate a log while pinned");
+    fs::remove_file(s.paths.logs.join("arkos.log.1")).expect("delete a log while pinned");
     let moved = s.paths.home.join("logs-moved");
     assert!(
-        std::fs::rename(&s.paths.logs, &moved).is_err(),
+        fs::rename(&s.paths.logs, &moved).is_err(),
         "a pinned folder was renamed"
     );
-    let moved_home = s.paths.home.parent().unwrap().join("home-moved");
+    let moved_home = s.root.join("home-moved");
     assert!(
-        std::fs::rename(&s.paths.home, &moved_home).is_err(),
+        fs::rename(&s.paths.home, &moved_home).is_err(),
         "a pinned chain was renamed"
     );
     drop(pinned);
-    std::fs::rename(&s.paths.logs, &moved).expect("rename works once the pins are released");
+    fs::rename(&s.paths.logs, &moved).expect("rename works once the pins are released");
 }
 
 #[test]
@@ -177,19 +173,16 @@ fn elevated_scan_refuses_a_junction_and_a_hard_link() {
         return;
     }
     let s = setup("elev-real");
-    std::fs::create_dir_all(&s.paths.home).unwrap();
-    std::fs::create_dir_all(&s.paths.locks).unwrap();
-    let tree = s.paths.home.parent().unwrap().join("tree");
-    std::fs::create_dir_all(&tree).unwrap();
-    let target = s.paths.home.parent().unwrap().join("elsewhere");
-    std::fs::create_dir_all(&target).unwrap();
+    support::mkdir(&s.paths.locks);
+    let tree = support::tree(&s.root, &[]);
+    let target = support::mkdir(s.root.join("elsewhere"));
     let run = || support::cli_scan(&s.paths.home, &tree, &[]);
     redirect(&s.paths.logs, &target);
     support::code(&run(), 4);
-    std::fs::remove_dir(&s.paths.logs).unwrap();
-    std::fs::create_dir_all(&s.paths.logs).unwrap();
-    let outside = s.paths.home.parent().unwrap().join("outside.txt");
-    std::fs::write(&outside, b"x").unwrap();
-    std::fs::hard_link(&outside, s.paths.logs.join("arkos.log")).unwrap();
+    fs::remove_dir(&s.paths.logs).unwrap();
+    fs::create_dir_all(&s.paths.logs).unwrap();
+    let outside = s.root.join("outside.txt");
+    fs::write(&outside, b"x").unwrap();
+    fs::hard_link(&outside, s.paths.logs.join("arkos.log")).unwrap();
     support::code(&run(), 4);
 }

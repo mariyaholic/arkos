@@ -1,11 +1,9 @@
 //! Text formatting shared by the CLI and the HTML report: sizes and display paths.
 
-/// How sizes are counted, printed with every report. Schema 0001 stores logical size only.
 pub const SIZE_NOTE: &str = "Sizes are logical and counted per name. Hardlinked files may be \
 counted more than once, and allocated size may be smaller for compressed, sparse or cloud \
 placeholder files.";
 
-/// Value of the `size_basis` field in JSON scan output.
 pub const SIZE_BASIS: &str = "logical_per_name";
 
 /// Format a signed byte count in binary units, with one decimal above 1 KiB.
@@ -23,22 +21,21 @@ pub fn format_size(bytes: i64) -> String {
     format!("{value:.1} {}", UNITS[unit])
 }
 
-/// Like [`format_size`] with an explicit `+` on positive values, for deltas.
 pub fn format_delta(bytes: i64) -> String {
+    let mut value = format_size(bytes);
     if bytes > 0 {
-        format!("+{}", format_size(bytes))
-    } else {
-        format_size(bytes)
+        value.insert(0, '+');
     }
+    value
 }
 
-/// Join a stored directory path and a file name with the platform separator.
 pub fn join_display(dir: &str, name: &str) -> String {
-    if dir.ends_with(std::path::is_separator) {
-        format!("{dir}{name}")
+    let sep = if dir.ends_with(std::path::is_separator) {
+        ""
     } else {
-        format!("{dir}{}{name}", std::path::MAIN_SEPARATOR)
-    }
+        std::path::MAIN_SEPARATOR_STR
+    };
+    format!("{dir}{sep}{name}")
 }
 
 /// Seconds since the Unix epoch, the unit every timestamp column in the ledger uses. A clock set
@@ -53,7 +50,6 @@ pub fn unix_now() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn format_size_uses_signed_binary_units() {
         for (bytes, expected) in [
@@ -71,17 +67,13 @@ mod tests {
         assert_eq!(format_delta(2048), "+2.0 KiB");
         assert_eq!(format_delta(-2048), "-2.0 KiB");
     }
-
     #[test]
     fn join_display_uses_the_platform_separator() {
         let sep = std::path::MAIN_SEPARATOR;
-        assert_eq!(join_display("a", "b.txt"), format!("a{sep}b.txt"));
-        assert_eq!(
-            join_display(&format!("a{sep}"), "b.txt"),
-            format!("a{sep}b.txt")
-        );
+        for dir in ["a", &format!("a{sep}")] {
+            assert_eq!(join_display(dir, "b.txt"), format!("a{sep}b.txt"));
+        }
     }
-
     #[cfg(not(windows))]
     #[test]
     fn join_display_uses_slash_on_unix() {

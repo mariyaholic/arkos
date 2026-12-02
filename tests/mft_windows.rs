@@ -19,12 +19,12 @@ use support::fixture::{generate, Spec};
 use support::{temp_dir, Env};
 
 fn snapshot_row(conn: &Connection, root: &str, mode: &str) -> i64 {
-    conn.execute(
+    support::exec(
+        conn,
         "INSERT INTO arkos_snapshots(volume, root, mode, elevated, state, started_at)
          VALUES(?1, ?2, ?3, 1, 'running', 0)",
         params![root, root, mode],
-    )
-    .unwrap();
+    );
     conn.last_insert_rowid()
 }
 

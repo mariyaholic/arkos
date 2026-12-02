@@ -1,8 +1,9 @@
 //! Snapshot-to-snapshot comparison across directories and files (§4.6).
 
-use crate::db::map_db_err;
+use crate::db::{map_db_err, read_tx};
 use crate::exit::{Error, Result};
 use crate::fmt::join_display;
+use crate::top::collect_rows;
 use rusqlite::{params, Connection, Row, Rows};
 use serde::Serialize;
 use std::cmp::{Ordering, Reverse};
@@ -18,7 +19,6 @@ pub enum ChangeKind {
     Shrunk,
 }
 
-/// Directory delta entry returned by `arkos diff`.
 #[derive(Debug, Serialize)]
 pub struct DirDiff {
     pub path: String,
@@ -29,7 +29,6 @@ pub struct DirDiff {
     pub delta_files: i64,
 }
 
-/// File delta entry returned by `arkos diff`.
 #[derive(Debug, Serialize)]
 pub struct FileDiff {
     pub path: String,
@@ -39,7 +38,6 @@ pub struct FileDiff {
     pub delta_bytes: i64,
 }
 
-/// Full diff report across two snapshots.
 #[derive(Debug, Serialize)]
 pub struct DiffReport {
     pub snapshot_a: i64,
@@ -51,6 +49,10 @@ pub struct DiffReport {
 
 /// Validate that both snapshots exist, belong to the same volume, and reached `complete` state.
 pub fn validate_diff_pair(conn: &Connection, snap_a: i64, snap_b: i64) -> Result<String> {
+    diff_scope(conn, snap_a, snap_b).map(|(volume, _)| volume)
+}
+
+pub(crate) fn diff_scope(conn: &Connection, snap_a: i64, snap_b: i64) -> Result<(String, String)> {
     let fetch = |id: i64| -> Result<(String, String, String)> {
         conn.query_row(
             "SELECT volume, state, root FROM arkos_snapshots WHERE id = ?1",
@@ -84,10 +86,9 @@ pub fn validate_diff_pair(conn: &Connection, snap_a: i64, snap_b: i64) -> Result
             "snapshots {snap_a} (root {root_a}) and {snap_b} (root {root_b}) have different roots"
         )));
     }
-    Ok(vol_a)
+    Ok((vol_a, root_b))
 }
 
-/// One entry of the shared ranking: a directory or a file change.
 enum Change {
     Dir(DirDiff),
     File(FileDiff),
@@ -134,7 +135,7 @@ pub fn diff_snapshots(
     min_size: i64,
     top: usize,
 ) -> Result<DiffReport> {
-    crate::db::read_tx(conn, || {
+    read_tx(conn, || {
         diff_snapshots_inner(conn, snap_a, snap_b, min_size, top)
     })
 }
@@ -169,24 +170,20 @@ fn diff_snapshots_inner(
             }
         }
     };
-    let before = dir_rows(conn, snap_a)?;
-    let mut after: HashMap<_, _> = dir_rows(conn, snap_b)?.into_iter().collect();
+    let before: Vec<_> = dir_rows(conn, snap_a)?;
+    let mut after: HashMap<_, _> = dir_rows(conn, snap_b)?;
     let mut files_a = conn.prepare(FILES_BY_DIR_SQL).map_err(map_db_err)?;
     let mut files_b = conn.prepare(FILES_BY_DIR_SQL).map_err(map_db_err)?;
 
     let mut compare = |path: &str, a: Option<DirTotals>, b: Option<DirTotals>| {
         record_dir_change(&mut record, path, a, b, min_size);
-        diff_dir_files(
-            &mut record,
-            path,
-            files_a
-                .query(params![snap_a, a.map(|d| d.id)])
-                .map_err(map_db_err)?,
-            files_b
-                .query(params![snap_b, b.map(|d| d.id)])
-                .map_err(map_db_err)?,
-            min_size,
-        )
+        let a = files_a
+            .query(params![snap_a, a.map(|d| d.id)])
+            .map_err(map_db_err)?;
+        let b = files_b
+            .query(params![snap_b, b.map(|d| d.id)])
+            .map_err(map_db_err)?;
+        diff_dir_files(&mut record, path, a, b, min_size)
     };
     for (path, a) in before {
         compare(&path, Some(a), after.remove(&path))?;
@@ -206,29 +203,33 @@ fn diff_snapshots_inner(
 }
 
 #[derive(Clone, Copy)]
-struct DirTotals {
-    id: i64,
-    bytes: i64,
-    files: i64,
+pub(crate) struct DirTotals {
+    pub id: i64,
+    pub parent: Option<i64>,
+    pub bytes: i64,
+    pub files: i64,
 }
 
-fn dir_rows(conn: &Connection, snapshot: i64) -> Result<Vec<(String, DirTotals)>> {
-    let mut stmt = conn
-        .prepare("SELECT id, path, bytes, files FROM arkos_dirs WHERE snapshot_id = ?1")
-        .map_err(map_db_err)?;
-    let rows = stmt
-        .query_map([snapshot], |r| {
+pub(crate) fn dir_rows<C: FromIterator<(String, DirTotals)>>(
+    conn: &Connection,
+    snapshot: i64,
+) -> Result<C> {
+    collect_rows(
+        conn,
+        "SELECT path, id, parent_id, bytes, files FROM arkos_dirs WHERE snapshot_id = ?1",
+        [snapshot],
+        |r| {
             Ok((
-                r.get(1)?,
+                r.get(0)?,
                 DirTotals {
-                    id: r.get(0)?,
-                    bytes: r.get(2)?,
-                    files: r.get(3)?,
+                    id: r.get(1)?,
+                    parent: r.get(2)?,
+                    bytes: r.get(3)?,
+                    files: r.get(4)?,
                 },
             ))
-        })
-        .map_err(map_db_err)?;
-    rows.collect::<rusqlite::Result<_>>().map_err(map_db_err)
+        },
+    )
 }
 
 fn size_change(before: i64, after: i64) -> Option<(ChangeKind, i64, i64)> {

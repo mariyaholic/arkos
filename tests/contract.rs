@@ -183,13 +183,12 @@ fn retention_keeps_n_and_html_escapes_script_names() {
         "SELECT id FROM arkos_dirs WHERE snapshot_id=? LIMIT 1",
         [id],
     );
-    env.conn
-        .execute(
-            "INSERT INTO arkos_files(snapshot_id, dir_id, name, size, mtime, ext)
+    support::exec(
+        &env.conn,
+        "INSERT INTO arkos_files(snapshot_id, dir_id, name, size, mtime, ext)
         VALUES(?1, ?2, '<script>alert(1)</script>.txt', 42, 1000, 'txt')",
-            (id, dir),
-        )
-        .unwrap();
+        (id, dir),
+    );
     let html = render_tree_html(&env.conn, id, 4).unwrap();
     assert!(html.contains("&amp; &#39;b&#39;.txt"));
     assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;.txt"));

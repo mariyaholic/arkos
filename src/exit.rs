@@ -1,6 +1,6 @@
 //! Exit taxonomy (0..=6) and unified error type for Arkos.
 
-use std::fmt;
+use std::{fmt, io};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -18,17 +18,9 @@ impl Exit {
     pub fn code(self) -> i32 {
         self as i32
     }
-
     pub fn all() -> [Exit; 7] {
-        [
-            Exit::Ok,
-            Exit::Io,
-            Exit::Cli,
-            Exit::Input,
-            Exit::Refused,
-            Exit::Unsupported,
-            Exit::Busy,
-        ]
+        use Exit::*;
+        [Ok, Io, Cli, Input, Refused, Unsupported, Busy]
     }
 }
 
@@ -47,14 +39,16 @@ pub enum Error {
     #[error("I/O during {context}: {source}")]
     Io {
         context: &'static str,
-        #[source]
-        source: std::io::Error,
+        source: io::Error,
     },
     #[error("database: {0}")]
     Db(#[from] rusqlite::Error),
 }
 
 impl Error {
+    pub(crate) fn io(context: &'static str) -> impl FnOnce(io::Error) -> Self {
+        move |source| Self::Io { context, source }
+    }
     pub fn exit(&self) -> Exit {
         match self {
             Self::Cli(_) => Exit::Cli,
@@ -77,11 +71,9 @@ impl fmt::Display for Exit {
 
 #[cfg(test)]
 mod tests {
-    use super::Exit;
-
     #[test]
     fn exit_codes_are_unique_0_to_6() {
-        let mut codes = Exit::all().map(Exit::code);
+        let mut codes = super::Exit::all().map(super::Exit::code);
         codes.sort_unstable();
         assert_eq!(codes, [0, 1, 2, 3, 4, 5, 6]);
     }

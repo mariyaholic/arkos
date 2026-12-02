@@ -60,7 +60,7 @@ fn scan_excludes_the_arkos_data_directory_inside_its_root() {
     assert_eq!(rep.files, 2);
     assert_eq!(rep.bytes, 8);
     assert!(rep.skipped >= 1);
-    let log = fs::read_to_string(env.paths.logs.join("arkos.log")).unwrap();
+    let log = env.log();
     assert!(log.contains("excluded_data_dir"));
 }
 
@@ -127,7 +127,7 @@ fn non_unicode_names_are_skipped_counted_and_logged() {
     assert_eq!(rep.bytes, 4);
     assert_eq!(rep.dirs, 1);
     assert_eq!(rep.skipped, 2);
-    let log = fs::read_to_string(env.paths.logs.join("arkos.log")).unwrap();
+    let log = env.log();
     assert!(log.contains("skipped_non_unicode"));
     assert!(log.contains("bad-\u{fffd}-name.txt"), "{log}");
 }
@@ -182,11 +182,12 @@ fn mode_resolution_table() {
 }
 
 fn sole_snapshot(env: &Env) -> (String, i64) {
-    env.conn
-        .query_row("SELECT state, id FROM arkos_snapshots", [], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
-        .unwrap()
+    support::row(
+        &env.conn,
+        "SELECT state, id FROM arkos_snapshots",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
 }
 
 fn assert_failed_and_empty(env: &Env) {
@@ -230,11 +231,11 @@ fn sweep_checks_the_given_locks_dir_and_leaves_the_lock_file_untouched() {
     let live = insert_running(&env.conn, "dir:/held");
     let held = VolumeLock::acquire(&env.paths.locks, "dir:/held", 500).unwrap();
     let lock_file = arkos::lock::lock_path_for(&env.paths.locks, "dir:/held");
-    let before = fs::read_to_string(&lock_file).unwrap();
+    let before = support::read_text(&lock_file);
 
     let conn = db::open_and_migrate(&env.paths.db, &env.paths.locks, 1000).unwrap();
     assert_eq!(state_of(&conn, live), "running");
-    assert_eq!(fs::read_to_string(&lock_file).unwrap(), before);
+    assert_eq!(support::read_text(&lock_file), before);
 
     // A different, empty locks directory sees no holder, so the row is swept.
     let other = env.root.join("elsewhere");
@@ -265,7 +266,7 @@ fn non_unicode_log_lists_at_most_fifty_names_and_the_true_total() {
     }
     let rep = env.scan(&tree);
     assert_eq!(rep.skipped, 60);
-    let log = fs::read_to_string(env.paths.logs.join("arkos.log")).unwrap();
+    let log = env.log();
     let line = log
         .lines()
         .find(|l| l.contains("skipped_non_unicode"))

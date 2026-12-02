@@ -56,10 +56,11 @@ impl AsRef<Path> for TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        if let Err(error) = fs::remove_dir_all(&self.0) {
-            if error.kind() != ErrorKind::NotFound {
-                eprintln!("remove {}: {error}", self.display());
+        match fs::remove_dir_all(&self.0) {
+            Err(error) if error.kind() != ErrorKind::NotFound => {
+                eprintln!("remove {}: {error}", self.display())
             }
+            _ => {}
         }
     }
 }
@@ -79,6 +80,14 @@ impl Env {
         paths.ensure_dirs().unwrap();
         let conn = db::open_and_migrate(&paths.db, &paths.locks, 1000).unwrap();
         Self { conn, paths, root }
+    }
+
+    pub fn reader(&self) -> Connection {
+        db::open_read(&self.paths.db, 1000).unwrap().unwrap()
+    }
+
+    pub fn log(&self) -> String {
+        read_text(self.paths.logs.join("arkos.log"))
     }
 
     /// Walk-scan `tree` and return the report.
@@ -210,5 +219,40 @@ pub fn rows<T>(
 }
 
 pub fn scalar<T: rusqlite::types::FromSql>(conn: &Connection, sql: &str, params: impl Params) -> T {
-    conn.query_row(sql, params, |row| row.get(0)).unwrap()
+    row(conn, sql, params, |row| row.get(0))
+}
+
+pub fn exec(conn: &Connection, sql: &str, params: impl Params) {
+    conn.execute(sql, params).unwrap();
+}
+
+pub fn row<T>(
+    conn: &Connection,
+    sql: &str,
+    params: impl Params,
+    read: impl FnOnce(&Row<'_>) -> rusqlite::Result<T>,
+) -> T {
+    conn.query_row(sql, params, read).unwrap()
+}
+
+pub fn read_text(path: impl AsRef<Path>) -> String {
+    fs::read_to_string(path).unwrap()
+}
+
+pub fn read_json(path: impl AsRef<Path>) -> Value {
+    serde_json::from_reader(fs::File::open(path).unwrap()).unwrap()
+}
+
+pub fn write(path: impl AsRef<Path>, data: impl AsRef<[u8]>) {
+    let path = path.as_ref();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, data).unwrap();
+}
+
+pub fn generated_tree(root: &Path, spec: fixture::Spec) -> PathBuf {
+    let tree = mkdir(root.join("tree"));
+    fixture::generate(&tree, &spec).unwrap();
+    tree
 }
