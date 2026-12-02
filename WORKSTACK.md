@@ -1,13 +1,13 @@
 # WORKSTACK
 
 ## Threads
-- **Release polish, UI calibration, and implicit state hardening** (branch `chore/arkos-release-polish`)
+- **Release polish, UI calibration, and implicit state hardening** (v0.2.0, merged via PR #16)
   - From→To: gemini.impl → owner (Maria)
-  - Done: resolved all four Windows hand-test panel findings (Snapshot row 32pt alignment, Growth alerts `path_width`, 0.0% extension-share track without gold fill, per-key `set_panel_theme`/`set_window_preset`); added treemap drill-down breadcrumbs, truncation notice, 120 ms color blend, and `SnapshotCache`; fixed the Windows `%TEMP%` fixture leak by declaring `conn` before RAII `TempDir` in `tests/support/mod.rs::Env`; fixed all 11 implicit state-machine audit findings plus schedule target GUID round-trip and locked `State::try_update` ordering (11/11 and ordering re-verified by `gpt-6.2-astra` at `high` reasoning); reduced Rust LOC from 18,896 to 16,736 (-2,160 / -11.4%; `src/` 13,377 to 11,462, -14.3%) while adding 8 regression tests
-  - Next: run the Windows-only checks (`cargo clippy --target x86_64-pc-windows-gnu`, `cargo audit`, elevated NTFS and MSVC checks) and review `chore/arkos-release-polish` for merge
-  - Files: `src/cli.rs`, `src/config.rs`, `src/db/mod.rs`, `src/db/retention.rs`, `src/elevated.rs`, `src/lock.rs`, `src/panel/mod.rs`, `src/panel/navbar.rs`, `src/paths.rs`, `src/scan/mod.rs`, `src/schedule.rs`, `src/update.rs`, `tests/panel_navbar.rs`, `tests/schedule.rs`, `tests/support/mod.rs`
-  - Verify: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo clippy --features panel --all-targets -- -D warnings`, `cargo test --all-targets`, `cargo test --no-default-features --all-targets`, `cargo test --features panel --all-targets`
-  - Blockers: Linux devbox lacks `x86_64-pc-windows-gnu` std/target cache, `cargo-audit`, `uika`, and real Windows NTFS/Task Scheduler hardware; those checks remain pending on Windows CI or Maria's PC
+  - Done: merged PR #16 (`83f0d25`) after green `ubuntu-latest` and `windows-latest` CI; bumped crate and installer version from `0.2.0-exp.1` to `0.2.0` for GitHub Release `v0.2.0`
+  - Next: verify GitHub Release `v0.2.0` artifacts and installer smoke test (`release.yml`), plus Maria's remaining Windows hardware hand-test items (elevated NTFS reruns for #14/#15 and idle/battery/mid-scan schedule checks 9.2/9.4/9.5)
+  - Files: `Cargo.toml`, `Cargo.lock`, `installer/arkos.iss`, `WORKSTACK.md`, `LEARNINGS.md`
+  - Verify: `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked --all-targets`, `ci.yml`, `release.yml`
+  - Blockers: none for the `v0.2.0` GitHub Release build; native elevated NTFS and interactive Task Scheduler items remain hardware-only on Maria's PC
 
 - **Arkos Windows hand test** (prompt `docs/prompts/windows-hand-test.md`)
   - From→To: claude.review → owner (Maria)

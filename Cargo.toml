@@ -1,6 +1,6 @@
 [package]
 name = "arkos"
-version = "0.2.0-exp.1"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.89"
 description = "Arkos (mh-shimatsu-001): volume snapshot scanner, directory rollup, snapshot diff, and static treemap"

@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.0-exp.1"
+  #define MyAppVersion "0.2.0"
 #endif
 #ifndef ArkosExePath
   #define ArkosExePath "..\target\release\arkos.exe"
@@ -241,8 +241,12 @@ begin
       Log('Could not remove Arkos settings.');
     if FileExists(DataDir + '\update-state.json') and not DeleteFile(DataDir + '\update-state.json') then
       Log('Could not remove Arkos update state.');
+    if FileExists(DataDir + '\update-state.json.lock') and not DeleteFile(DataDir + '\update-state.json.lock') then
+      Log('Could not remove Arkos update state lock.');
     if FileExists(DataDir + '\schedule.json') and not DeleteFile(DataDir + '\schedule.json') then
       Log('Could not remove Arkos schedule state.');
+    if FileExists(DataDir + '\schedule.json.lock') and not DeleteFile(DataDir + '\schedule.json.lock') then
+      Log('Could not remove Arkos schedule state lock.');
     if DirExists(DataDir + '\logs') and not DelTree(DataDir + '\logs', True, True, True) then
       Log('Could not remove Arkos logs.');
     if DirExists(DataDir + '\locks') and not DelTree(DataDir + '\locks', True, True, True) then
