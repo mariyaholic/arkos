@@ -530,23 +530,51 @@ mod tests {
             .contains("game"));
         assert!(quiet_reason(Power::Unknown, Screen::Fullscreen).is_some());
     }
+    fn run_record() -> RunRecord {
+        RunRecord {
+            at: 1,
+            outcome: Outcome::Skipped,
+            reason: Some("on battery".into()),
+            snapshot: None,
+            alerts: None,
+            pruned: None,
+        }
+    }
     #[test]
     fn state_round_trips_and_a_missing_file_reads_empty() {
-        let dir = std::env::temp_dir().join(crate::paths::temp_name("arkos-schedule-test"));
-        assert_eq!(State::load(&dir).unwrap(), State::default());
+        let dir = crate::paths::TempDir::new("arkos-schedule-test");
+        assert_eq!(State::load(&dir.path).unwrap(), State::default());
         let state = State {
             plan: Some(plan()),
-            last_run: Some(RunRecord {
-                at: 1,
-                outcome: Outcome::Skipped,
-                reason: Some("on battery".into()),
-                snapshot: None,
-                alerts: None,
-                pruned: None,
-            }),
+            last_run: Some(run_record()),
         };
-        state.save(&dir).unwrap();
-        assert_eq!(State::load(&dir).unwrap(), state);
-        fs::remove_dir_all(&dir).unwrap();
+        state.save(&dir.path).unwrap();
+        assert_eq!(State::load(&dir.path).unwrap(), state);
+    }
+    #[test]
+    fn malformed_state_fails_without_clobbering_and_concurrent_updates_preserve_fields() {
+        let dir = crate::paths::TempDir::new("arkos-schedule-test");
+        let malformed = br#"{"plan":"#;
+        fs::write(State::path(&dir.path), malformed).unwrap();
+        assert!(matches!(State::load(&dir.path), Err(Error::Input(_))));
+        assert!(matches!(
+            State::update(&dir.path, |_| unreachable!()),
+            Err(Error::Input(_))
+        ));
+        assert_eq!(fs::read(State::path(&dir.path)).unwrap(), malformed);
+        fs::remove_file(State::path(&dir.path)).unwrap();
+
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                barrier.wait();
+                State::update(&dir.path, |s| s.plan = Some(plan())).unwrap();
+            });
+            barrier.wait();
+            State::update(&dir.path, |s| s.last_run = Some(run_record())).unwrap();
+        });
+        let loaded = State::load(&dir.path).unwrap();
+        assert_eq!(loaded.plan, Some(plan()));
+        assert_eq!(loaded.last_run, Some(run_record()));
     }
 }

@@ -1,6 +1,5 @@
 mod support;
 
-use arkos::db;
 use arkos::diff::{diff_snapshots, ChangeKind};
 use arkos::exit::Exit;
 use arkos::lock::VolumeLock;
@@ -9,7 +8,9 @@ use arkos::scan::{resolve_mode, ScanMode};
 use rusqlite::Connection;
 use std::fs;
 use std::path::PathBuf;
-use support::{batch, insert_snapshot, mkdir, rows, scalar, state_of, tree, write_files, Env};
+use support::{
+    batch, exits, finished_at, insert_snapshot, mkdir, rows, scalar, state_of, write_files, Env,
+};
 
 fn insert_running(conn: &Connection, volume: &str) -> i64 {
     insert_snapshot(conn, volume, "x", "running", arkos::fmt::unix_now())
@@ -22,20 +23,15 @@ fn dead_scan_is_abandoned_on_next_open_but_a_live_one_is_kept() {
     let live = insert_running(&env.conn, "dir:/live");
     let held = VolumeLock::acquire(&env.paths.locks, "dir:/live", 500).unwrap();
 
-    let conn2 = db::open_and_migrate(&env.paths.db, &env.paths.locks, 1000).unwrap();
+    let conn2 = env.reopen();
     assert_eq!(state_of(&conn2, dead), "abandoned");
     assert_eq!(state_of(&conn2, live), "running");
 
     drop(held);
     drop(conn2);
-    let conn3 = db::open_and_migrate(&env.paths.db, &env.paths.locks, 1000).unwrap();
+    let conn3 = env.reopen();
     assert_eq!(state_of(&conn3, live), "abandoned");
-    let finished: Option<i64> = scalar(
-        &conn3,
-        "SELECT finished_at FROM arkos_snapshots WHERE id=?",
-        [live],
-    );
-    assert!(finished.is_some());
+    assert!(finished_at(&conn3, live).is_some());
 }
 
 #[test]
@@ -57,8 +53,7 @@ fn scan_excludes_the_arkos_data_directory_inside_its_root() {
         rows.iter().all(|p| !p.starts_with(&home)),
         "data directory leaked into the snapshot: {rows:?}"
     );
-    assert_eq!(rep.files, 2);
-    assert_eq!(rep.bytes, 8);
+    assert_eq!((rep.files, rep.bytes), (2, 8));
     assert!(rep.skipped >= 1);
     let log = env.log();
     assert!(log.contains("excluded_data_dir"));
@@ -84,8 +79,7 @@ fn database_error_mid_scan_leaves_failed_and_no_partial_rows() {
     let mut env = Env::new("dbfail");
     let tree = big_tree(&env);
     batch(&env.conn, FAIL_AT_1500);
-    let err = env.try_scan(&tree, &[]).unwrap_err();
-    assert_eq!(err.exit(), Exit::Io);
+    exits(env.try_scan(&tree, &[]), Exit::Io);
 
     assert_failed_and_empty(&env);
 }
@@ -104,7 +98,7 @@ fn failed_cleanup_leaves_running_and_the_next_open_abandons_it() {
     let (state, id) = sole_snapshot(&env);
     assert_eq!(state, "running");
 
-    let conn2 = db::open_and_migrate(&env.paths.db, &env.paths.locks, 1000).unwrap();
+    let conn2 = env.reopen();
     assert_eq!(state_of(&conn2, id), "abandoned");
 }
 
@@ -114,8 +108,7 @@ fn non_unicode_names_are_skipped_counted_and_logged() {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
 
-    let mut env = Env::new("nonutf8");
-    let tree = tree(&env.root, &[("ok.txt", 4)]);
+    let (mut env, tree) = Env::with_tree("nonutf8", &[("ok.txt", 4)]);
     let bad = tree.join(OsStr::from_bytes(b"bad-\xff-name.txt"));
     fs::write(&bad, b"zz").unwrap();
     let bad_dir = tree.join(OsStr::from_bytes(b"dir-\xfe"));
@@ -123,10 +116,7 @@ fn non_unicode_names_are_skipped_counted_and_logged() {
     fs::write(bad_dir.join("inner.txt"), b"q").unwrap();
 
     let rep = env.scan(&tree);
-    assert_eq!(rep.files, 1);
-    assert_eq!(rep.bytes, 4);
-    assert_eq!(rep.dirs, 1);
-    assert_eq!(rep.skipped, 2);
+    assert_eq!((rep.files, rep.bytes, rep.dirs, rep.skipped), (1, 4, 1, 2));
     let log = env.log();
     assert!(log.contains("skipped_non_unicode"));
     assert!(log.contains("bad-\u{fffd}-name.txt"), "{log}");
@@ -134,8 +124,7 @@ fn non_unicode_names_are_skipped_counted_and_logged() {
 
 #[test]
 fn case_only_rename_shows_as_one_removed_and_one_added() {
-    let mut env = Env::new("case");
-    let tree = tree(&env.root, &[("Foo/Report.txt", 100)]);
+    let (mut env, tree) = Env::with_tree("case", &[("Foo/Report.txt", 100)]);
     let a = env.scan(&tree);
     fs::rename(tree.join("Foo/Report.txt"), tree.join("Foo/report.txt")).unwrap();
     fs::rename(tree.join("Foo"), tree.join("foo")).unwrap();
@@ -200,8 +189,7 @@ fn assert_failed_and_empty(env: &Env) {
 }
 
 fn assert_scan_failure(name: &str, trigger: &str) {
-    let mut env = Env::new(name);
-    let tree = tree(&env.root, &[("sub/a.txt", 3)]);
+    let (mut env, tree) = Env::with_tree(name, &[("sub/a.txt", 3)]);
     batch(&env.conn, trigger);
     env.try_scan(&tree, &[]).unwrap_err();
     assert_failed_and_empty(&env);
@@ -233,13 +221,13 @@ fn sweep_checks_the_given_locks_dir_and_leaves_the_lock_file_untouched() {
     let lock_file = arkos::lock::lock_path_for(&env.paths.locks, "dir:/held");
     let before = support::read_text(&lock_file);
 
-    let conn = db::open_and_migrate(&env.paths.db, &env.paths.locks, 1000).unwrap();
+    let conn = env.reopen();
     assert_eq!(state_of(&conn, live), "running");
     assert_eq!(support::read_text(&lock_file), before);
 
     // A different, empty locks directory sees no holder, so the row is swept.
     let other = env.root.join("elsewhere");
-    let conn2 = db::open_and_migrate(&env.paths.db, &other, 1000).unwrap();
+    let conn2 = arkos::db::open_and_migrate(&env.paths.db, &other, 1000).unwrap();
     assert_eq!(state_of(&conn2, live), "abandoned");
     drop(held);
 }
@@ -250,19 +238,10 @@ fn non_unicode_log_lists_at_most_fifty_names_and_the_true_total() {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
 
-    let mut env = Env::new("nonutf8cap");
-    let tree = tree(&env.root, &[]);
+    let (mut env, tree) = Env::with_tree("nonutf8cap", &[]);
     for i in 0..60u8 {
-        fs::write(
-            tree.join(OsStr::from_bytes(&[
-                b'n',
-                0xff,
-                b'0' + i % 10,
-                b'a' + i / 10,
-            ])),
-            b"x",
-        )
-        .unwrap();
+        let name = [b'n', 0xff, b'0' + i % 10, b'a' + i / 10];
+        fs::write(tree.join(OsStr::from_bytes(&name)), b"x").unwrap();
     }
     let rep = env.scan(&tree);
     assert_eq!(rep.skipped, 60);

@@ -43,8 +43,11 @@ fn a_run_takes_a_labelled_snapshot_and_prunes_to_keep() {
     let volume = tree.to_string_lossy().into_owned();
 
     for _ in 0..3 {
-        let args = ["schedule", "run", "--volume", &volume, "--keep", "2"];
-        let out = arkos(&home, &args, None);
+        let out = arkos(
+            &home,
+            &["schedule", "run", "--volume", &volume, "--keep", "2"],
+            None,
+        );
         let text = text(&out);
         assert!(out.status.success(), "{text}");
         assert!(text.contains("snapshot="), "{text}");
@@ -62,11 +65,8 @@ fn a_run_takes_a_labelled_snapshot_and_prunes_to_keep() {
 
     let status = arkos(&home, &["schedule", "status"], None);
     assert!(status.status.success());
-    assert!(
-        text(&status).contains("last run: Scanned"),
-        "{}",
-        text(&status)
-    );
+    let status = text(&status);
+    assert!(status.contains("last run: Scanned"), "{status}");
 }
 
 #[test]
@@ -153,6 +153,19 @@ fn bad_times_and_keep_values_are_refused() {
         let out = arkos(&home, &args, None);
         assert_eq!(out.status.code(), Some(2), "{}", text(&out));
     }
+}
+
+#[test]
+fn corrupt_schedule_state_blocks_updates_and_preserves_the_file() {
+    use arkos::{exit::Error, schedule::State};
+    let home = temp_dir("schedule-corrupt");
+    let path = State::path(&home);
+    let invalid = "{";
+    support::write(&path, invalid);
+    assert!(matches!(State::load(&home), Err(Error::Input(_))));
+    let update = State::update::<()>(&home, |_| panic!("mutated corrupt schedule state"));
+    assert!(matches!(update, Err(Error::Input(_))));
+    assert_eq!(support::read_text(path), invalid);
 }
 
 #[test]

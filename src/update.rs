@@ -677,6 +677,35 @@ fn unsupported() -> Error {
 #[cfg(windows)]
 pub use windows::{check_latest_release_with_prerelease, install_update};
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::paths::TempDir;
+    use std::sync::Barrier;
+
+    #[test]
+    fn concurrent_updates_preserve_preferences_and_release() {
+        let dir = TempDir::new("arkos-update-test");
+        let path = UpdateState::path(&dir.path);
+        let release = AvailableUpdate {
+            version: SemVer::parse("1.2.3-beta.1").unwrap(),
+            release_url: format!("{RELEASES_URL}/tag/v1.2.3-beta.1"),
+        };
+        let barrier = Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                barrier.wait();
+                UpdateState::update(&path, |s| s.allow_prerelease = true).unwrap();
+            });
+            barrier.wait();
+            UpdateState::update(&path, |s| s.latest_release = Some(release.clone())).unwrap();
+        });
+        let loaded = UpdateState::load(&path).unwrap();
+        assert!(loaded.allow_prerelease);
+        assert_eq!(loaded.latest_release, Some(release));
+    }
+}
+
 #[cfg(windows)]
 mod windows {
     use super::*;

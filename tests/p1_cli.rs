@@ -11,8 +11,7 @@ use support::{
 
 #[test]
 fn auto_mode_records_the_path_that_ran() {
-    let mut env = Env::new("mode");
-    let tree = tree(&env.root, &[("a", 1)]);
+    let (mut env, tree) = Env::with_tree("mode", &[("a", 1)]);
     let rep = scan(&mut env.conn, &env.paths, &tree, ScanMode::Auto, &[]).unwrap();
     let stored: String = scalar(
         &env.conn,
@@ -25,9 +24,8 @@ fn auto_mode_records_the_path_that_ran() {
 
 #[test]
 fn diff_top_is_one_ranked_list_across_dirs_and_files() {
-    let mut env = Env::new("difftop");
-    let tree = tree(
-        &env.root,
+    let (mut env, tree) = Env::with_tree(
+        "difftop",
         &[("a/f.bin", 10), ("b/f.bin", 10), ("c/f.bin", 10)],
     );
     let s1 = env.scan(&tree);
@@ -60,8 +58,7 @@ fn diff_top_is_one_ranked_list_across_dirs_and_files() {
 
 #[test]
 fn file_paths_use_the_platform_separator() {
-    let mut env = Env::new("sep");
-    let tree = tree(&env.root, &[("sub/f.bin", 5)]);
+    let (mut env, tree) = Env::with_tree("sep", &[("sub/f.bin", 5)]);
     let s = env.scan(&tree);
     let items = query_top(&env.conn, s.snapshot_id, false, TopBy::Size, 5).unwrap();
     let expected = tree.join("sub").join("f.bin");
@@ -148,27 +145,20 @@ fn text_output_uses_human_sizes_and_json_keeps_raw_bytes() {
 
 #[test]
 fn mode_mft_needs_the_experimental_flag() {
-    let env = Env::new("mftflag");
-    let tree = tree(&env.root, &[]);
+    let (env, tree) = Env::with_tree("mftflag", &[]);
     let vol = tree.to_string_lossy().into_owned();
 
-    let out = arkos(
-        &env.paths.home,
-        &["scan", "--volume", &vol, "--mode", "mft"],
-    );
+    let out = env.run(&["scan", "--volume", &vol, "--mode", "mft"]);
     code(&out, 2);
     let err = stderr(&out);
     assert!(err.contains("--experimental"), "{err}");
     // A refused flag combination must not create a snapshot.
-    let list = arkos(&env.paths.home, &["list", "--json"]);
+    let list = env.run(&["list", "--json"]);
     assert_eq!(stdout(&list).trim(), "[]");
 
     // With the flag the request gets past the gate, prints the warning, and then fails for the
     // platform: this build cannot read the MFT here (exit 5, unsupported).
-    let out = arkos(
-        &env.paths.home,
-        &["scan", "--volume", &vol, "--mode", "mft", "--experimental"],
-    );
+    let out = env.run(&["scan", "--volume", &vol, "--mode", "mft", "--experimental"]);
     let err = stderr(&out);
     assert!(err.contains("experimental and untested"), "{err}");
     if !cfg!(windows) {
@@ -178,14 +168,13 @@ fn mode_mft_needs_the_experimental_flag() {
 
 #[test]
 fn scan_output_reports_placeholders() {
-    let env = Env::new("placeholders");
-    let tree = tree(&env.root, &[("a", 1)]);
+    let (env, tree) = Env::with_tree("placeholders", &[("a", 1)]);
     let vol = tree.to_string_lossy().into_owned();
 
-    let json = arkos(&env.paths.home, &["scan", "--volume", &vol, "--json"]);
+    let json = env.run(&["scan", "--volume", &vol, "--json"]);
     let text = stdout(&json);
     assert!(text.contains("\"placeholders\": 0"), "{text}");
-    let plain = arkos(&env.paths.home, &["scan", "--volume", &vol]);
+    let plain = env.run(&["scan", "--volume", &vol]);
     let text = stdout(&plain);
     assert!(text.contains("placeholders=0"), "{text}");
 }

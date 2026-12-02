@@ -15,7 +15,7 @@ use eframe::egui::{
     self, pos2, vec2, Context, Event, Key, Modifiers, PointerButton, RawInput, Rect,
     ViewportCommand,
 };
-use support::{batch, cli, code, stderr, tree, write_files, Env};
+use support::{batch, cli, code, stderr, write_files, Env};
 
 fn frame(
     ctx: &Context,
@@ -192,8 +192,10 @@ fn f11_toggles_maximized_and_control_or_command_q_closes() {
 
 #[test]
 fn all_tabs_fit_with_snapshot_data_at_minimum_compact_and_standard_sizes() {
-    let mut env = Env::new("panel-layout");
-    let root = tree(&env.root, &[(&format!("file.{}", "ext".repeat(45)), 512)]);
+    let (mut env, root) = Env::with_tree(
+        "panel-layout",
+        &[(&format!("file.{}", "ext".repeat(45)), 512)],
+    );
     let report = env.scan(&root);
     support::exec(
         &env.conn,
@@ -314,7 +316,10 @@ fn click(pos: egui::Pos2, pressed: bool) -> Event {
 
 #[test]
 fn settings_refreshes_cached_update_state_on_entry_and_refresh_click() {
-    let env = Env::new("panel-update-state");
+    let (mut env, root) = Env::with_tree("panel-update-state", &[("backup/photo.jpg", 16)]);
+    env.scan(&root);
+    write_files(&root, &[("backup/photo.jpg", 48)]);
+    env.scan(&root);
     let path = UpdateState::path(&env.paths.home);
     let save_error = |message: &str| {
         UpdateState {
@@ -327,14 +332,78 @@ fn settings_refreshes_cached_update_state_on_entry_and_refresh_click() {
     save_error("Initial error");
     let mut view = View::on_tab(&env, Config::default(), Tab::Settings);
     view.size = (680.0, 480.0);
+    let policy = |mode| format!("Arkos {} · {mode} checks", env!("CARGO_PKG_VERSION"));
+    let configure = |mode, bytes, percent| {
+        support::write(
+            &env.paths.config,
+            format!(
+            "update_check = \"{mode}\"\nalert_min_bytes = {bytes}\nalert_min_percent = {percent}\n"
+        ),
+        );
+    };
     assert!(view.has_text("Initial error"));
+    configure("daily", 1, 50);
     save_error("Reloaded on click");
     assert!(view.has_text("Initial error"));
-    assert!(text_center(&view.press("Refresh", true), "Reloaded on click", true).is_some());
+    let output = view.press("Refresh", true);
+    assert!(text_center(&output, "Reloaded on click", true).is_some());
+    assert!(text_center(&output, &policy("daily"), true).is_some());
+    view.press("Stats", false);
+    let path = root.join("backup");
+    assert!(view.has_text(&path.to_string_lossy()));
+
     view.press("Treemap", false);
     save_error("Reloaded on entry");
+    configure("weekly", 2, 201);
     let output = view.press("Settings", false);
     assert!(text_center(&output, "Reloaded on entry", true).is_some());
+    assert!(text_center(&output, &policy("weekly"), true).is_some());
+    view.press("Stats", false);
+    assert!(view.has_text("No folder grew past the thresholds."));
+
+    view.press("Settings", false);
+    support::write(&env.paths.config, "invalid");
+    let message = Config::load(&env.paths.config).unwrap_err().to_string();
+    view.press("Refresh", true);
+    assert!(view.has_text(&message));
+    configure("off", 1, 50);
+    view.press("Refresh", true);
+    assert!(!view.has_text(&message));
+    assert!(view.has_text(&policy("off")));
+}
+
+#[test]
+fn settings_highlights_the_observed_window_state_after_restore() {
+    let env = Env::new("panel-maximized-preset");
+    let mut view = View::new(
+        &env,
+        Config::default(),
+        Options {
+            preset: Some(WindowPreset::Maximized),
+            tab: Tab::Settings,
+            ..Options::default()
+        },
+    );
+    let selected = view.draw();
+    let fill = view.ctx.style().visuals.selection.bg_fill;
+    let highlighted = |output: &egui::FullOutput| {
+        let pos = text_center(output, "Maximized", true).unwrap();
+        output.shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Rect(rect)
+                if rect.rect.contains(pos) && rect.fill == fill)
+        })
+    };
+    assert!(highlighted(&selected));
+    let key = |pressed| Event::Key {
+        key: Key::F11,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    assert!(!highlighted(&view.render(vec![key(true)])));
+    view.render(vec![key(false)]);
+    assert!(highlighted(&view.render(vec![key(true)])));
 }
 
 #[test]
@@ -422,13 +491,12 @@ fn panel_preferences_round_trip_without_losing_other_settings() {
 fn snapshot_controls_share_one_32_point_row_at_minimum_size() {
     use egui::accesskit::Role;
 
-    let mut env = Env::new("panel-snapshot-row");
-    let root = tree(&env.root, &[("sample.txt", 100)]);
+    let (mut env, root) = Env::with_tree("panel-snapshot-row", &[("sample.txt", 100)]);
     env.scan(&root);
     support::exec(
         &env.conn,
         "UPDATE arkos_snapshots SET label = ?",
-        ["Long snapshot name\n".repeat(50)],
+        ["Long snapshot name\r\n".repeat(50)],
     );
     let mut view = View::new(&env, Config::default(), Options::default());
     view.ctx.enable_accesskit();
@@ -452,12 +520,32 @@ fn snapshot_controls_share_one_32_point_row_at_minimum_size() {
     }
     assert!(label.x1 <= combo.x0 && combo.x1 <= refresh.x0);
     assert!(refresh.x1 <= f64::from(WindowPreset::MIN_SIZE.0) - 16.0);
+    let single_line = |output: &egui::FullOutput| {
+        let label = text_shapes(output)
+            .find(|text| text.galley.text().starts_with("#1 · Long"))
+            .expect("snapshot label");
+        assert!(!label.galley.text().contains(['\r', '\n']));
+        assert_eq!(label.galley.rows.len(), 1);
+    };
+    single_line(&view.draw());
+    view.click(pos2(
+        ((combo.x0 + combo.x1) / 2.0) as f32,
+        ((combo.y0 + combo.y1) / 2.0) as f32,
+    ));
+    let open = view.draw();
+    let labels: Vec<_> = text_shapes(&open)
+        .filter(|text| text.galley.text().starts_with("#1 · Long"))
+        .collect();
+    assert_eq!(labels.len(), 2, "closed control and popup entry");
+    for label in labels {
+        assert!(!label.galley.text().contains(['\r', '\n']));
+        assert_eq!(label.galley.rows.len(), 1);
+    }
 }
 
 #[test]
 fn growth_alert_paths_use_the_space_left_by_the_numeric_columns() {
-    let mut env = Env::new("panel-growth");
-    let root = tree(&env.root, &[("backup/daily/archive.bin", 16)]);
+    let (mut env, root) = Env::with_tree("panel-growth", &[("backup/daily/archive.bin", 16)]);
     env.scan(&root);
     write_files(&root, &[("backup/daily/archive.bin", 48)]);
     env.scan(&root);
@@ -478,8 +566,10 @@ fn growth_alert_paths_use_the_space_left_by_the_numeric_columns() {
 
 #[test]
 fn zero_percent_extension_has_a_track_without_a_gold_fill() {
-    let mut env = Env::new("panel-extension-share");
-    let root = tree(&env.root, &[("zero.txt", 0), ("sample.bin", 1024)]);
+    let (mut env, root) = Env::with_tree(
+        "panel-extension-share",
+        &[("zero.txt", 0), ("sample.bin", 1024)],
+    );
     env.scan(&root);
     let mut view = View::on_tab(&env, Config::default(), Tab::Stats);
     let output = view.draw();
@@ -520,9 +610,8 @@ fn tile_fill(output: &egui::FullOutput, label: &str) -> egui::Color32 {
 
 #[test]
 fn treemap_drills_down_and_drops_snapshot_state_on_switch_and_refresh() {
-    let mut env = Env::new("panel-cache");
-    let root = tree(
-        &env.root,
+    let (mut env, root) = Env::with_tree(
+        "panel-cache",
         &[("alpha/nested/first.mp4", 4096), ("other/file.bin", 2048)],
     );
     let first = env.scan(&root).snapshot_id;

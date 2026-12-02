@@ -8,7 +8,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 use support::fixture::{at, write_sparse};
-use support::Env;
+use support::{exits, write_files, Env};
 
 #[test]
 fn writer_error_shuts_down_walk_workers() {
@@ -45,9 +45,8 @@ fn writer_error_shuts_down_walk_workers() {
 
 #[test]
 fn diff_matches_files_even_when_directory_totals_are_equal() {
-    let mut env = Env::new("diff-paired");
-    let tree = support::tree(
-        &env.root,
+    let (mut env, tree) = Env::with_tree(
+        "diff-paired",
         &[
             ("stable/old.bin", 10),
             ("stable/keep.bin", 3),
@@ -83,12 +82,13 @@ fn diff_matches_files_even_when_directory_totals_are_equal() {
 
     let report = diff_snapshots(&env.conn, a, b, 0, usize::MAX).unwrap();
     let path = |relative: &str| {
-        let path = if relative.is_empty() {
+        if relative.is_empty() {
             tree.clone()
         } else {
             at(&tree, relative)
-        };
-        path.to_string_lossy().into_owned()
+        }
+        .to_string_lossy()
+        .into_owned()
     };
     let dirs = report
         .dirs
@@ -141,23 +141,23 @@ fn diff_matches_files_even_when_directory_totals_are_equal() {
 #[test]
 fn diff_top_k_matches_full_sort_at_every_cutoff() {
     let mut env = Env::new("diff-top-k");
-    let tree = env.root.join("tree");
-    let write = |path, size| write_sparse(&at(&tree, path), size).unwrap();
-    for (path, size) in [("shape", 12), ("z-loss.bin", 12), ("shrink/small.bin", 8)] {
-        write(path, size);
-    }
+    let tree = support::tree(
+        &env.root,
+        &[("shape", 12), ("z-loss.bin", 12), ("shrink/small.bin", 8)],
+    );
     let a = env.scan(&tree).snapshot_id;
 
     fs::remove_file(at(&tree, "shape")).unwrap();
     fs::remove_file(at(&tree, "z-loss.bin")).unwrap();
-    for (path, size) in [
-        ("shape/child.bin", 12),
-        ("a-gain.bin", 12),
-        ("middle/big.bin", 24),
-        ("shrink/small.bin", 6),
-    ] {
-        write(path, size);
-    }
+    write_files(
+        &tree,
+        &[
+            ("shape/child.bin", 12),
+            ("a-gain.bin", 12),
+            ("middle/big.bin", 24),
+            ("shrink/small.bin", 6),
+        ],
+    );
     let b = env.scan(&tree).snapshot_id;
 
     let full = diff_snapshots(&env.conn, a, b, 0, usize::MAX).unwrap();
@@ -199,39 +199,27 @@ fn diff_top_k_matches_full_sort_at_every_cutoff() {
             "top = {top}"
         );
     }
-    assert_eq!(
-        diff_snapshots(&env.conn, a, i64::MAX, 0, 0)
-            .unwrap_err()
-            .exit(),
-        Exit::Input
-    );
+    exits(diff_snapshots(&env.conn, a, i64::MAX, 0, 0), Exit::Input);
 }
 
 #[test]
 fn walk_keeps_empty_dirs_and_applies_exact_and_glob_excludes() {
     let mut env = Env::new("walk-filters");
     let tree = env.root.to_path_buf();
-    for (path, size) in [
-        ("DropMe/nested/data", 1),
-        ("scoped/only.bin", 2),
-        ("only.bin", 3),
-        ("skip.TMP", 4),
-        ("payload.TAR.GZ", 5),
-    ] {
-        write_sparse(&at(&tree, path), size).unwrap();
-    }
+    write_files(
+        &tree,
+        &[
+            ("DropMe/nested/data", 1),
+            ("scoped/only.bin", 2),
+            ("only.bin", 3),
+            ("skip.TMP", 4),
+            ("payload.TAR.GZ", 5),
+        ],
+    );
     fs::create_dir(at(&tree, "empty")).unwrap();
 
-    let unfiltered = env.scan(&tree);
-    assert_eq!(
-        (
-            unfiltered.dirs,
-            unfiltered.files,
-            unfiltered.bytes,
-            unfiltered.skipped
-        ),
-        (5, 5, 15, 1)
-    );
+    let tally = |r: &arkos::scan::ScanReport| (r.dirs, r.files, r.bytes, r.skipped);
+    assert_eq!(tally(&env.scan(&tree)), (5, 5, 15, 1));
 
     let sep = std::path::MAIN_SEPARATOR;
     let patterns = [
@@ -240,16 +228,8 @@ fn walk_keeps_empty_dirs_and_applies_exact_and_glob_excludes() {
         format!("*{sep}scoped{sep}only.?in"),
     ];
     let filtered = env.scan_with(&tree, &patterns);
-    assert_eq!(
-        (
-            filtered.dirs,
-            filtered.files,
-            filtered.bytes,
-            filtered.skipped,
-            filtered.denied
-        ),
-        (3, 2, 8, 4, 0)
-    );
+    assert_eq!(tally(&filtered), (3, 2, 8, 4));
+    assert_eq!(filtered.denied, 0);
     let dirs: Vec<(String, i64, i64)> = support::rows(&env.conn, "SELECT name, bytes, files FROM arkos_dirs WHERE snapshot_id = ?1 AND depth = 1 ORDER BY name", [filtered.snapshot_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)));
     assert_eq!(dirs, [("empty".into(), 0, 0), ("scoped".into(), 0, 0)]);
     let files = file_rows(&env, filtered.snapshot_id);

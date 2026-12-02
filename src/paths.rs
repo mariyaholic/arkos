@@ -188,3 +188,24 @@ pub(crate) fn win_ok(ok: i32) -> io::Result<()> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+pub(crate) struct TempDir {
+    pub path: PathBuf,
+}
+
+#[cfg(test)]
+impl TempDir {
+    pub fn new(prefix: &str) -> Self {
+        let path = std::env::temp_dir().join(temp_name(prefix));
+        fs::create_dir_all(&path).expect("create test temp dir");
+        Self { path }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}

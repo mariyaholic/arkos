@@ -5,10 +5,11 @@ pub mod paths;
 pub mod usn;
 pub mod walk;
 
+use crate::alerts;
 use crate::config::Config;
 use crate::db::{begin_bulk_write, end_bulk_write, map_db_err};
 use crate::exit::{Error, Result};
-use crate::fmt::{unix_now, SIZE_BASIS};
+use crate::fmt::{format_delta, format_size, unix_now, SIZE_BASIS};
 use crate::lock::VolumeLock;
 use crate::logging::Logger;
 use crate::paths::Paths;
@@ -19,8 +20,9 @@ use crate::scan::walk::{ScanFilter, WalkStats};
 use crate::top::collect_rows;
 use crate::volumes::{is_elevated, is_ntfs, resolve_target};
 use clap::ValueEnum;
-use rusqlite::{params, Connection};
+use rusqlite::{params, CachedStatement, Connection, Params};
 use serde::Serialize;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -70,6 +72,63 @@ pub struct ScanReport {
     pub rollup_ms: u64,
     pub warning: Option<String>,
     pub size_basis: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct SnapshotSummary {
+    id: i64,
+    volume: String,
+    root: String,
+    label: Option<String>,
+    mode: String,
+    state: String,
+    started_at: i64,
+    files: i64,
+    dirs: i64,
+    bytes: i64,
+    denied: i64,
+}
+
+impl fmt::Display for SnapshotSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "#{:<4} {:<6} {:<10} {:<5} {:>10} files {:>11}  denied={}  {}",
+            self.id,
+            self.volume,
+            self.state,
+            self.mode,
+            self.files,
+            format_size(self.bytes),
+            self.denied,
+            self.root
+        )
+    }
+}
+
+pub(crate) fn list_snapshots(
+    conn: &Connection,
+    volume: Option<&str>,
+    limit: usize,
+) -> Result<Vec<SnapshotSummary>> {
+    let sql = "SELECT id, volume, root, label, mode, state, started_at, files, dirs, bytes, denied
+               FROM arkos_snapshots WHERE (?2 IS NULL OR volume = ?2)
+               ORDER BY started_at DESC, id DESC LIMIT ?1";
+    collect_rows(conn, sql, params![limit as i64, volume], |r| {
+        Ok(SnapshotSummary {
+            id: r.get(0)?,
+            volume: r.get(1)?,
+            root: r.get(2)?,
+            label: r.get(3)?,
+            mode: r.get(4)?,
+            state: r.get(5)?,
+            started_at: r.get(6)?,
+            files: r.get(7)?,
+            dirs: r.get(8)?,
+            bytes: r.get(9)?,
+            denied: r.get(10)?,
+        })
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -327,6 +386,68 @@ pub(crate) fn scan_with_finish(
     })
 }
 
+pub(crate) fn growth_summary(
+    conn: &Connection,
+    config: &Config,
+    volume: &str,
+    root: &str,
+) -> Option<(i64, usize, alerts::GrowthAlert)> {
+    let (a, b) = alerts::latest_pair(conn, Some(volume), Some(root)).ok()??;
+    let report = alerts::growth_alerts(
+        conn,
+        a,
+        b,
+        alerts::AlertOptions {
+            min_bytes: config.alert_min_bytes,
+            min_percent: config.alert_min_percent,
+            limit: 1,
+        },
+    )
+    .ok()?;
+    let count = report.alerts.len() + report.more;
+    Some((a, count, report.alerts.into_iter().next()?))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_scheduled_scan(
+    conn: &mut Connection,
+    paths: &Paths,
+    config: &Config,
+    logger: &Logger,
+    volume: &str,
+    path: Option<&Path>,
+    keep: u32,
+    before_complete: impl FnOnce(),
+) -> Result<(ScanReport, usize, usize)> {
+    let report = scan_with_finish(
+        conn,
+        paths,
+        config,
+        logger,
+        volume,
+        path,
+        Some("scheduled"),
+        ScanMode::Walk,
+        &[],
+        &mut Reporter::off(),
+        before_complete,
+    )?;
+    let mut alerts = 0;
+    if let Some((a, count, top)) = growth_summary(conn, config, &report.volume, &report.root) {
+        alerts = count;
+        let size = format_delta(top.delta_bytes);
+        logger.event(
+            "schedule",
+            &format!(
+                "growth: {count} folder(s) since #{a}, largest {size} at {}",
+                top.path
+            ),
+        );
+    }
+    let pruned = crate::db::retention::prune_completed(conn, Some(&report.volume), keep)?;
+    Ok((report, alerts, pruned))
+}
+
 /// ` os_error=<code>` for an I/O error that carries one (the Win32 code on Windows), else empty.
 fn os_error(e: &Error) -> String {
     match e {
@@ -344,6 +465,38 @@ pub fn data_dir_exclusion(root: &Path, home: &Path) -> Option<PathBuf> {
     let home_c = std::fs::canonicalize(home).ok()?;
     let rel = home_c.strip_prefix(&root_c).ok()?;
     (!rel.as_os_str().is_empty()).then(|| root.join(rel))
+}
+
+const INSERT_DIR: &str =
+    "INSERT INTO arkos_dirs(snapshot_id, parent_id, path, name, depth, mtime, bytes, files)
+     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)";
+const INSERT_FILE: &str =
+    "INSERT INTO arkos_files(snapshot_id, dir_id, name, size, mtime, ext) VALUES(?1, ?2, ?3, ?4, ?5, ?6)";
+
+struct SnapshotWriter<'conn> {
+    conn: &'conn Connection,
+    dirs: CachedStatement<'conn>,
+    files: CachedStatement<'conn>,
+}
+
+impl<'conn> SnapshotWriter<'conn> {
+    fn new(conn: &'conn Connection) -> Result<Self> {
+        Ok(Self {
+            conn,
+            dirs: conn.prepare_cached(INSERT_DIR).map_err(map_db_err)?,
+            files: conn.prepare_cached(INSERT_FILE).map_err(map_db_err)?,
+        })
+    }
+
+    fn insert_dir(&mut self, values: impl Params) -> Result<i64> {
+        self.dirs.execute(values).map_err(map_db_err)?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    fn insert_file(&mut self, values: impl Params) -> Result<()> {
+        self.files.execute(values).map_err(map_db_err)?;
+        Ok(())
+    }
 }
 
 /// Clear partial rows and mark the snapshot failed in one transaction.

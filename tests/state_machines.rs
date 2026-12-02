@@ -5,6 +5,7 @@ mod support;
 use arkos::config::Config;
 use arkos::db::{self, retention};
 use arkos::diff::diff_snapshots;
+use arkos::exit::Exit;
 use arkos::fmt::unix_now as now;
 use arkos::lock::VolumeLock;
 use arkos::logging::Logger;
@@ -18,7 +19,7 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use support::{insert_snapshot as insert_snap, state_of, temp_dir, Env};
+use support::{exits, finished_at, insert_snapshot as insert_snap, state_of, temp_dir, Env};
 
 /// The volume key a scan of `dir` uses. Tests must not build `dir:` keys by hand: on Windows,
 /// canonicalising expands 8.3 short names in the temp path, so a hand-built key names a different
@@ -27,8 +28,8 @@ fn dir_key(dir: &std::path::Path) -> String {
     arkos::volumes::volume_key(&dir.to_string_lossy()).unwrap()
 }
 
-fn small_tree(env: &Env) -> std::path::PathBuf {
-    support::tree(&env.root, &[("a.txt", 5), ("sub/b.txt", 6)])
+fn small_tree(name: &str) -> (Env, std::path::PathBuf) {
+    Env::with_tree(name, &[("a.txt", 5), ("sub/b.txt", 6)])
 }
 
 fn scan_walk(env: &mut Env, volume: &str, sub: Option<&Path>) -> arkos::exit::Result<i64> {
@@ -105,8 +106,7 @@ fn scan_with_reporter(
 
 #[test]
 fn only_complete_snapshots_are_accepted_by_diff_top_and_tree() {
-    let mut env = Env::new("sm-accept");
-    let tree = small_tree(&env);
+    let (mut env, tree) = small_tree("sm-accept");
     let good = env.scan(&tree).snapshot_id;
     let vol = format!("dir:{}", tree.display());
     for state in ["running", "failed", "abandoned"] {
@@ -142,7 +142,6 @@ fn prune_partitions_by_volume_and_root() {
         insert_snap(&env.conn, "dir:/p", "/p/sub", "complete", 200 + i);
     }
     let plan = retention::plan_prune(&env.conn, None, 2).unwrap();
-    // One oldest snapshot goes from each root.
     assert_eq!(plan.len(), 2);
     let roots: Vec<&str> = plan.iter().map(|c| c.root.as_str()).collect();
     assert!(roots.contains(&"/p") && roots.contains(&"/p/sub"));
@@ -182,8 +181,7 @@ fn an_unreadable_lock_file_falls_back_to_the_24_hour_rule() {
 
 #[test]
 fn a_second_scan_of_a_running_volume_is_refused_and_leaves_the_first_row_alone() {
-    let mut env = Env::new("sm-second");
-    let tree = small_tree(&env);
+    let (mut env, tree) = small_tree("sm-second");
     let id = insert_snap(&env.conn, &dir_key(&tree), "r", "running", now());
     let held = VolumeLock::acquire(&env.paths.locks, &dir_key(&tree), 200).unwrap();
     let cfg = Config {
@@ -210,8 +208,7 @@ fn a_second_scan_of_a_running_volume_is_refused_and_leaves_the_first_row_alone()
 
 #[test]
 fn sm1_scan_abandons_a_dead_running_row_it_finds_under_its_own_lock() {
-    let mut env = Env::new("sm1");
-    let tree = small_tree(&env);
+    let (mut env, tree) = small_tree("sm1");
     // The ledger was opened (and swept) before this row appeared, as when another scan dies while
     // this one waits for the lock. Nobody holds the lock now, so the row's owner is gone.
     let dead = insert_snap(
@@ -221,7 +218,7 @@ fn sm1_scan_abandons_a_dead_running_row_it_finds_under_its_own_lock() {
         "running",
         now(),
     );
-    let res = scan_walk(&mut env, &tree.to_string_lossy(), None);
+    let res = env.try_scan(&tree, &[]);
     assert!(
         res.is_ok(),
         "scan holds the lock, so the row is dead: {res:?}"
@@ -231,8 +228,7 @@ fn sm1_scan_abandons_a_dead_running_row_it_finds_under_its_own_lock() {
 
 #[test]
 fn sm2_scan_does_not_report_success_for_a_snapshot_that_vanished() {
-    let mut env = Env::new("sm2");
-    let tree = small_tree(&env);
+    let (mut env, tree) = small_tree("sm2");
     let vol = dir_key(&tree);
     let root = tree.to_string_lossy().into_owned();
     let db_path = env.paths.db.clone();
@@ -249,15 +245,13 @@ fn sm2_scan_does_not_report_success_for_a_snapshot_that_vanished() {
     });
     let res = scan_with_hook(&mut env, &tree.to_string_lossy(), false, hook);
     assert!(*fired.lock().unwrap(), "hook did not run");
-    let err = res.expect_err("the snapshot left the running state, so the scan did not succeed");
-    assert_eq!(err.exit(), arkos::exit::Exit::Refused);
+    let err = exits(res, Exit::Refused);
     assert!(err.to_string().contains("left the running state"), "{err}");
 }
 
 #[test]
 fn sm3_a_read_verb_can_open_the_ledger_while_a_scan_is_writing() {
-    let mut env = Env::new("sm3");
-    let tree = small_tree(&env);
+    let (mut env, tree) = small_tree("sm3");
     let (db_path, locks) = (env.paths.db.clone(), env.paths.locks.clone());
     let outcome: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let out2 = outcome.clone();
@@ -320,7 +314,6 @@ fn sm6a_dir_volume_key_ignores_a_trailing_separator() {
 
 #[test]
 fn sm6b_dir_volume_key_is_absolute() {
-    // `tests` exists relative to the package root, which is the working directory of this test.
     let t = resolve_target("tests", None).unwrap();
     let key = t.volume.strip_prefix("dir:").unwrap();
     assert!(Path::new(key).is_absolute(), "volume key {:?}", t.volume);
@@ -328,9 +321,8 @@ fn sm6b_dir_volume_key_is_absolute() {
 
 #[test]
 fn sm7_diff_refuses_snapshots_of_different_roots() {
-    let mut env = Env::new("sm7");
-    let tree = small_tree(&env);
-    let full = scan_walk(&mut env, &tree.to_string_lossy(), None).unwrap();
+    let (mut env, tree) = small_tree("sm7");
+    let full = env.scan(&tree).snapshot_id;
     let sub = scan_walk(&mut env, &tree.to_string_lossy(), Some(Path::new("sub"))).unwrap();
     let res = diff_snapshots(&env.conn, full, sub, 0, 50);
     assert!(res.is_err(), "diff of full vs subtree reported {res:?}");
@@ -361,7 +353,6 @@ fn sm9_prune_reclaims_abandoned_rows_of_a_root_that_never_completed() {
     let plan = retention::plan_prune(&env.conn, None, 1).unwrap();
     let mut ids: Vec<i64> = plan.iter().map(|c| c.id).collect();
     ids.sort();
-    // Decision: failed and abandoned rows are always candidates, whatever the complete count.
     assert_eq!(ids, vec![old, newer]);
 }
 
@@ -392,16 +383,16 @@ fn sm11_open_refuses_a_ledger_whose_user_version_was_lost() {
         let c = Connection::open(&p).unwrap();
         c.execute_batch(include_str!("../src/db/0001.sql")).unwrap();
     }
-    // Decision: no guessed recovery; refuse with exit 4 and a stable reason.
-    let e = db::open_and_migrate(&p, &d.join("locks"), 500).unwrap_err();
-    assert_eq!(e.exit(), arkos::exit::Exit::Refused);
+    let e = exits(
+        db::open_and_migrate(&p, &d.join("locks"), 500),
+        Exit::Refused,
+    );
     assert!(
         e.to_string()
             .contains("ledger.inconsistent: tables present but user_version is 0"),
         "{e}"
     );
-    let e = db::open_read(&p, 500).unwrap_err();
-    assert_eq!(e.exit(), arkos::exit::Exit::Refused);
+    exits(db::open_read(&p, 500), Exit::Refused);
 }
 
 struct Shared(Arc<Mutex<Vec<u8>>>);
@@ -430,35 +421,23 @@ fn sm12_progress_reports_the_files_of_the_last_directory() {
     assert!(text.contains("scanned 50 files"), "{text:?}");
 }
 
-// Behaviour added with the fixes.
-
 #[test]
 fn s1_read_tx_keeps_one_snapshot_while_another_connection_prunes() {
-    let mut env = Env::new("s1");
-    let tree = small_tree(&env);
+    let (mut env, tree) = small_tree("s1");
     let id = env.scan(&tree).snapshot_id;
-    let reader = db::open_read(&env.paths.db, 1000).unwrap().unwrap();
-    let count = |c: &Connection| -> i64 {
-        support::scalar(
-            c,
-            "SELECT count(*) FROM arkos_dirs WHERE snapshot_id = ?1",
-            [id],
-        )
-    };
+    let reader = env.reader();
+    let sql = "SELECT count(*) FROM arkos_dirs WHERE snapshot_id = ?1";
+    let count = || support::scalar::<i64>(&reader, sql, [id]);
     let (before, after) = db::read_tx(&reader, || {
-        let before = count(&reader);
+        let before = count();
         // Another connection prunes the snapshot between the two reads.
         retention::prune_completed(&env.conn, None, 0).unwrap();
-        Ok((before, count(&reader)))
+        Ok((before, count()))
     })
     .unwrap();
     assert!(before > 0);
     assert_eq!(before, after);
-    assert_eq!(
-        count(&reader),
-        0,
-        "a read after the transaction sees the prune"
-    );
+    assert_eq!(count(), 0, "a read after the transaction sees the prune");
     assert!(reader.is_autocommit());
 }
 
@@ -507,21 +486,13 @@ fn volume_key_accepts_scan_spelling_stored_key_and_missing_dirs() {
 
 #[test]
 fn a_scan_that_abandons_a_dead_row_stamps_finished_at() {
-    let mut env = Env::new("sm1-finished");
-    let tree = small_tree(&env);
+    let (mut env, tree) = small_tree("sm1-finished");
     let dead = insert_snap(&env.conn, &dir_key(&tree), "r", "running", now());
-    scan_walk(&mut env, &tree.to_string_lossy(), None).unwrap();
-    let finished: Option<i64> = support::scalar(
-        &env.conn,
-        "SELECT finished_at FROM arkos_snapshots WHERE id = ?1",
-        [dead],
-    );
-    assert!(finished.is_some());
+    env.scan(&tree);
+    assert!(finished_at(&env.conn, dead).is_some());
     let log = env.log();
     assert!(log.contains("abandoned_dead_scan"), "{log}");
 }
-
-// S-10: heartbeat sidecar
 
 fn write_beat(lock_path: &std::path::Path, beat: i64) {
     let hb = arkos::lock::heartbeat_path(lock_path);
@@ -532,7 +503,7 @@ fn write_beat(lock_path: &std::path::Path, beat: i64) {
 #[test]
 fn s10_the_sidecar_exists_while_the_lock_is_held_and_goes_with_it() {
     let env = Env::new("s10a");
-    let held = VolumeLock::acquire(&env.paths.locks, "dir:/hb", 200).unwrap();
+    let held = env.lock("dir:/hb", 200).unwrap();
     let info = arkos::lock::read_heartbeat(&held.path).expect("sidecar readable");
     assert_eq!(info.pid, std::process::id());
     assert!(info.stalled_for(now()).is_none());
@@ -545,7 +516,7 @@ fn s10_the_sidecar_exists_while_the_lock_is_held_and_goes_with_it() {
 #[test]
 fn s10_a_partial_or_missing_sidecar_reads_as_unknown() {
     let env = Env::new("s10b");
-    let held = VolumeLock::acquire(&env.paths.locks, "dir:/hb", 200).unwrap();
+    let held = env.lock("dir:/hb", 200).unwrap();
     let hb = arkos::lock::heartbeat_path(&held.path);
     std::fs::write(&hb, "pid=12 sta").unwrap();
     assert!(arkos::lock::read_heartbeat(&held.path).is_none());
@@ -556,8 +527,8 @@ fn s10_a_partial_or_missing_sidecar_reads_as_unknown() {
 #[test]
 fn s10_busy_names_the_pid_and_reports_a_stall() {
     let env = Env::new("s10c");
-    let held = VolumeLock::acquire(&env.paths.locks, "dir:/hb", 200).unwrap();
-    let fresh = VolumeLock::acquire(&env.paths.locks, "dir:/hb", 50).unwrap_err();
+    let held = env.lock("dir:/hb", 200).unwrap();
+    let fresh = env.lock("dir:/hb", 50).unwrap_err();
     let msg = fresh.to_string();
     assert!(
         msg.contains(&format!("pid {}", std::process::id())),
@@ -566,7 +537,7 @@ fn s10_busy_names_the_pid_and_reports_a_stall() {
     assert!(!msg.contains("stalled"), "{msg}");
 
     write_beat(&held.path, now() - 300);
-    let stale = VolumeLock::acquire(&env.paths.locks, "dir:/hb", 50).unwrap_err();
+    let stale = env.lock("dir:/hb", 50).unwrap_err();
     let msg = stale.to_string();
     assert!(msg.contains("pid 4242"), "{msg}");
     assert!(msg.contains("stalled"), "{msg}");

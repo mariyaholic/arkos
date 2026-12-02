@@ -232,14 +232,16 @@ pub(crate) fn dir_rows<C: FromIterator<(String, DirTotals)>>(
     )
 }
 
-fn size_change(before: i64, after: i64) -> Option<(ChangeKind, i64, i64)> {
-    match (before, after) {
-        (-1, new) => Some((ChangeKind::Added, 0, new)),
-        (old, -1) => Some((ChangeKind::Removed, old, 0)),
-        (old, new) if new > old => Some((ChangeKind::Grown, old, new)),
-        (old, new) if new < old => Some((ChangeKind::Shrunk, old, new)),
-        _ => None,
-    }
+fn size_change(before: i64, after: i64, min_size: i64) -> Option<(ChangeKind, i64, i64, i64)> {
+    let (kind, before, after) = match (before, after) {
+        (-1, new) => (ChangeKind::Added, 0, new),
+        (old, -1) => (ChangeKind::Removed, old, 0),
+        (old, new) if new > old => (ChangeKind::Grown, old, new),
+        (old, new) if new < old => (ChangeKind::Shrunk, old, new),
+        _ => return None,
+    };
+    let delta = after - before;
+    (delta.abs() >= min_size).then_some((kind, before, after, delta))
 }
 
 fn record_dir_change(
@@ -249,29 +251,27 @@ fn record_dir_change(
     b: Option<DirTotals>,
     min_size: i64,
 ) {
-    let Some((kind, before_bytes, after_bytes)) =
-        size_change(a.map_or(-1, |d| d.bytes), b.map_or(-1, |d| d.bytes))
+    let before = a.map_or(-1, |d| d.bytes);
+    let after = b.map_or(-1, |d| d.bytes);
+    let Some((kind, before_bytes, after_bytes, delta_bytes)) = size_change(before, after, min_size)
     else {
         return;
     };
-    let delta_bytes = after_bytes - before_bytes;
-    if delta_bytes.abs() >= min_size {
-        let a_files = a.map_or(0, |d| d.files);
-        let b_files = b.map_or(0, |d| d.files);
-        let delta_files = match kind {
-            ChangeKind::Added => b_files,
-            ChangeKind::Removed => -a_files,
-            _ => b_files - a_files,
-        };
-        record(Change::Dir(DirDiff {
-            path: path.to_owned(),
-            kind,
-            before_bytes,
-            after_bytes,
-            delta_bytes,
-            delta_files,
-        }));
-    }
+    let a_files = a.map_or(0, |d| d.files);
+    let b_files = b.map_or(0, |d| d.files);
+    let delta_files = match kind {
+        ChangeKind::Added => b_files,
+        ChangeKind::Removed => -a_files,
+        _ => b_files - a_files,
+    };
+    record(Change::Dir(DirDiff {
+        path: path.to_owned(),
+        kind,
+        before_bytes,
+        after_bytes,
+        delta_bytes,
+        delta_files,
+    }));
 }
 
 const FILES_BY_DIR_SQL: &str =
@@ -312,17 +312,16 @@ fn diff_dir_files(
             (None, Some((name, size))) => (name, -1, size, Ordering::Greater),
             (None, None) => return Ok(()),
         };
-        if let Some((kind, before_size, after_size)) = size_change(a_size, b_size) {
-            let delta_bytes = after_size - before_size;
-            if delta_bytes.abs() >= min_size {
-                record(Change::File(FileDiff {
-                    path: join_display(path, name),
-                    kind,
-                    before_size,
-                    after_size,
-                    delta_bytes,
-                }));
-            }
+        if let Some((kind, before_size, after_size, delta_bytes)) =
+            size_change(a_size, b_size, min_size)
+        {
+            record(Change::File(FileDiff {
+                path: join_display(path, name),
+                kind,
+                before_size,
+                after_size,
+                delta_bytes,
+            }));
         }
         if order != Ordering::Greater {
             a_row = a.next().map_err(map_db_err)?;

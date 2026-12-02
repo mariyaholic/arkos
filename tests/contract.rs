@@ -78,9 +78,8 @@ fn lock_wait_times_out_as_6_and_a_dead_running_row_is_abandoned_by_the_next_scan
 
 #[test]
 fn dir_bytes_equal_sum_of_children_and_depth_pass_is_single_scan() {
-    let mut env = Env::new("rollup");
-    let tree = tree(
-        &env.root,
+    let (mut env, tree) = Env::with_tree(
+        "rollup",
         &[("top.txt", 10), ("a/mid.txt", 25), ("a/b/c/deep.txt", 65)],
     );
     let id = env.scan(&tree);
@@ -107,9 +106,8 @@ fn dir_bytes_equal_sum_of_children_and_depth_pass_is_single_scan() {
 
 #[test]
 fn diff_detects_grow_shrink_new_deleted_and_refuses_failed() {
-    let mut env = Env::new("diff");
-    let tree = tree(
-        &env.root,
+    let (mut env, tree) = Env::with_tree(
+        "diff",
         &[
             ("grow/f.bin", 10),
             ("shrink/f.bin", 100),

@@ -28,9 +28,7 @@ fn release(input: &str) -> AvailableUpdate {
 #[test]
 fn semver_parses_release_tags_and_ignores_valid_build_metadata() {
     let parsed = version("v42.5.0-rc.10+build.001");
-    assert_eq!(parsed.major, 42);
-    assert_eq!(parsed.minor, 5);
-    assert_eq!(parsed.patch, 0);
+    assert_eq!((parsed.major, parsed.minor, parsed.patch), (42, 5, 0));
     assert_eq!(parsed.prerelease.as_deref(), Some("rc.10"));
     assert_eq!(parsed.to_string(), "42.5.0-rc.10");
     assert_eq!(parsed, version("42.5.0-rc.10+other"));
@@ -43,55 +41,25 @@ fn semver_parses_release_tags_and_ignores_valid_build_metadata() {
 
 #[test]
 fn semver_rejects_malformed_versions() {
-    for invalid in [
-        "",
-        "1",
-        "1.2",
-        "1.2.3.4",
-        "01.2.3",
-        "1.02.3",
-        "1.2.03",
-        "1.-2.3",
-        "1.2.3-",
-        "1.2.3-rc.01",
-        "1.2.3-rc..1",
-        "1.2.3-rc.",
-        "1.2.3-rc_1",
-        "1.2.3+",
-        "1.2.3+build.",
-        "1.2.3+a+b",
-        "1.2.3-α",
-        "1.2.3-rc/1",
-        "v 1.2.3",
-        "1.2.3\n",
-        "vv1.2.3",
-        "18446744073709551616.0.0",
-    ] {
+    let malformed = "1 1.2 1.2.3.4 01.2.3 1.02.3 1.2.03 1.-2.3 1.2.3-
+        1.2.3-rc.01 1.2.3-rc..1 1.2.3-rc. 1.2.3-rc_1 1.2.3+ 1.2.3+build.
+        1.2.3+a+b 1.2.3-α 1.2.3-rc/1 vv1.2.3 18446744073709551616.0.0";
+    for invalid in malformed
+        .split_whitespace()
+        .chain(["", "v 1.2.3", "1.2.3\n"])
+    {
         assert!(SemVer::parse(invalid).is_err(), "accepted {invalid:?}");
     }
 }
 
 #[test]
 fn semver_follows_numeric_and_prerelease_precedence() {
-    let versions = [
-        "0.99.99",
-        "1.0.0-1",
-        "1.0.0-10",
-        "1.0.0-18446744073709551616",
-        "1.0.0-alpha",
-        "1.0.0-alpha.1",
-        "1.0.0-alpha.beta",
-        "1.0.0-beta",
-        "1.0.0-beta.2",
-        "1.0.0-beta.11",
-        "1.0.0-rc.1",
-        "1.0.0",
-        "1.0.2",
-        "1.0.10",
-        "1.1.0",
-        "2.0.0-rc.1",
-    ]
-    .map(version);
+    let versions: Vec<_> = "0.99.99 1.0.0-1 1.0.0-10 1.0.0-18446744073709551616
+        1.0.0-alpha 1.0.0-alpha.1 1.0.0-alpha.beta 1.0.0-beta 1.0.0-beta.2
+        1.0.0-beta.11 1.0.0-rc.1 1.0.0 1.0.2 1.0.10 1.1.0 2.0.0-rc.1"
+        .split_whitespace()
+        .map(version)
+        .collect();
     for pair in versions.windows(2) {
         assert!(pair[0] < pair[1], "{} < {}", pair[0], pair[1]);
     }
@@ -99,28 +67,32 @@ fn semver_follows_numeric_and_prerelease_precedence() {
 
 #[test]
 fn prerelease_offers_require_explicit_opt_in_and_newer_version() {
-    let mut state = UpdateState::default();
-    assert_eq!(available_update(&version("1.0.0"), &state), None);
-
-    state.latest_release = Some(release("1.1.0-beta.2"));
-    assert_eq!(available_update(&version("1.0.0"), &state), None);
-    assert_eq!(available_update(&version("1.1.0-beta.1"), &state), None);
-
-    state.allow_prerelease = true;
-    assert_eq!(
-        available_update(&version("1.1.0-beta.1"), &state),
-        state.latest_release
-    );
-    assert_eq!(available_update(&version("1.1.0"), &state), None);
-
-    state.allow_prerelease = false;
-    state.latest_release = Some(release("1.1.0"));
-    assert_eq!(
-        available_update(&version("1.1.0-beta.2"), &state),
-        state.latest_release
-    );
-    assert_eq!(available_update(&version("1.1.0"), &state), None);
-    assert_eq!(available_update(&version("2.0.0"), &state), None);
+    for (latest, opt_in, installed, eligible) in [
+        (None, false, "1.0.0", false),
+        (Some("1.1.0-beta.2"), false, "1.0.0", false),
+        (Some("1.1.0-beta.2"), false, "1.1.0-beta.1", false),
+        (Some("1.1.0-beta.2"), true, "1.1.0-beta.1", true),
+        (Some("1.1.0-beta.2"), true, "1.1.0", false),
+        (Some("1.1.0"), false, "1.1.0-beta.2", true),
+        (Some("1.1.0"), false, "1.1.0", false),
+        (Some("1.1.0"), false, "2.0.0", false),
+    ] {
+        let state = UpdateState {
+            latest_release: latest.map(release),
+            allow_prerelease: opt_in,
+            ..UpdateState::default()
+        };
+        let expected = if eligible {
+            state.latest_release.clone()
+        } else {
+            None
+        };
+        assert_eq!(
+            available_update(&version(installed), &state),
+            expected,
+            "{installed}"
+        );
+    }
 }
 
 #[test]
@@ -140,20 +112,22 @@ fn releases_atom_picks_the_highest_version_even_when_it_is_a_prerelease() {
             </entry>
         </feed>"#;
     let (latest, url) = parse_releases_atom(feed).unwrap();
-    assert_eq!(latest, version("2.4.0-rc.10"));
-    assert_eq!(url, release("2.4.0-rc.10").release_url);
+    assert_eq!(
+        (latest, url),
+        (version("2.4.0-rc.10"), release("2.4.0-rc.10").release_url)
+    );
 }
 
 #[test]
 fn releases_atom_prefers_a_stable_release_over_its_prerelease() {
-    let feed = r#"
-        <feed>
-            <entry><link href="https://github.com/mariyaholic/arkos/releases/tag/v2.4.0"/></entry>
-            <entry><link href="https://github.com/mariyaholic/arkos/releases/tag/v2.4.0-rc.10"/></entry>
-        </feed>"#;
-    let (latest, url) = parse_releases_atom(feed).unwrap();
-    assert_eq!(latest, version("2.4.0"));
-    assert_eq!(url, release("2.4.0").release_url);
+    let feed = r#"<feed>
+        <entry><link href="https://github.com/mariyaholic/arkos/releases/tag/v2.4.0"/></entry>
+        <entry><link href="https://github.com/mariyaholic/arkos/releases/tag/v2.4.0-rc.10"/></entry>
+    </feed>"#;
+    assert_eq!(
+        parse_releases_atom(feed).unwrap(),
+        (version("2.4.0"), release("2.4.0").release_url)
+    );
 }
 
 #[test]
@@ -206,68 +180,69 @@ fn update_modes_round_trip_through_strings_and_json() {
 fn automatic_checks_follow_intervals_and_error_deadlines() {
     use UpdateCheckMode::{Daily, Manual, Off, Weekly};
     let empty = UpdateState::default();
-    assert!(should_auto_check(Daily, &empty, 0));
-    assert!(should_auto_check(Weekly, &empty, 0));
-    assert!(!should_auto_check(Off, &empty, 0));
-    assert!(!should_auto_check(Manual, &empty, 0));
-
+    for (mode, due) in [(Daily, true), (Weekly, true), (Off, false), (Manual, false)] {
+        assert_eq!(should_auto_check(mode, &empty, 0), due, "{mode}");
+    }
     for (mode, interval, backoff) in [
         (Daily, 24 * HOUR, 6 * HOUR),
         (Weekly, 168 * HOUR, 24 * HOUR),
     ] {
-        let last = 100;
-        let mut state = UpdateState {
+        let (last, now) = (100, 100 * HOUR);
+        let retry = last + interval + backoff;
+        let check = |state: UpdateState, cases: &[(u64, bool)]| {
+            for &(time, due) in cases {
+                assert_eq!(
+                    should_auto_check(mode, &state, time),
+                    due,
+                    "{mode} {time} {state:?}"
+                );
+            }
+        };
+        check(
+            UpdateState {
+                last_checked_epoch: Some(last),
+                ..UpdateState::default()
+            },
+            &[
+                (last - 1, false),
+                (last + interval - 1, false),
+                (last + interval, true),
+            ],
+        );
+        let mut error = UpdateState {
             last_checked_epoch: Some(last),
+            retry_after_epoch: Some(retry),
+            last_error: Some("network unavailable".into()),
             ..UpdateState::default()
         };
-        assert!(!should_auto_check(mode, &state, last - 1));
-        assert!(!should_auto_check(mode, &state, last + interval - 1));
-        assert!(should_auto_check(mode, &state, last + interval));
+        let boundary = &[(retry - 1, false), (retry, true)];
+        check(error.clone(), boundary);
+        for disabled in [Off, Manual] {
+            assert!(!should_auto_check(disabled, &error, u64::MAX));
+        }
+        error.last_checked_epoch = None;
+        check(error, boundary);
 
-        let retry = last + interval + backoff;
-        state.retry_after_epoch = Some(retry);
-        state.last_error = Some("network unavailable".into());
-        assert!(!should_auto_check(mode, &state, retry - 1));
-        assert!(should_auto_check(mode, &state, retry));
-        assert!(!should_auto_check(Off, &state, u64::MAX));
-        assert!(!should_auto_check(Manual, &state, u64::MAX));
-
-        state.last_checked_epoch = None;
-        assert!(!should_auto_check(mode, &state, retry - 1));
-        assert!(should_auto_check(mode, &state, retry));
-    }
-}
-
-#[test]
-fn automatic_checks_ignore_retry_deadlines_beyond_the_backoff() {
-    let now = 100 * HOUR;
-    for (mode, backoff) in [
-        (UpdateCheckMode::Daily, 6 * HOUR),
-        (UpdateCheckMode::Weekly, 24 * HOUR),
-    ] {
-        let mut state = UpdateState {
+        let retry_only = UpdateState {
             retry_after_epoch: Some(now + backoff),
             ..UpdateState::default()
         };
-        assert!(!should_auto_check(mode, &state, now));
-        assert!(should_auto_check(mode, &state, now - 1));
-
-        state.last_checked_epoch = Some(now - HOUR);
-        assert!(!should_auto_check(mode, &state, now - 1));
-    }
-}
-
-#[test]
-fn automatic_checks_treat_large_backward_clock_jumps_as_due() {
-    let last = HOUR;
-    let state = UpdateState {
-        last_checked_epoch: Some(last),
-        retry_after_epoch: Some(u64::MAX),
-        ..UpdateState::default()
-    };
-    for mode in [UpdateCheckMode::Daily, UpdateCheckMode::Weekly] {
-        assert!(!should_auto_check(mode, &state, last - 5 * 60));
-        assert!(should_auto_check(mode, &state, last - 5 * 60 - 1));
+        check(retry_only.clone(), &[(now, false), (now - 1, true)]);
+        check(
+            UpdateState {
+                last_checked_epoch: Some(now - HOUR),
+                ..retry_only
+            },
+            &[(now - 1, false)],
+        );
+        check(
+            UpdateState {
+                last_checked_epoch: Some(HOUR),
+                retry_after_epoch: Some(u64::MAX),
+                ..UpdateState::default()
+            },
+            &[(HOUR - 300, false), (HOUR - 301, true)],
+        );
     }
 }
 
@@ -335,7 +310,7 @@ fn update_state_reports_corruption_and_cleans_up_failed_writes() {
 #[test]
 fn non_windows_check_install_and_manual_retry_state() {
     use arkos::update::{check_latest_release, install_update, run_manual_check};
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::UNIX_EPOCH;
 
     let unsupported = "update check/install is only available on Windows";
     assert!(
@@ -355,13 +330,7 @@ fn non_windows_check_install_and_manual_retry_state() {
     }
     .save(&path)
     .unwrap();
-    let now = || {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-    };
-
+    let now = || UNIX_EPOCH.elapsed().unwrap().as_secs();
     for (mode, backoff) in [
         (UpdateCheckMode::Daily, 6 * HOUR),
         (UpdateCheckMode::Weekly, 24 * HOUR),
@@ -445,34 +414,30 @@ fn download_allowlist_checks_the_entire_authority_and_rejects_ambiguous_urls() {
 }
 
 #[test]
-fn redirects_resolve_root_relative_locations_against_the_current_origin() {
-    assert_eq!(
-        resolve_redirect_location(
-            latest_release_url(),
-            "/mariyaholic/arkos/releases/tag/v2.4.0"
-        )
-        .unwrap(),
-        release("2.4.0").release_url
-    );
-    assert_eq!(
-        resolve_redirect_location(
+fn redirects_resolve_allowed_locations_against_the_current_origin() {
+    let latest = latest_release_url();
+    let asset = "https://release-assets.githubusercontent.com/asset";
+    for (origin, location, expected) in [
+        (
+            latest,
+            "/mariyaholic/arkos/releases/tag/v2.4.0",
+            release("2.4.0").release_url,
+        ),
+        (
             "https://objects.githubusercontent.com:443/old/path?old=1",
-            "/new/path?signature=a%2Bb%2Fc"
-        )
-        .unwrap(),
-        "https://objects.githubusercontent.com:443/new/path?signature=a%2Bb%2Fc"
-    );
-}
-
-#[test]
-fn redirects_accept_allowed_absolute_and_scheme_relative_hosts() {
-    for location in [
-        "https://release-assets.githubusercontent.com/asset",
-        "//release-assets.githubusercontent.com/asset",
+            "/new/path?signature=a%2Bb%2Fc",
+            "https://objects.githubusercontent.com:443/new/path?signature=a%2Bb%2Fc".into(),
+        ),
+        (latest, asset, asset.into()),
+        (
+            latest,
+            "//release-assets.githubusercontent.com/asset",
+            asset.into(),
+        ),
     ] {
         assert_eq!(
-            resolve_redirect_location(latest_release_url(), location).unwrap(),
-            "https://release-assets.githubusercontent.com/asset"
+            resolve_redirect_location(origin, location).unwrap(),
+            expected
         );
     }
 }

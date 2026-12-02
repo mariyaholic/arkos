@@ -6,6 +6,7 @@ pub mod fixture;
 
 use arkos::config::Config;
 use arkos::db;
+use arkos::exit::{Error, Exit, Result};
 use arkos::logging::Logger;
 use arkos::paths::Paths;
 use arkos::scan::{run_scan, ScanMode, ScanReport};
@@ -84,6 +85,28 @@ impl Env {
 
     pub fn reader(&self) -> Connection {
         db::open_read(&self.paths.db, 1000).unwrap().unwrap()
+    }
+
+    pub fn with_tree(name: &str, files: &[(&str, u64)]) -> (Self, PathBuf) {
+        let env = Self::new(name);
+        let tree = tree(&env.root, files);
+        (env, tree)
+    }
+
+    pub fn reopen(&self) -> Connection {
+        db::open_and_migrate(&self.paths.db, &self.paths.locks, 1000).unwrap()
+    }
+
+    pub fn lock(&self, volume: &str, timeout: u64) -> Result<arkos::lock::VolumeLock> {
+        arkos::lock::VolumeLock::acquire(&self.paths.locks, volume, timeout)
+    }
+
+    pub fn cmd(&self) -> Command {
+        cli(&self.paths.home)
+    }
+
+    pub fn run(&self, args: &[&str]) -> Output {
+        self.cmd().args(args).output().unwrap()
     }
 
     pub fn log(&self) -> String {
@@ -170,6 +193,17 @@ pub fn code(out: &Output, expected: i32) {
     assert_eq!(out.status.code(), Some(expected), "{}", stderr(out));
 }
 
+#[track_caller]
+pub fn exits<T>(result: Result<T>, expected: Exit) -> Error {
+    match result {
+        Ok(_) => panic!("expected exit {expected:?}, got success"),
+        Err(error) => {
+            assert_eq!(error.exit(), expected, "{error}");
+            error
+        }
+    }
+}
+
 pub fn stdout(out: &Output) -> std::borrow::Cow<'_, str> {
     String::from_utf8_lossy(&out.stdout)
 }
@@ -200,6 +234,18 @@ pub fn state_of(conn: &Connection, id: i64) -> String {
     scalar(conn, "SELECT state FROM arkos_snapshots WHERE id = ?", [id])
 }
 
+pub fn finished_at(conn: &Connection, id: i64) -> Option<i64> {
+    scalar(
+        conn,
+        "SELECT finished_at FROM arkos_snapshots WHERE id = ?",
+        [id],
+    )
+}
+
+pub fn count(conn: &Connection, table: &str) -> i64 {
+    scalar(conn, &format!("SELECT count(*) FROM {table}"), [])
+}
+
 pub fn user_version(conn: &Connection) -> u32 {
     scalar(conn, "PRAGMA user_version", [])
 }
@@ -214,7 +260,7 @@ pub fn rows<T>(
         .unwrap()
         .query_map(params, read)
         .unwrap()
-        .map(Result::unwrap)
+        .map(std::result::Result::unwrap)
         .collect()
 }
 

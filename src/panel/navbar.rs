@@ -3,8 +3,8 @@
 use super::theme::{Palette, RADIUS_SM};
 use eframe::egui::{
     self, pos2, vec2, Color32, CursorIcon, Event, FontId, Frame, Key, Modifiers, PointerButton,
-    Rect, Sense, Stroke, StrokeKind, TextureId, TopBottomPanel, Ui, Vec2, ViewportCommand,
-    WidgetInfo, WidgetType,
+    Rect, ResizeDirection, Sense, Stroke, StrokeKind, TextureId, TopBottomPanel, Ui, Vec2,
+    ViewportCommand, WidgetInfo, WidgetType,
 };
 
 pub const HEIGHT: f32 = 44.0;
@@ -76,6 +76,9 @@ impl NavbarState {
         }
         if let Some(maximized) = observed {
             self.maximized = maximized;
+        }
+        if self.pending_maximize.is_none() && self.maximized {
+            self.pending_inner_size = None;
         }
         if let Some(size) = self.pending_inner_size.filter(|_| !self.maximized) {
             self.pending_inner_size = None;
@@ -288,6 +291,49 @@ fn draw(ui: &Ui, p: &Palette, logo: TextureId, state: &mut NavbarState) -> Navba
     }
 }
 
+pub(crate) fn resize_edges(ctx: &egui::Context, navbar: &NavbarLayout, state: &NavbarState) {
+    if !state.can_move_or_resize()
+        || ctx.is_using_pointer()
+        || ctx.dragged_id().is_some()
+        || egui::Popup::is_any_open(ctx)
+    {
+        return;
+    }
+    let edge = ctx.viewport_rect();
+    let inner = edge.shrink(RESIZE_MARGIN);
+    let pos = ctx
+        .pointer_latest_pos()
+        .filter(|&pos| edge.contains(pos) && !inner.contains(pos));
+    let Some(pos) = pos else { return };
+    if navbar
+        .tab_rects
+        .iter()
+        .chain(&navbar.control_rects)
+        .any(|r| r.contains(pos))
+    {
+        return;
+    }
+    let (left, right) = (pos.x < inner.left(), pos.x > inner.right());
+    let (top, bottom) = (pos.y < inner.top(), pos.y > inner.bottom());
+    use CursorIcon::{ResizeHorizontal, ResizeNeSw, ResizeNwSe, ResizeVertical};
+    use ResizeDirection::*;
+    let (direction, cursor) = match (top, bottom, left, right) {
+        (true, _, true, _) => (NorthWest, ResizeNwSe),
+        (true, _, _, true) => (NorthEast, ResizeNeSw),
+        (_, true, true, _) => (SouthWest, ResizeNeSw),
+        (_, true, _, true) => (SouthEast, ResizeNwSe),
+        (true, _, _, _) => (North, ResizeVertical),
+        (_, true, _, _) => (South, ResizeVertical),
+        (_, _, true, _) => (West, ResizeHorizontal),
+        (_, _, _, true) => (East, ResizeHorizontal),
+        _ => return,
+    };
+    ctx.set_cursor_icon(cursor);
+    if ctx.input(|input| input.pointer.button_pressed(PointerButton::Primary)) {
+        ctx.send_viewport_cmd(ViewportCommand::BeginResize(direction));
+    }
+}
+
 fn hover_style(p: &Palette, response: &egui::Response) -> Option<(Color32, Color32)> {
     (response.hovered() || response.has_focus() || response.is_pointer_button_down_on())
         .then_some((p.bg_panel_2, p.line_strong))
@@ -420,6 +466,24 @@ mod tests {
             assert!(viewport_frame(&ctx, Some(false), |ctx| state.sync_viewport(ctx)).is_empty());
             assert!(state.maximized);
         }
+        assert!(viewport_frame(&ctx, Some(false), |ctx| state.sync_viewport(ctx)).is_empty());
+        assert!(state.can_move_or_resize());
+    }
+
+    #[test]
+    fn an_expired_restore_drops_the_preset_size_before_a_manual_restore() {
+        let ctx = egui::Context::default();
+        let mut state = NavbarState::new(Tab::Settings, true);
+        assert_eq!(
+            viewport_frame(&ctx, Some(true), |ctx| {
+                state.set_preset(ctx, false, vec2(680.0, 480.0));
+            }),
+            [ViewportCommand::Maximized(false)]
+        );
+        for _ in 0..MAXIMIZE_FRAME_BUDGET {
+            assert!(viewport_frame(&ctx, Some(true), |ctx| state.sync_viewport(ctx)).is_empty());
+        }
+        assert!(state.maximized);
         assert!(viewport_frame(&ctx, Some(false), |ctx| state.sync_viewport(ctx)).is_empty());
         assert!(state.can_move_or_resize());
     }

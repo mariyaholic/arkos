@@ -1,5 +1,6 @@
 //! Bounded-worker iterative directory walker streaming batches into SQLite.
 
+use super::SnapshotWriter;
 use crate::db::map_db_err;
 use crate::exit::{Error, Result};
 use crate::progress::Reporter;
@@ -164,10 +165,7 @@ pub fn walk_into_snapshot(
     filter: ScanFilter<'_>,
     progress: &mut Reporter,
 ) -> Result<WalkStats> {
-    fs::symlink_metadata(to_os_open_path(root)).map_err(|source| Error::Io {
-        context: "stat scan root",
-        source,
-    })?;
+    fs::symlink_metadata(to_os_open_path(root)).map_err(Error::io("stat scan root"))?;
     let root_name = root_name(root, &normalize_display_path(root));
     let ctx = WalkCtx {
         queue: WorkQueue::new(WorkItem {
@@ -223,10 +221,9 @@ impl WalkCtx<'_> {
             Ok(())
         });
         let result = worker.unwrap_or_else(|_| {
-            Err(Error::Io {
-                context: "walk directory worker",
-                source: io::Error::other("worker panicked"),
-            })
+            Err(Error::io("walk directory worker")(io::Error::other(
+                "worker panicked",
+            )))
         });
         if let Err(error) = result {
             self.queue.cancel();
@@ -254,12 +251,7 @@ impl WalkCtx<'_> {
                 batch.denied += 1;
                 return Ok((batch, Vec::new()));
             }
-            Err(source) => {
-                return Err(Error::Io {
-                    context: "read directory",
-                    source,
-                });
-            }
+            Err(source) => return Err(Error::io("read directory")(source)),
         };
 
         let mut children = Vec::new();
@@ -342,12 +334,6 @@ impl WalkCtx<'_> {
     }
 }
 
-pub(super) const INSERT_DIR: &str =
-    "INSERT INTO arkos_dirs(snapshot_id, parent_id, path, name, depth, mtime, bytes, files)
-     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)";
-pub(super) const INSERT_FILE: &str =
-    "INSERT INTO arkos_files(snapshot_id, dir_id, name, size, mtime, ext) VALUES(?1, ?2, ?3, ?4, ?5, ?6)";
-
 fn consume_and_insert(
     conn: &mut Connection,
     snapshot_id: i64,
@@ -355,15 +341,14 @@ fn consume_and_insert(
     progress: &mut Reporter,
 ) -> Result<WalkStats> {
     let mut stats = WalkStats::default();
-    let mut token_to_id = HashMap::<u64, (i64, usize)>::with_capacity(WRITER_QUEUE_CAPACITY);
+    let mut token_to_id: HashMap<u64, (i64, usize)> = HashMap::with_capacity(WRITER_QUEUE_CAPACITY);
 
     loop {
         let tx = conn.transaction().map_err(map_db_err)?;
         let since = Instant::now();
         let mut ops = 0;
         let finished = {
-            let mut insert_dir = tx.prepare_cached(INSERT_DIR).map_err(map_db_err)?;
-            let mut insert_file = tx.prepare_cached(INSERT_FILE).map_err(map_db_err)?;
+            let mut writer = SnapshotWriter::new(&tx)?;
             loop {
                 let Ok(batch) = rx.recv() else { break true };
                 let batch = batch?;
@@ -380,26 +365,30 @@ fn consume_and_insert(
                 });
                 let dir_bytes: i64 = batch.files.iter().map(|f| f.size).sum();
                 let dir_files = batch.files.len();
-                insert_dir
-                    .execute(params![
-                        snapshot_id,
-                        parent_id,
-                        normalize_display_path(&batch.item.path),
-                        batch.item.name,
-                        batch.item.depth,
-                        batch.mtime,
-                        dir_bytes,
-                        dir_files as i64
-                    ])
-                    .map_err(map_db_err)?;
-                let dir_id = tx.last_insert_rowid();
+                let item = batch.item;
+                let path = normalize_display_path(&item.path);
+                let dir_id = writer.insert_dir(params![
+                    snapshot_id,
+                    parent_id,
+                    path,
+                    item.name,
+                    item.depth,
+                    batch.mtime,
+                    dir_bytes,
+                    dir_files as i64,
+                ])?;
                 if batch.children > 0 {
-                    token_to_id.insert(batch.item.token, (dir_id, batch.children));
+                    token_to_id.insert(item.token, (dir_id, batch.children));
                 }
                 for f in batch.files {
-                    insert_file
-                        .execute(params![snapshot_id, dir_id, f.name, f.size, f.mtime, f.ext])
-                        .map_err(map_db_err)?;
+                    writer.insert_file(params![
+                        snapshot_id,
+                        dir_id,
+                        f.name,
+                        f.size,
+                        f.mtime,
+                        f.ext
+                    ])?;
                 }
                 stats.denied += batch.denied;
                 stats.skipped += batch.skipped;

@@ -42,22 +42,15 @@ fn failed_and_abandoned_rows_are_always_candidates() {
     // A different root with a single failure and no completed snapshot is a candidate too.
     let lone_failed = insert(c, "C:", "C:\\Other", "failed", 5);
 
-    let ids: Vec<i64> = plan_prune(c, None, 2)
-        .unwrap()
-        .iter()
-        .map(|p| p.id)
-        .collect();
-    assert!(ids.contains(&old_failed));
-    assert!(ids.contains(&old_abandoned));
-    assert!(ids.contains(&new_failed));
-    assert!(ids.contains(&lone_failed));
-    assert_eq!(ids.len(), 4);
+    let plan = plan_prune(c, None, 2).unwrap();
+    let mut ids: Vec<_> = plan.iter().map(|p| p.id).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, [old_failed, old_abandoned, new_failed, lone_failed]);
 }
 
 #[test]
 fn html_report_carries_the_size_note() {
-    let mut env = Env::new("note");
-    let tree = tree(&env.root, &[("a.bin", 3)]);
+    let (mut env, tree) = Env::with_tree("note", &[("a.bin", 3)]);
     let s = env.scan(&tree);
     let html = render_tree_html(&env.conn, s.snapshot_id, 4).unwrap();
     assert!(html.contains(SIZE_NOTE), "note missing");
@@ -78,16 +71,14 @@ fn scan_text_prints_the_note_and_json_names_the_basis() {
 
 #[test]
 fn scan_stores_compound_archive_extensions_whole() {
-    let mut env = Env::new("ext");
-    let tree = tree(
-        &env.root,
-        &[
-            ("backup.tar.gz", 1),
-            ("pack.TAR.ZST", 1),
-            ("notes.txt", 1),
-            (".tar.gz", 1),
-        ],
-    );
+    let cases = [
+        ("backup.tar.gz", "tar.gz"),
+        ("pack.TAR.ZST", "tar.zst"),
+        ("notes.txt", "txt"),
+        (".tar.gz", "gz"),
+    ];
+    let files: Vec<_> = cases.iter().map(|&(name, _)| (name, 1)).collect();
+    let (mut env, tree) = Env::with_tree("ext", &files);
     let id = env.scan(&tree).snapshot_id;
     let rows: Vec<(String, Option<String>)> = rows(
         &env.conn,
@@ -95,9 +86,8 @@ fn scan_stores_compound_archive_extensions_whole() {
         [id],
         |r| Ok((r.get(0)?, r.get(1)?)),
     );
-    let ext = |n: &str| rows.iter().find(|r| r.0 == n).unwrap().1.clone();
-    assert_eq!(ext("backup.tar.gz").as_deref(), Some("tar.gz"));
-    assert_eq!(ext("pack.TAR.ZST").as_deref(), Some("tar.zst"));
-    assert_eq!(ext("notes.txt").as_deref(), Some("txt"));
-    assert_eq!(ext(".tar.gz").as_deref(), Some("gz"));
+    for (name, ext) in cases {
+        let row = rows.iter().find(|r| r.0 == name).unwrap();
+        assert_eq!(row.1.as_deref(), Some(ext), "{name}");
+    }
 }

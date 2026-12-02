@@ -47,6 +47,7 @@ impl Rect {
     }
 }
 
+#[derive(Default)]
 pub struct Rendered {
     pub svg: String,
     /// Rectangles emitted, headers and file blocks included.
@@ -111,9 +112,7 @@ struct Ctx<'a> {
     rows: &'a [DirRow],
     children: HashMap<i64, Vec<usize>>,
     max_depth: i32,
-    svg: String,
-    rects: usize,
-    top: Vec<(usize, usize)>,
+    rendered: Rendered,
 }
 
 impl Ctx<'_> {
@@ -155,9 +154,9 @@ impl Ctx<'_> {
     }
 
     fn emit_rect(&mut self, r: Rect, class: &str, title: &str) {
-        self.rects += 1;
+        self.rendered.rects += 1;
         let _ = writeln!(
-            self.svg,
+            self.rendered.svg,
             "<rect class=\"{class}\" x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\"><title>{}</title></rect>",
             r.x,
             r.y,
@@ -178,7 +177,7 @@ impl Ctx<'_> {
             name.to_owned()
         };
         let _ = writeln!(
-            self.svg,
+            self.rendered.svg,
             "<text class=\"hd\" x=\"{:.1}\" y=\"{:.1}\">{}</text>",
             r.x + 3.0,
             r.y + 10.5,
@@ -186,24 +185,14 @@ impl Ctx<'_> {
         );
     }
 
-    fn emit_files(&mut self, idx: usize, rect: Rect, bytes: i64, class: &str) {
-        let title = format!(
-            "{} · files here · {}",
-            self.rows[idx].path,
-            format_size(bytes)
-        );
-        self.emit_rect(rect, class, &title);
-    }
-
     fn place(&mut self, idx: usize, r: Rect, level: i32, color: usize) {
         let row = &self.rows[idx];
         let title = format!("{} · {}", row.path, format_size(row.bytes));
-        let name = row.name.clone();
         let class = format!("c{color} l{}", level.min(5));
         self.emit_rect(r, &class, &title);
         let labelled = r.w >= LABEL_MIN_W && r.h >= LABEL_MIN_H;
         if labelled {
-            self.emit_label(r, &name);
+            self.emit_label(r, &row.name);
         }
         if level >= self.max_depth {
             return;
@@ -231,7 +220,7 @@ impl Ctx<'_> {
                     rank += 1;
                     if visible {
                         if color.is_none() {
-                            self.top.push((index, tile_color));
+                            self.rendered.top.push((index, tile_color));
                         }
                         self.place(index, rect, level, tile_color);
                     }
@@ -241,7 +230,9 @@ impl Ctx<'_> {
                         || "cf f l1".to_owned(),
                         |c| format!("c{c} f l{}", level.min(5)),
                     );
-                    self.emit_files(parent, rect, bytes, &class);
+                    let path = &self.rows[parent].path;
+                    let size = format_size(bytes);
+                    self.emit_rect(rect, &class, &format!("{path} · files here · {size}"));
                 }
                 Item::Files => {}
             }
@@ -265,20 +256,17 @@ pub fn render(rows: &[DirRow], max_depth: i32) -> Option<Rendered> {
         rows,
         children,
         max_depth,
-        svg: String::with_capacity(64 * 1024),
-        rects: 0,
-        top: Vec::new(),
+        rendered: Rendered {
+            svg: String::with_capacity(64 * 1024),
+            ..Rendered::default()
+        },
     };
     let items = ctx.items(root);
     if items.is_empty() {
         return None;
     }
     ctx.place_children(root, Rect::new(0.0, 0.0, VIEW_W, VIEW_H), 1, None, items);
-    Some(Rendered {
-        svg: ctx.svg,
-        rects: ctx.rects,
-        top: ctx.top,
-    })
+    Some(ctx.rendered)
 }
 
 #[cfg(test)]

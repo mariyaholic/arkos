@@ -254,16 +254,14 @@ pub fn write_tree_file(
     max_depth: i32,
 ) -> Result<()> {
     let html = render_tree_html(conn, snapshot_id, max_depth)?;
-    let mut file = create_new_file(
+    create_new_file(
         out_path,
         true,
         "output file already exists",
         "create treemap html",
-    )?;
-    file.write_all(html.as_bytes()).map_err(|source| Error::Io {
-        context: "write treemap html",
-        source,
-    })
+    )?
+    .write_all(html.as_bytes())
+    .map_err(Error::io("write treemap html"))
 }
 
 #[cfg(test)]
@@ -285,11 +283,15 @@ mod tests {
 
     #[test]
     fn relative_strips_the_root_only_at_a_separator() {
-        assert_eq!(relative(r"C:\a\b", r"C:\a"), "b");
-        assert_eq!(relative(r"C:\", r"C:\"), ".");
-        assert_eq!(relative(r"C:\a", r"C:\a\"), ".");
-        assert_eq!(relative(r"C:\ab\c", r"C:\a"), r"C:\ab\c");
-        assert_eq!(relative(r"C:\x\y.txt", r"C:\"), r"x\y.txt");
+        for (path, root, label) in [
+            (r"C:\a\b", r"C:\a", "b"),
+            (r"C:\", r"C:\", "."),
+            (r"C:\a", r"C:\a\", "."),
+            (r"C:\ab\c", r"C:\a", r"C:\ab\c"),
+            (r"C:\x\y.txt", r"C:\", r"x\y.txt"),
+        ] {
+            assert_eq!(relative(path, root), label);
+        }
     }
 
     #[test]

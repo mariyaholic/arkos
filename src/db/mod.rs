@@ -27,7 +27,7 @@ pub fn open_with(
     writable: bool,
     harden: bool,
 ) -> Result<Connection> {
-    Ok(open_ledger(path, busy_timeout_ms, writable, harden)?.0)
+    open_ledger(path, busy_timeout_ms, writable, harden)
 }
 
 fn open_ledger(
@@ -35,7 +35,7 @@ fn open_ledger(
     busy_timeout_ms: u64,
     writable: bool,
     harden: bool,
-) -> Result<(Connection, u32)> {
+) -> Result<Connection> {
     let flags = if writable {
         fs::create_dir_all(parent_dir(path)).map_err(Error::io("create ledger directory"))?;
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE
@@ -69,7 +69,7 @@ fn open_ledger(
 
     conn.execute_batch("PRAGMA cache_size=-4096; PRAGMA mmap_size=0; PRAGMA temp_store=FILE;")
         .map_err(map_db_err)?;
-    Ok((conn, ver))
+    Ok(conn)
 }
 
 fn enable_wal(conn: &Connection, timeout: Duration) -> Result<()> {
@@ -152,11 +152,15 @@ pub fn open_read(path: &Path, busy_timeout_ms: u64) -> Result<Option<Connection>
     if !path.try_exists().map_err(Error::io("open ledger"))? {
         return Ok(None);
     }
-    let (conn, ver) = open_ledger(path, busy_timeout_ms, false, false)?;
-    if ver == 0 && arkos_tables_exist(&conn)? {
-        return Err(inconsistent());
-    }
-    Ok((ver >= ARKOS_MIGRATION && table_exists(&conn, "arkos_snapshots")?).then_some(conn))
+    let conn = open(path, busy_timeout_ms, false)?;
+    let initialized = read_tx(&conn, || {
+        let ver = version(&conn)?;
+        if ver == 0 && arkos_tables_exist(&conn)? {
+            return Err(inconsistent());
+        }
+        Ok(ver >= ARKOS_MIGRATION && table_exists(&conn, "arkos_snapshots")?)
+    })?;
+    Ok(initialized.then_some(conn))
 }
 
 fn table_exists(conn: &Connection, table: &str) -> Result<bool> {
@@ -256,28 +260,38 @@ pub struct DbInfo {
 }
 
 pub fn info(conn: &Connection) -> Result<DbInfo> {
-    let mut counts = BTreeMap::new();
-    for table in ["arkos_snapshots", "arkos_dirs", "arkos_files"] {
-        if table_exists(conn, table)? {
-            let n: i64 =
-                conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?;
-            counts.insert(table.to_owned(), n);
+    read_tx(conn, || {
+        let mut counts = BTreeMap::new();
+        for table in ["arkos_snapshots", "arkos_dirs", "arkos_files"] {
+            if table_exists(conn, table)? {
+                let n = conn
+                    .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                    .map_err(map_db_err)?;
+                counts.insert(table.to_owned(), n);
+            }
         }
-    }
-    let path = conn.path().filter(|s| !s.is_empty()).map(str::to_owned);
-    let wal_path = path.as_ref().map(|path| format!("{path}-wal"));
-    let pragma = |name| conn.pragma_query_value(None, name, |r| r.get(0));
-    let wal_bytes = file_size(wal_path.as_deref())?;
-    Ok(DbInfo {
-        db_bytes: file_size(path.as_deref())?,
-        path,
-        user_version: conn.pragma_query_value(None, "user_version", |r| r.get(0))?,
-        sqlite_version: conn.query_row("SELECT sqlite_version()", [], |r| r.get(0))?,
-        wal_bytes,
-        page_size: pragma("page_size")?,
-        page_count: pragma("page_count")?,
-        freelist_count: pragma("freelist_count")?,
-        counts,
+        let path = conn.path().filter(|s| !s.is_empty()).map(str::to_owned);
+        let wal_path = path.as_ref().map(|path| format!("{path}-wal"));
+        let pragma = |name| {
+            conn.pragma_query_value(None, name, |r| r.get(0))
+                .map_err(map_db_err)
+        };
+        let wal_bytes = file_size(wal_path.as_deref())?;
+        Ok(DbInfo {
+            db_bytes: file_size(path.as_deref())?,
+            path,
+            user_version: conn
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .map_err(map_db_err)?,
+            sqlite_version: conn
+                .query_row("SELECT sqlite_version()", [], |r| r.get(0))
+                .map_err(map_db_err)?,
+            wal_bytes,
+            page_size: pragma("page_size")?,
+            page_count: pragma("page_count")?,
+            freelist_count: pragma("freelist_count")?,
+            counts,
+        })
     })
 }
 
@@ -295,4 +309,44 @@ fn file_size(path: Option<&str>) -> Result<u64> {
     Ok(ignore_missing(fs::metadata(path))
         .map_err(Error::io("read ledger size"))?
         .map_or(0, |meta| meta.len()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::paths::TempDir;
+
+    #[test]
+    fn info_reports_busy_under_an_exclusive_lock() {
+        let dir = TempDir::new("arkos-db-test");
+        let path = dir.path.join("ledger.sqlite");
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .pragma_update(None, "journal_mode", "DELETE")
+            .unwrap();
+        migrate(&writer).unwrap();
+        let reader = Connection::open(&path).unwrap();
+        reader.busy_timeout(Duration::ZERO).unwrap();
+        writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let error = info(&reader).unwrap_err();
+        assert!(matches!(error, Error::Busy(_)));
+        assert_eq!(error.exit().code(), 6);
+        writer.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(info(&reader).unwrap().counts["arkos_snapshots"], 0);
+    }
+
+    #[test]
+    fn info_reports_busy_when_the_schema_can_be_read_but_a_table_is_locked() {
+        let dir = TempDir::new("arkos-db-test");
+        let path = dir.path.join("ledger.sqlite");
+        let flags = OpenFlags::default() | OpenFlags::SQLITE_OPEN_SHARED_CACHE;
+        let writer = Connection::open_with_flags(&path, flags).unwrap();
+        migrate(&writer).unwrap();
+        let reader = Connection::open_with_flags(&path, flags).unwrap();
+        writer
+            .execute_batch("BEGIN IMMEDIATE; UPDATE arkos_snapshots SET label = NULL")
+            .unwrap();
+        assert!(table_exists(&reader, "arkos_snapshots").unwrap());
+        assert!(matches!(info(&reader), Err(Error::Busy(_))));
+    }
 }

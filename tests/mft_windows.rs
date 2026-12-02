@@ -2,8 +2,6 @@
 //! prompt on an NTFS volume, so it is ignored by default:
 //!
 //! `cargo test --release --test mft_windows -- --ignored`
-//!
-//! This test has not been run: the build host for this change has no Windows machine.
 #![cfg(windows)]
 
 mod support;
@@ -31,22 +29,12 @@ fn snapshot_row(conn: &Connection, root: &str, mode: &str) -> i64 {
 /// `(directory relative to the tree, file name, size)` for files under `tree`.
 fn files_under(conn: &Connection, snapshot: i64, tree: &str) -> BTreeSet<(String, String, i64)> {
     let prefix = tree.trim_end_matches('\\').to_lowercase();
-    let mut stmt = conn
-        .prepare(
-            "SELECT d.path, f.name, f.size FROM arkos_files f
-             JOIN arkos_dirs d ON d.id = f.dir_id WHERE f.snapshot_id = ?1",
-        )
-        .unwrap();
-    let rows = stmt
-        .query_map([snapshot], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-            ))
-        })
-        .unwrap();
-    rows.map(|r| r.unwrap())
+    let sql = "SELECT d.path, f.name, f.size FROM arkos_files f
+               JOIN arkos_dirs d ON d.id = f.dir_id WHERE f.snapshot_id = ?1";
+    let rows: Vec<(String, String, i64)> = support::rows(conn, sql, [snapshot], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+    });
+    rows.into_iter()
         .filter(|(dir, _, _)| dir.to_lowercase().starts_with(&prefix))
         .map(|(dir, name, size)| {
             (

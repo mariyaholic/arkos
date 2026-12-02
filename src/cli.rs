@@ -12,11 +12,13 @@ use crate::logging::Logger;
 use crate::paths::{create_new_file, PathEnvironment, Paths};
 use crate::probe::{build_probe_doc, running_scans, status_probe_exit_with_locks};
 use crate::progress::Reporter;
-use crate::scan::{run_scan_with_progress, scan_with_finish, ScanMode};
+use crate::scan::{
+    growth_summary, list_snapshots, run_scan_with_progress, run_scheduled_scan, ScanMode,
+};
 use crate::schedule::{self, Outcome, Plan, RunRecord, State};
 use crate::search::{search_snapshot, SearchOptions};
 use crate::stats::query_stats;
-use crate::top::{collect_rows, query_top_filtered, TopBy};
+use crate::top::{query_top_filtered, TopBy};
 use crate::tree::write_tree_file;
 use crate::update::{
     available_update, install_update, run_manual_check_with_prerelease, SemVer, UpdateCheckMode,
@@ -24,7 +26,7 @@ use crate::update::{
 };
 use crate::volumes::volume_key;
 use clap::{Parser, Subcommand};
-use rusqlite::{params, Connection};
+use rusqlite::Connection;
 use serde::Serialize;
 use serde_json::json;
 use std::io::{self, Write};
@@ -52,22 +54,32 @@ macro_rules! commands {
     ($(enum $enum:ident {
         $(
             $(#[$doc:meta])* $variant:ident
-            $( [$($sub:ident: $sub_ty:ty),*] )?
-            $( $( ($($pos:ident: $pos_ty:ty),*) )? { $($arg:ident: $ty:ty $(=> ($($attrs:tt)*))?,)* } )?
+            $( [$sub:ident: $sub_ty:ty] )?
+            $( $args:ident $( ($($pos:ident: $pos_ty:ty),*) )? {
+                $($arg:ident: $ty:ty $(=> ($($attrs:tt)*))?,)*
+            } )?
         ),* $(,)?
     })*) => {
         $(
             #[derive(Debug, Subcommand)]
             enum $enum {
-                $($(#[$doc])* $variant
-                    $({$(#[command(subcommand)] $sub: $sub_ty,)*})?
-                    $({$($($pos: $pos_ty,)*)? $(
+                $(
+                    $(#[$doc])* $variant
+                    $({#[command(subcommand)] $sub: $sub_ty})?
+                    $(($args))?
+                ),*
+            }
+            $($(
+                #[derive(Debug, clap::Args)]
+                struct $args {
+                    $($($pos: $pos_ty,)*)?
+                    $(
                         #[arg(long)]
                         $(#[arg($($attrs)*)])?
                         $arg: $ty,
-                    )*})?
-                ),*
-            }
+                    )*
+                }
+            )?)*
         )*
     };
 }
@@ -75,7 +87,7 @@ macro_rules! commands {
 commands! {
     enum ScheduleAction {
         /// Register a daily or weekly quiet snapshot in Windows Task Scheduler.
-        Install {
+        Install InstallArgs {
             volume: String => (help = "Drive letter or folder to scan."),
             path: Option<PathBuf> => (help = "Limit the scan to a subfolder."),
             every: schedule::Every => (value_enum, default_value_t = schedule::Every::Daily),
@@ -86,11 +98,11 @@ commands! {
         /// Remove the task and keep its snapshots.
         Remove,
         /// Show the scheduled plan, task registration and last run.
-        Status {
+        Status ScheduleStatusArgs {
             json: bool,
         },
         /// Take a quiet snapshot now and prune to --keep. The task runs this command.
-        Run {
+        Run RunArgs {
             volume: String,
             path: Option<PathBuf>,
             keep: Option<u32>,
@@ -100,7 +112,7 @@ commands! {
 
     enum Command {
         /// Scan a volume or folder into shimatsu.sqlite.
-        Scan {
+        Scan ScanArgs {
             volume: String,
             path: Option<PathBuf>,
             label: Option<String>,
@@ -110,20 +122,20 @@ commands! {
             json: bool,
         },
         /// List snapshots newest first.
-        List {
+        List ListArgs {
             volume: Option<String>,
             limit: usize => (default_value_t = 20),
             json: bool,
         },
         /// Compare two completed snapshots.
-        Diff (a: i64, b: i64) {
+        Diff DiffArgs (a: i64, b: i64) {
             min_size: i64 => (default_value_t = 0),
             top: usize => (default_value_t = 50),
             out: Option<PathBuf>,
             json: bool,
         },
         /// Show folder growth between snapshots of the same root. Defaults to the newest pair.
-        Alerts {
+        Alerts AlertsArgs {
             volume: Option<String>,
             root: Option<String> => (help = "Scan root as shown by arkos list."),
             from: Option<i64> => (requires = "to"),
@@ -134,7 +146,7 @@ commands! {
             json: bool,
         },
         /// Show the largest, oldest or most populated entries.
-        Top {
+        Top TopArgs {
             snapshot: i64,
             by: TopBy => (value_enum, default_value_t = TopBy::Size),
             dirs: bool,
@@ -143,7 +155,7 @@ commands! {
             json: bool,
         },
         /// Export a completed snapshot to RFC 4180 CSV.
-        Export {
+        Export ExportArgs {
             snapshot: i64,
             dirs: bool,
             min_size: i64 => (default_value_t = 0),
@@ -152,7 +164,7 @@ commands! {
             out: Option<PathBuf> => (help = "CSV destination. Defaults to stdout."),
         },
         /// Find files or folders by glob or substring.
-        Search (pattern: String) {
+        Search SearchArgs (pattern: String) {
             snapshot: i64,
             dirs: bool,
             ext: Option<String>,
@@ -162,13 +174,13 @@ commands! {
             json: bool,
         },
         /// Show extension and file age statistics.
-        Stats {
+        Stats StatsArgs {
             snapshot: i64,
             top_ext: usize => (default_value_t = 15),
             json: bool,
         },
         /// Export a self-contained HTML treemap.
-        Tree {
+        Tree TreeArgs {
             snapshot: i64,
             out: PathBuf,
             depth: i32 => (default_value_t = 4),
@@ -176,7 +188,7 @@ commands! {
         /// Manage scheduled quiet snapshots.
         Schedule [action: ScheduleAction],
         /// Open the desktop panel.
-        Panel {
+        Panel PanelArgs {
             theme: Option<String> => (help = "Dark or light theme override."),
             preset: Option<String> => (visible_alias = "size", alias = "window-preset", help = "Window preset override (compact, standard, wide, maximized)."),
             snapshot: Option<i64> => (help = "Completed snapshot to open."),
@@ -185,7 +197,7 @@ commands! {
             screenshot: Option<PathBuf> => (value_name = "PNG", help = "Save a PNG and close."),
         },
         /// Keep the newest completed snapshots per volume and root.
-        Prune {
+        Prune PruneArgs {
             keep: Option<u32>,
             volume: Option<String>,
             yes: bool,
@@ -193,14 +205,14 @@ commands! {
             json: bool,
         },
         /// Show ledger health. --probe exits 0, 3, or 6.
-        Status {
+        Status StatusArgs {
             probe: bool,
             json: bool,
         },
         /// Inspect or maintain shimatsu.sqlite.
         Db [action: DbAction],
         /// Check for, configure, or install GitHub Release updates.
-        Update {
+        Update UpdateArgs {
             check: bool => (help = "Check GitHub Releases for a newer version."),
             install: bool => (help = "Verify SHA-256 and run the Windows installer."),
             status: bool => (conflicts_with_all = ["check", "install"], help = "Show cached update state and policy."),
@@ -210,7 +222,7 @@ commands! {
             json: bool,
         },
         /// Show resolved filesystem paths.
-        Paths {
+        Paths PathsArgs {
             json: bool,
         },
         /// Print the M0 capabilities and budgets as JSON.
@@ -218,27 +230,12 @@ commands! {
     }
 
     enum DbAction {
-        Info {
+        Info InfoArgs {
             json: bool,
         },
         Migrate,
         Vacuum,
     }
-}
-
-#[derive(Debug, Serialize)]
-struct SnapshotSummary {
-    id: i64,
-    volume: String,
-    root: String,
-    label: Option<String>,
-    mode: String,
-    state: String,
-    started_at: i64,
-    files: i64,
-    dirs: i64,
-    bytes: i64,
-    denied: i64,
 }
 
 fn json_text<T: Serialize>(value: &T) -> Result<String> {
@@ -278,7 +275,7 @@ pub fn run() -> Exit {
 fn try_run() -> Result<Exit> {
     let command = Cli::parse().command;
     #[cfg(not(feature = "panel"))]
-    if matches!(command, Command::Panel { .. }) {
+    if matches!(command, Command::Panel(_)) {
         return Err(Error::Unsupported(
             "the desktop panel requires a build with --features panel".into(),
         ));
@@ -289,9 +286,9 @@ fn try_run() -> Result<Exit> {
     }
     let mut env = PathEnvironment::capture();
     if let Command::Schedule {
-        action: ScheduleAction::Run {
+        action: ScheduleAction::Run(RunArgs {
             home: Some(home), ..
-        },
+        }),
     } = &command
     {
         env.vars
@@ -302,15 +299,7 @@ fn try_run() -> Result<Exit> {
     let config = Config::load(&paths.config)?;
 
     #[cfg(feature = "panel")]
-    if let Command::Panel {
-        theme,
-        preset,
-        snapshot,
-        tab,
-        color,
-        screenshot,
-    } = command
-    {
+    if let Command::Panel(args) = command {
         use crate::config::{PanelTheme, WindowPreset};
         use crate::panel::{self, navbar::Tab};
         use clap::ValueEnum;
@@ -319,28 +308,34 @@ fn try_run() -> Result<Exit> {
             paths,
             config,
             panel::Options {
-                theme: theme.as_deref().map(PanelTheme::parse).transpose()?,
-                preset: preset.as_deref().map(WindowPreset::parse).transpose()?,
-                snapshot,
-                tab: tab
+                theme: args.theme.as_deref().map(PanelTheme::parse).transpose()?,
+                preset: args
+                    .preset
+                    .as_deref()
+                    .map(WindowPreset::parse)
+                    .transpose()?,
+                snapshot: args.snapshot,
+                tab: args
+                    .tab
                     .as_deref()
                     .map(|value| Tab::from_str(value, true))
                     .transpose()
                     .map_err(Error::Cli)?
                     .unwrap_or_default(),
-                map_color: color
+                map_color: args
+                    .color
                     .as_deref()
                     .map(crate::heat::MapColor::parse)
                     .transpose()
                     .map_err(Error::Cli)?
                     .unwrap_or_default(),
-                screenshot,
+                screenshot: args.screenshot,
             },
         )?;
         return Ok(Exit::Ok);
     }
 
-    if let Command::Paths { json } = command {
+    if let Command::Paths(PathsArgs { json }) = command {
         output!(json, paths, {
             println!("home   {}", paths.home.display());
             println!("db     {}", paths.db.display());
@@ -371,17 +366,9 @@ fn try_run() -> Result<Exit> {
     };
 
     match command {
-        Command::Scan {
-            volume,
-            path,
-            label,
-            mode,
-            experimental,
-            excludes,
-            json,
-        } => {
-            if mode == ScanMode::Mft {
-                if !experimental {
+        Command::Scan(args) => {
+            if args.mode == ScanMode::Mft {
+                if !args.experimental {
                     return Err(Error::Cli(
                         "--mode mft is experimental; pass --experimental to use it, or use --mode walk".into(),
                     ));
@@ -394,14 +381,14 @@ fn try_run() -> Result<Exit> {
                 &paths,
                 &config,
                 &logger,
-                &volume,
-                path.as_deref(),
-                label.as_deref(),
-                mode,
-                &excludes,
-                &mut Reporter::auto(json),
+                &args.volume,
+                args.path.as_deref(),
+                args.label.as_deref(),
+                args.mode,
+                &args.excludes,
+                &mut Reporter::auto(args.json),
             )?;
-            output!(json, report, {
+            output!(args.json, report, {
                 println!(
                     "snapshot={} volume={} mode={} dirs={} files={} size={} scan_ms={} rollup_ms={}",
                     report.snapshot_id, report.volume, report.mode, report.dirs, report.files,
@@ -416,42 +403,21 @@ fn try_run() -> Result<Exit> {
             });
         }
         Command::Schedule { action } => schedule_command(action, &paths, &config, &logger, write)?,
-        Command::List {
-            volume,
-            limit,
-            json,
-        } => {
-            let volume = volume.as_deref().map(volume_key).transpose()?;
+        Command::List(args) => {
+            let volume = args.volume.as_deref().map(volume_key).transpose()?;
             let rows = read()?
-                .map(|conn| list_snapshots(&conn, volume.as_deref(), limit))
+                .map(|conn| list_snapshots(&conn, volume.as_deref(), args.limit))
                 .transpose()?
                 .unwrap_or_default();
-            output!(json, rows, {
+            output!(args.json, rows, {
                 for r in rows {
-                    println!(
-                        "#{:<4} {:<6} {:<10} {:<5} {:>10} files {:>11}  denied={}  {}",
-                        r.id,
-                        r.volume,
-                        r.state,
-                        r.mode,
-                        r.files,
-                        format_size(r.bytes),
-                        r.denied,
-                        r.root
-                    );
+                    println!("{r}");
                 }
             });
         }
-        Command::Diff {
-            a,
-            b,
-            min_size,
-            top,
-            out,
-            json,
-        } => {
-            let report = diff_snapshots(&ledger()?, a, b, min_size, top)?;
-            if let Some(path) = out {
+        Command::Diff(args) => {
+            let report = diff_snapshots(&ledger()?, args.a, args.b, args.min_size, args.top)?;
+            if let Some(path) = args.out {
                 let text = json_text(&report)?;
                 create_new_file(
                     &path,
@@ -460,12 +426,9 @@ fn try_run() -> Result<Exit> {
                     "create diff output",
                 )?
                 .write_all(text.as_bytes())
-                .map_err(|source| Error::Io {
-                    context: "write diff output",
-                    source,
-                })?;
+                .map_err(Error::io("write diff output"))?;
             } else {
-                output!(json, report, {
+                output!(args.json, report, {
                     println!(
                         "diff #{} -> #{} ({})",
                         report.snapshot_a, report.snapshot_b, report.volume
@@ -490,21 +453,12 @@ fn try_run() -> Result<Exit> {
                 });
             }
         }
-        Command::Alerts {
-            volume,
-            root,
-            from,
-            to,
-            min_bytes,
-            min_percent,
-            limit,
-            json,
-        } => {
+        Command::Alerts(args) => {
             let conn = ledger()?;
-            let volume = volume.as_deref().map(volume_key).transpose()?;
-            let (a, b) = match from.zip(to) {
+            let volume = args.volume.as_deref().map(volume_key).transpose()?;
+            let (a, b) = match args.from.zip(args.to) {
                 Some(pair) => pair,
-                None => alerts::latest_pair(&conn, volume.as_deref(), root.as_deref())?
+                None => alerts::latest_pair(&conn, volume.as_deref(), args.root.as_deref())?
                     .ok_or_else(|| Error::Input(
                         "growth alerts need two completed snapshots of the same volume and root".into()
                     ))?,
@@ -514,12 +468,12 @@ fn try_run() -> Result<Exit> {
                 a,
                 b,
                 alerts::AlertOptions {
-                    min_bytes: min_bytes.unwrap_or(config.alert_min_bytes),
-                    min_percent: min_percent.unwrap_or(config.alert_min_percent),
-                    limit,
+                    min_bytes: args.min_bytes.unwrap_or(config.alert_min_bytes),
+                    min_percent: args.min_percent.unwrap_or(config.alert_min_percent),
+                    limit: args.limit,
                 },
             )?;
-            output!(json, report, {
+            output!(args.json, report, {
                 let size = format_size(report.min_bytes);
                 println!(
                     "growth #{a} -> #{b} ({} {}), at least {size} and {}%",
@@ -543,78 +497,58 @@ fn try_run() -> Result<Exit> {
                 }
             });
         }
-        Command::Top {
-            snapshot,
-            by,
-            dirs,
-            ext,
-            limit,
-            json,
-        } => {
-            let items = query_top_filtered(&ledger()?, snapshot, dirs, by, ext.as_deref(), limit)?;
-            output!(json, items, {
+        Command::Top(args) => {
+            let items = query_top_filtered(
+                &ledger()?,
+                args.snapshot,
+                args.dirs,
+                args.by,
+                args.ext.as_deref(),
+                args.limit,
+            )?;
+            output!(args.json, items, {
                 for item in items {
                     println!("{:>11}  {}", format_size(item.bytes), item.path);
                 }
             });
         }
-        Command::Export {
-            snapshot,
-            dirs,
-            min_size,
-            ext,
-            limit,
-            out,
-        } => {
+        Command::Export(args) => {
             let conn = ledger()?;
             let opts = ExportOptions {
-                dirs,
-                min_size,
-                ext,
-                limit,
+                dirs: args.dirs,
+                min_size: args.min_size,
+                ext: args.ext,
+                limit: args.limit,
             };
-            if let Some(path) = out {
-                let rows = export_csv_file(&conn, snapshot, &opts, &path)?;
+            if let Some(path) = args.out {
+                let rows = export_csv_file(&conn, args.snapshot, &opts, &path)?;
                 println!("exported {rows} row(s) to {}", path.display());
             } else {
-                write_csv(&conn, snapshot, &opts, io::stdout().lock())?;
+                write_csv(&conn, args.snapshot, &opts, io::stdout().lock())?;
             }
         }
-        Command::Search {
-            snapshot,
-            pattern,
-            dirs,
-            ext,
-            min_size,
-            max_size,
-            limit,
-            json,
-        } => {
+        Command::Search(args) => {
             let hits = search_snapshot(
                 &ledger()?,
-                snapshot,
+                args.snapshot,
                 &SearchOptions {
-                    pattern,
-                    dirs,
-                    ext,
-                    min_size,
-                    max_size,
-                    limit,
+                    pattern: args.pattern,
+                    dirs: args.dirs,
+                    ext: args.ext,
+                    min_size: args.min_size,
+                    max_size: args.max_size,
+                    limit: args.limit,
                 },
             )?;
-            output!(json, hits, {
+            output!(args.json, hits, {
                 for hit in hits {
                     println!("{:>11}  {}", format_size(hit.bytes), hit.path);
                 }
             });
         }
-        Command::Stats {
-            snapshot,
-            top_ext,
-            json,
-        } => {
-            let stats = query_stats(&ledger()?, snapshot, top_ext)?;
-            output!(json, stats, {
+        Command::Stats(args) => {
+            let stats = query_stats(&ledger()?, args.snapshot, args.top_ext)?;
+            output!(args.json, stats, {
                 println!(
                     "snapshot #{} {} ({}) files={} dirs={} size={}",
                     stats.snapshot_id,
@@ -648,32 +582,23 @@ fn try_run() -> Result<Exit> {
                 println!("note: {SIZE_NOTE}");
             });
         }
-        Command::Tree {
-            snapshot,
-            out,
-            depth,
-        } => {
-            write_tree_file(&ledger()?, snapshot, &out, depth)?;
-            println!("wrote treemap {}", out.display());
+        Command::Tree(args) => {
+            write_tree_file(&ledger()?, args.snapshot, &args.out, args.depth)?;
+            println!("wrote treemap {}", args.out.display());
         }
-        Command::Prune {
-            keep,
-            volume,
-            yes,
-            dry_run,
-            json,
-        } => {
-            let keep = check_keep(keep.unwrap_or(config.snapshots_keep))?;
-            let volume = volume.as_deref().map(volume_key).transpose()?;
+        Command::Prune(args) => {
+            let dry_run = args.dry_run;
+            let keep = check_keep(args.keep.unwrap_or(config.snapshots_keep))?;
+            let volume = args.volume.as_deref().map(volume_key).transpose()?;
             let conn = write()?;
-            if yes {
+            if args.yes {
                 let deleted = db::retention::prune_completed(&conn, volume.as_deref(), keep)?;
-                output!(compact json, json!({ "deleted_snapshots": deleted, "keep": keep }), {
+                output!(compact args.json, json!({ "deleted_snapshots": deleted, "keep": keep }), {
                     println!("pruned {deleted} snapshot(s), kept latest {keep} complete per volume and root");
                 });
             } else {
                 let plan = db::retention::plan_prune(&conn, volume.as_deref(), keep)?;
-                output!(compact json, json!({ "dry_run": dry_run, "keep": keep, "candidates": plan }), {
+                output!(compact args.json, json!({ "dry_run": dry_run, "keep": keep, "candidates": plan }), {
                     println!("would delete {} snapshot(s), keeping latest {keep} complete per volume and root", plan.len());
                     for c in &plan {
                         println!("  #{:<4} {:<6} {:>11}  {}", c.id, c.volume, format_size(c.bytes), c.root);
@@ -684,13 +609,15 @@ fn try_run() -> Result<Exit> {
                 }
             }
         }
-        Command::Status { probe, json } => {
+        Command::Status(StatusArgs { probe, json }) => {
             let (code, info, running) = match read()? {
-                Some(conn) => (
-                    status_probe_exit_with_locks(&conn, &paths.locks)?,
-                    db::info(&conn)?,
-                    running_scans(&conn, &paths.locks)?,
-                ),
+                Some(conn) => db::read_tx(&conn, || {
+                    Ok((
+                        status_probe_exit_with_locks(&conn, &paths.locks)?,
+                        db::info(&conn)?,
+                        running_scans(&conn, &paths.locks)?,
+                    ))
+                })?,
                 None => (Exit::Ok, db::info(&empty_ledger()?)?, Vec::new()),
             };
             if json {
@@ -715,7 +642,7 @@ fn try_run() -> Result<Exit> {
             }
         }
         Command::Db { action } => match action {
-            DbAction::Info { json } => {
+            DbAction::Info(InfoArgs { json }) => {
                 let conn = match read()? {
                     Some(conn) => conn,
                     None => empty_ledger()?,
@@ -738,16 +665,8 @@ fn try_run() -> Result<Exit> {
             }
             DbAction::Vacuum => println!("vacuum reclaimed {} bytes", db::vacuum(&write()?)?),
         },
-        Command::Update {
-            check,
-            install,
-            status,
-            set_policy,
-            allow_prerelease,
-            no_prerelease,
-            json,
-        } => {
-            let policy = match set_policy.as_deref() {
+        Command::Update(args) => {
+            let policy = match args.set_policy.as_deref() {
                 Some(value) => {
                     let mode = UpdateCheckMode::parse(value)?;
                     Config::set_update_check_policy(&paths.config, mode)?;
@@ -755,12 +674,15 @@ fn try_run() -> Result<Exit> {
                 }
                 None => config.update_check,
             };
-            let prerelease = (allow_prerelease || no_prerelease).then_some(allow_prerelease);
-            let cached =
-                status || (!check && !install && (set_policy.is_some() || prerelease.is_some()));
-            update_command(&paths, policy, prerelease, cached, install, json)?;
+            let prerelease =
+                (args.allow_prerelease || args.no_prerelease).then_some(args.allow_prerelease);
+            let cached = args.status
+                || (!args.check
+                    && !args.install
+                    && (args.set_policy.is_some() || prerelease.is_some()));
+            update_command(&paths, policy, prerelease, cached, args.install, args.json)?;
         }
-        Command::Paths { .. } | Command::Probe | Command::Panel { .. } => unreachable!(),
+        Command::Paths(_) | Command::Probe | Command::Panel(_) => unreachable!(),
     }
     Ok(Exit::Ok)
 }
@@ -862,31 +784,6 @@ fn empty_ledger() -> Result<Connection> {
     Connection::open_in_memory().map_err(map_db_err)
 }
 
-fn list_snapshots(
-    conn: &Connection,
-    volume: Option<&str>,
-    limit: usize,
-) -> Result<Vec<SnapshotSummary>> {
-    let sql = "SELECT id, volume, root, label, mode, state, started_at, files, dirs, bytes, denied
-               FROM arkos_snapshots WHERE (?2 IS NULL OR volume = ?2)
-               ORDER BY started_at DESC, id DESC LIMIT ?1";
-    collect_rows(conn, sql, params![limit as i64, volume], |r| {
-        Ok(SnapshotSummary {
-            id: r.get(0)?,
-            volume: r.get(1)?,
-            root: r.get(2)?,
-            label: r.get(3)?,
-            mode: r.get(4)?,
-            state: r.get(5)?,
-            started_at: r.get(6)?,
-            files: r.get(7)?,
-            dirs: r.get(8)?,
-            bytes: r.get(9)?,
-            denied: r.get(10)?,
-        })
-    })
-}
-
 fn print_growth(growth: Option<&(i64, usize, alerts::GrowthAlert)>) {
     if let Some((a, count, top)) = growth {
         println!(
@@ -894,28 +791,6 @@ fn print_growth(growth: Option<&(i64, usize, alerts::GrowthAlert)>) {
             format_delta(top.delta_bytes), top.path
         );
     }
-}
-
-fn growth_summary(
-    conn: &Connection,
-    config: &Config,
-    volume: &str,
-    root: &str,
-) -> Option<(i64, usize, alerts::GrowthAlert)> {
-    let (a, b) = alerts::latest_pair(conn, Some(volume), Some(root)).ok()??;
-    let report = alerts::growth_alerts(
-        conn,
-        a,
-        b,
-        alerts::AlertOptions {
-            min_bytes: config.alert_min_bytes,
-            min_percent: config.alert_min_percent,
-            limit: 1,
-        },
-    )
-    .ok()?;
-    let count = report.alerts.len() + report.more;
-    Some((a, count, report.alerts.into_iter().next()?))
 }
 
 fn check_keep(keep: u32) -> Result<u32> {
@@ -936,32 +811,25 @@ fn schedule_command(
     let task = schedule::TASK_NAME;
     let schedule_log = |line: &str| logger.event("schedule", line);
     match action {
-        ScheduleAction::Install {
-            volume,
-            path,
-            every,
-            day,
-            at,
-            keep,
-        } => {
+        ScheduleAction::Install(args) => {
+            let at = schedule::parse_time(&args.at)?;
+            let keep = check_keep(args.keep.unwrap_or(config.snapshots_keep))?;
+            let target = crate::volumes::resolve_target(&args.volume, args.path.as_deref())?;
             let plan = Plan {
-                volume: volume_key(&volume)?,
-                path: path.map(|p| p.to_string_lossy().into_owned()),
-                every,
-                day,
-                at: schedule::parse_time(&at)?,
-                keep: check_keep(keep.unwrap_or(config.snapshots_keep))?,
+                volume: target.volume,
+                path: args
+                    .path
+                    .as_ref()
+                    .map(|_| crate::scan::paths::normalize_display_path(&target.root)),
+                every: args.every,
+                day: args.day,
+                at,
+                keep,
                 home: home.clone(),
-                exe: std::env::current_exe().map_err(|source| Error::Io {
-                    context: "find the arkos executable",
-                    source,
-                })?,
+                exe: std::env::current_exe().map_err(Error::io("find the arkos executable"))?,
             };
             schedule::install(&plan)?;
-            let plan = State::update(home, |state| {
-                state.plan = Some(plan);
-                state.plan.clone().expect("installed plan")
-            })?;
+            State::update(home, |state| state.plan = Some(plan.clone()))?;
             schedule_log(&format!("installed {task}"));
             let when = match plan.every {
                 schedule::Every::Daily => format!("daily after {}", plan.at),
@@ -989,7 +857,7 @@ fn schedule_command(
                 println!("no scheduled snapshot is installed");
             }
         }
-        ScheduleAction::Status { json } => {
+        ScheduleAction::Status(ScheduleStatusArgs { json }) => {
             let State { plan, last_run } = State::load(home)?;
             let registered = schedule::task_exists()?;
             output!(compact json, json!({
@@ -1017,10 +885,8 @@ fn schedule_command(
                 }
             });
         }
-        ScheduleAction::Run {
-            volume, path, keep, ..
-        } => {
-            let keep = check_keep(keep.unwrap_or(config.snapshots_keep))?;
+        ScheduleAction::Run(args) => {
+            let keep = check_keep(args.keep.unwrap_or(config.snapshots_keep))?;
             if let Some(reason) = quiet_reason() {
                 schedule_log(&format!("skipped: {reason}"));
                 record_run(home, Outcome::Skipped, reason.to_owned())?;
@@ -1037,34 +903,17 @@ fn schedule_command(
             let attempt = (|| {
                 let mut watch = QuietWatch::start(paths);
                 let mut conn = open()?;
-                let report = scan_with_finish(
+                let (report, alerts, pruned) = run_scheduled_scan(
                     &mut conn,
                     paths,
                     config,
                     logger,
-                    &volume,
-                    path.as_deref(),
-                    Some("scheduled"),
-                    ScanMode::Walk,
-                    &[],
-                    &mut Reporter::off(),
+                    &args.volume,
+                    args.path.as_deref(),
+                    keep,
                     || watch.disarm(),
                 )?;
-                let growth = growth_summary(&conn, config, &report.volume, &report.root);
-                if let Some((a, count, top)) = &growth {
-                    let size = format_delta(top.delta_bytes);
-                    schedule_log(&format!(
-                        "growth: {count} folder(s) since #{a}, largest {size} at {}",
-                        top.path
-                    ));
-                }
-                let pruned = db::retention::prune_completed(&conn, Some(&report.volume), keep)?;
-                Ok((
-                    conn,
-                    report,
-                    growth.map_or(0, |(_, count, _)| count),
-                    pruned,
-                ))
+                Ok((conn, report, alerts, pruned))
             })();
             let (conn, report, alerts, pruned) = attempt.or_else(|err: Error| {
                 schedule_log(&format!("failed: {err}"));
@@ -1137,7 +986,7 @@ impl QuietWatch {
                 {
                     Logger::new(&logs).event("schedule", &format!("stopped: {reason}"));
                     let _ = record_run(&home, Outcome::Stopped, reason.to_owned());
-                    eprintln!("stopped: {reason}");
+                    let _ = writeln!(io::stderr(), "stopped: {reason}");
                     std::process::exit(Exit::Busy.code());
                 }
             }

@@ -106,10 +106,29 @@ mod win {
     };
 
     pub fn enter_forced(paths: &Paths, chain: &[PathBuf]) -> Result<PinnedDirs> {
-        let handles = chain
-            .iter()
-            .map(|dir| pin_dir(dir))
-            .collect::<Result<_>>()?;
+        let mut handles = Vec::new();
+        if let Some(first) = chain.first() {
+            let mut missing = Vec::new();
+            for parent in first.ancestors().skip(1) {
+                if parent
+                    .try_exists()
+                    .map_err(Error::io("check arkos parent directory"))?
+                {
+                    // Pin the existing ancestor before creating directories beneath it.
+                    if !missing.is_empty() {
+                        handles.push(pin_dir(parent)?);
+                    }
+                    break;
+                }
+                missing.push(parent);
+            }
+            for parent in missing.into_iter().rev() {
+                handles.push(pin_dir(parent)?);
+            }
+        }
+        for dir in chain {
+            handles.push(pin_dir(dir)?);
+        }
         check_fixed_files(paths)?;
         Ok(PinnedDirs {
             active: true,
@@ -210,7 +229,16 @@ mod win {
             name.push(suffix);
             check_file(Path::new(&name))?;
         }
+        check_file(&paths.config)?;
         check_file(&paths.config.with_extension("toml.lock"))?;
+        for name in [
+            "update-state.json",
+            "update-state.json.lock",
+            "schedule.json",
+            "schedule.json.lock",
+        ] {
+            check_file(&paths.home.join(name))?;
+        }
         for name in [
             "arkos.log",
             "arkos.log.1",

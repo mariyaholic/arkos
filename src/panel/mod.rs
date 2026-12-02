@@ -18,11 +18,11 @@ use crate::treemap::{self, DirRow};
 use crate::update::{available_update, SemVer, UpdateState};
 use eframe::egui::{
     self, vec2, Align2, Button, Color32, ComboBox, Context, CursorIcon, FontId, Frame, Key, Label,
-    PointerButton, Rect, ResizeDirection, RichText, ScrollArea, Sense, Stroke, StrokeKind,
-    TextStyle, TextWrapMode, Ui, ViewportCommand, WidgetText,
+    Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextStyle, TextWrapMode, Ui,
+    ViewportCommand, WidgetText,
 };
 use eframe::icon_data::IconDataExt;
-use navbar::{NavbarLayout, NavbarState, Tab};
+use navbar::{NavbarState, Tab};
 use rusqlite::{params, Connection, Params, Row};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -94,13 +94,12 @@ pub fn run(paths: Paths, config: Config, options: Options) -> Result<()> {
         source: io::Error::other(error.to_string()),
     })?;
 
-    let Some(result) = capture_result else {
-        return Ok(());
-    };
-    result.take().unwrap_or_else(|| {
-        Err(Error::Input(
-            "the panel closed before the screenshot was captured".into(),
-        ))
+    capture_result.map_or(Ok(()), |result| {
+        result.take().unwrap_or_else(|| {
+            Err(Error::Input(
+                "the panel closed before the screenshot was captured".into(),
+            ))
+        })
     })
 }
 
@@ -148,16 +147,14 @@ impl Panel {
     pub fn new(paths: Paths, config: Config, options: Options) -> Result<Self> {
         let theme = options.theme.unwrap_or(config.panel_theme);
         let preset = options.preset.unwrap_or(config.window_preset);
-        let snapshots = match options.snapshot {
-            None => read_snapshots(&paths, &config),
-            Some(id) => {
-                let rows = read_snapshots(&paths, &config)?;
-                if !rows.iter().any(|row| row.id == id) {
-                    return Err(missing_snapshot(id));
-                }
-                Ok(rows)
+        let mut snapshots = read_snapshots(&paths, &config);
+        if let Some(id) = options.snapshot {
+            let rows = snapshots?;
+            if !rows.iter().any(|row| row.id == id) {
+                return Err(missing_snapshot(id));
             }
-        };
+            snapshots = Ok(rows);
+        }
         let selected = options.snapshot.or_else(|| latest(&snapshots));
         let capture = options.screenshot.map(Capture::new).transpose()?;
         let update_state = UpdateState::load(UpdateState::path(&paths.home));
@@ -194,26 +191,22 @@ impl Panel {
         let tab = self.nav.tab;
         let frame = Frame::NONE.fill(colors.bg_ground).inner_margin(16);
         let content = egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
-            let selected = if tab == Tab::Settings {
-                None
-            } else {
-                self.snapshot_picker(ui, colors)
-            };
-            match (tab, selected) {
-                (Tab::Settings, _) => {
-                    if previous_tab != tab {
-                        self.refresh_update_state();
-                    }
-                    self.settings(ui, colors);
+            if tab == Tab::Settings {
+                if previous_tab != tab {
+                    self.refresh_update_state();
                 }
-                (Tab::Treemap, Some(id)) => self.treemap(ui, colors, id),
-                (Tab::Search, Some(id)) => self.search(ui, colors, id),
-                (Tab::Stats, Some(id)) => self.stats(ui, colors, id),
-                _ => {}
+                self.settings(ui, colors);
+            } else if let Some(id) = self.snapshot_picker(ui, colors) {
+                match tab {
+                    Tab::Treemap => self.treemap(ui, colors, id),
+                    Tab::Search => self.search(ui, colors, id),
+                    Tab::Stats => self.stats(ui, colors, id),
+                    Tab::Settings => unreachable!(),
+                }
             }
             ui.min_rect()
         });
-        resize_edges(ctx, &layout, &self.nav);
+        navbar::resize_edges(ctx, &layout, &self.nav);
         if let Some(capture) = &mut self.capture {
             capture.update(ctx);
         }
@@ -221,6 +214,19 @@ impl Panel {
     }
 
     fn refresh_update_state(&mut self) {
+        match Config::load(&self.paths.config) {
+            Ok(config) => {
+                if config.alert_min_bytes != self.config.alert_min_bytes
+                    || config.alert_min_percent != self.config.alert_min_percent
+                    || config.busy_timeout_ms != self.config.busy_timeout_ms
+                {
+                    self.snapshot.stats = None;
+                }
+                self.config = config;
+                self.preference_error = None;
+            }
+            Err(error) => self.preference_error = Some(error),
+        }
         self.update_state = UpdateState::load(UpdateState::path(&self.paths.home));
     }
 
@@ -237,8 +243,7 @@ impl Panel {
                     let text = rows
                         .iter()
                         .find(|row| Some(row.id) == selected)
-                        .map_or_else(|| "No snapshots".into(), Snapshot::label)
-                        .replace(['\r', '\n'], " ");
+                        .map_or_else(|| "No snapshots".into(), Snapshot::label);
                     let width = width_before(ui, button_width(ui, "Refresh"), 340.0);
                     let spacing = ui.spacing_mut();
                     spacing.icon_width = height - spacing.button_padding.y * 2.0;
@@ -265,8 +270,8 @@ impl Panel {
             })
             .inner;
         if refresh {
-            self.snapshots = read_snapshots(&self.paths, &self.config);
             self.refresh_update_state();
+            self.snapshots = read_snapshots(&self.paths, &self.config);
             selected = selected
                 .filter(|&id| snapshot_by_id(&self.snapshots, id).is_some())
                 .or_else(|| latest(&self.snapshots));
@@ -299,20 +304,8 @@ impl Panel {
         }
         let previous = self.map_color;
         map_color_picker(ui, colors, &mut self.map_color);
-        let time = ui.input(|input| input.time);
+        let changed = self.capture.is_none() && previous != self.map_color;
         let cache = &mut self.snapshot;
-        if self.capture.is_none() && previous != self.map_color {
-            cache.color_change = Some((previous, time));
-        }
-        let (mut previous, mut blend) = (self.map_color, 1.0);
-        if let Some((from, started)) = cache.color_change {
-            let progress = (time - started) / COLOR_TRANSITION;
-            if time - started < COLOR_TRANSITION {
-                ui.ctx().request_repaint();
-                previous = from;
-                blend = egui::emath::easing::cubic_in_out(progress as f32);
-            }
-        }
         let map = match cache.map.get_or_insert_with(|| {
             with_snapshot(&self.paths, &self.config, id, |conn| load_map(conn, id))
         }) {
@@ -323,7 +316,12 @@ impl Panel {
             }
             Err(error) => return show_error(ui, colors, error),
         };
-        let heat = if self.map_color.needs_heat() || previous.needs_heat() {
+        let needs_heat = self.map_color.needs_heat()
+            || (changed && previous.needs_heat())
+            || cache
+                .color_change
+                .is_some_and(|(from, _)| from.needs_heat());
+        let heat = if needs_heat {
             match cache.heat.get_or_insert_with(|| {
                 let mapped: Vec<_> = map.rows.iter().map(|r| (r.id, r.parent_id)).collect();
                 with_snapshot(&self.paths, &self.config, id, |conn| {
@@ -336,6 +334,22 @@ impl Panel {
         } else {
             None
         };
+        let time = Instant::now();
+        if changed {
+            cache.color_change = Some((previous, time));
+        }
+        let (mut previous, mut blend) = (self.map_color, 1.0);
+        if let Some((from, started)) = cache.color_change {
+            let elapsed = (time - started).as_secs_f64();
+            if elapsed >= COLOR_TRANSITION {
+                cache.color_change = None;
+            } else {
+                ui.ctx().request_repaint();
+                previous = from;
+                let progress = (elapsed / COLOR_TRANSITION).clamp(0.0, 1.0);
+                blend = egui::emath::easing::cubic_in_out(progress as f32);
+            }
+        }
         let index = map.breadcrumbs(ui, &mut cache.zoom_dir_id);
         if map.truncated {
             ui.colored_label(
@@ -523,7 +537,7 @@ impl Panel {
         ui.heading("Theme");
         if let Some(theme) = choose(
             ui,
-            self.theme,
+            Some(self.theme),
             [(PanelTheme::Dark, "Dark"), (PanelTheme::Light, "Light")],
         ) {
             self.preference_error = Config::set_panel_theme(&self.paths.config, theme).err();
@@ -535,9 +549,14 @@ impl Panel {
         }
         ui.add_space(12.0);
         ui.heading("Window size");
+        let active = if self.nav.maximized {
+            Some(WindowPreset::Maximized)
+        } else {
+            Some(self.preset).filter(|preset| !preset.starts_maximized())
+        };
         if let Some(preset) = choose(
             ui,
-            self.preset,
+            active,
             [
                 (WindowPreset::Compact, "Compact"),
                 (WindowPreset::Standard, "Standard"),
@@ -564,6 +583,7 @@ impl Panel {
             ui.heading("Updates");
             if ui.button("Refresh").clicked() {
                 self.refresh_update_state();
+                ui.ctx().request_repaint();
             }
         });
         let version = env!("CARGO_PKG_VERSION");
@@ -626,17 +646,18 @@ fn share_bar(ui: &mut Ui, colors: &Palette, width: f32, share: f32) {
 
 fn choose<T: Copy + Eq>(
     ui: &mut Ui,
-    current: T,
+    current: Option<T>,
     choices: impl IntoIterator<Item = (T, &'static str)>,
 ) -> Option<T> {
     ui.horizontal_wrapped(|ui| {
-        let mut selected = None;
-        for (value, label) in choices {
-            if ui.selectable_label(current == value, label).clicked() {
-                selected = Some(value);
-            }
-        }
-        selected
+        choices
+            .into_iter()
+            .filter_map(|(value, label)| {
+                ui.selectable_label(current == Some(value), label)
+                    .clicked()
+                    .then_some(value)
+            })
+            .last()
     })
     .inner
 }
@@ -685,11 +706,9 @@ fn button_width(ui: &Ui, text: &str) -> f32 {
 }
 
 fn show_error(ui: &mut Ui, colors: &Palette, error: &Error) {
-    let frame = Frame::NONE
-        .stroke(Stroke::new(1.0_f32, colors.lining))
-        .inner_margin(8);
-    frame.show(ui, |ui| {
-        ui.colored_label(colors.text_bright, error.to_string())
+    let lining = Stroke::new(1.0_f32, colors.lining);
+    Frame::NONE.stroke(lining).inner_margin(8).show(ui, |ui| {
+        ui.colored_label(colors.text_bright, error.to_string());
     });
 }
 
@@ -701,7 +720,7 @@ struct SnapshotCache {
     stats: Option<Result<(SnapshotStats, Option<AlertReport>)>>,
     hits: Option<Result<Vec<SearchHit>>>,
     zoom_dir_id: Option<i64>,
-    color_change: Option<(MapColor, f64)>,
+    color_change: Option<(MapColor, Instant)>,
 }
 
 impl SnapshotCache {
@@ -736,7 +755,11 @@ struct Snapshot {
 
 impl Snapshot {
     fn label(&self) -> String {
-        let name = self.label.as_deref().unwrap_or(&self.root);
+        let name = self
+            .label
+            .as_deref()
+            .unwrap_or(&self.root)
+            .replace(['\r', '\n'], " ");
         format!("#{} · {name}", self.id)
     }
 }
@@ -1055,53 +1078,9 @@ fn paint_tile(
     }
 }
 
-fn resize_edges(ctx: &Context, navbar: &NavbarLayout, state: &NavbarState) {
-    if !state.can_move_or_resize()
-        || ctx.is_using_pointer()
-        || ctx.dragged_id().is_some()
-        || egui::Popup::is_any_open(ctx)
-    {
-        return;
-    }
-    let edge = ctx.viewport_rect();
-    let inner = edge.shrink(navbar::RESIZE_MARGIN);
-    let pos = ctx
-        .pointer_latest_pos()
-        .filter(|&pos| edge.contains(pos) && !inner.contains(pos));
-    let Some(pos) = pos else { return };
-    if navbar
-        .tab_rects
-        .iter()
-        .chain(&navbar.control_rects)
-        .any(|r| r.contains(pos))
-    {
-        return;
-    }
-    let (left, right) = (pos.x < inner.left(), pos.x > inner.right());
-    let (top, bottom) = (pos.y < inner.top(), pos.y > inner.bottom());
-    use CursorIcon::{ResizeHorizontal, ResizeNeSw, ResizeNwSe, ResizeVertical};
-    use ResizeDirection::*;
-    let (direction, cursor) = match (top, bottom, left, right) {
-        (true, _, true, _) => (NorthWest, ResizeNwSe),
-        (true, _, _, true) => (NorthEast, ResizeNeSw),
-        (_, true, true, _) => (SouthWest, ResizeNeSw),
-        (_, true, _, true) => (SouthEast, ResizeNwSe),
-        (true, _, _, _) => (North, ResizeVertical),
-        (_, true, _, _) => (South, ResizeVertical),
-        (_, _, true, _) => (West, ResizeHorizontal),
-        (_, _, _, true) => (East, ResizeHorizontal),
-        _ => return,
-    };
-    ctx.set_cursor_icon(cursor);
-    if ctx.input(|input| input.pointer.button_pressed(PointerButton::Primary)) {
-        ctx.send_viewport_cmd(ViewportCommand::BeginResize(direction));
-    }
-}
-
 struct Capture {
     path: PathBuf,
-    last_rect: Option<Rect>,
-    settled_frames: u8,
+    viewport: Option<(Rect, u8)>,
     requested_at: Option<Instant>,
     result: Rc<RefCell<Option<Result<()>>>>,
 }
@@ -1112,7 +1091,7 @@ impl Capture {
         match fs::symlink_metadata(&path) {
             Ok(_) => return Err(screenshot_exists(&path)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(source) => return Err(screenshot_io("check panel screenshot path", source)),
+            Err(source) => return Err(Error::io("check panel screenshot path")(source)),
         }
         if path.file_name().is_none() || !parent.is_dir() {
             return Err(Error::Input(format!(
@@ -1122,8 +1101,7 @@ impl Capture {
         }
         Ok(Self {
             path,
-            last_rect: None,
-            settled_frames: 0,
+            viewport: None,
             requested_at: None,
             result: Rc::new(RefCell::new(None)),
         })
@@ -1151,7 +1129,7 @@ impl Capture {
                         io::ErrorKind::TimedOut,
                         "the renderer did not return a screenshot",
                     );
-                    Some(Err(screenshot_io("capture panel screenshot", source)))
+                    Some(Err(Error::io("capture panel screenshot")(source)))
                 }
                 None => None,
             };
@@ -1164,16 +1142,15 @@ impl Capture {
             return;
         }
         let rect = ctx.viewport_rect();
-        if self.last_rect != Some(rect) {
-            self.settled_frames = 0;
-        }
-        self.last_rect = Some(rect);
-        if self.settled_frames == 2 {
+        let frames = self
+            .viewport
+            .filter(|(last, _)| *last == rect)
+            .map_or(1, |(_, frames)| frames + 1);
+        self.viewport = Some((rect, frames));
+        if frames == 3 {
             // Glow reads the full RGBA framebuffer after compositing this frame.
             ctx.send_viewport_cmd(ViewportCommand::Screenshot(egui::UserData::default()));
             self.requested_at = Some(Instant::now());
-        } else {
-            self.settled_frames += 1;
         }
         ctx.request_repaint();
     }
@@ -1186,27 +1163,15 @@ fn screenshot_exists(path: &Path) -> Error {
     ))
 }
 
-fn screenshot_io(context: &'static str, source: io::Error) -> Error {
-    Error::Io { context, source }
-}
-
 fn save_screenshot(path: &Path, image: &egui::ColorImage) -> Result<()> {
     let save = || -> io::Result<()> {
         let mut temporary = tempfile::Builder::new()
             .prefix(".arkos-screenshot-")
             .tempfile_in(parent_dir(path))?;
-        let [width, height] = image
-            .size
-            .map(|side| u32::try_from(side).map_err(io::Error::other));
-        let rgba = image
-            .pixels
-            .iter()
-            .flat_map(|pixel| pixel.to_array())
-            .collect();
         let icon = egui::IconData {
-            width: width?,
-            height: height?,
-            rgba,
+            width: u32::try_from(image.size[0]).map_err(io::Error::other)?,
+            height: u32::try_from(image.size[1]).map_err(io::Error::other)?,
+            rgba: image.pixels.iter().flat_map(Color32::to_array).collect(),
         };
         let png = icon.to_png_bytes().map_err(io::Error::other)?;
         temporary.write_all(&png)?;
@@ -1218,7 +1183,7 @@ fn save_screenshot(path: &Path, image: &egui::ColorImage) -> Result<()> {
         if source.kind() == io::ErrorKind::AlreadyExists {
             screenshot_exists(path)
         } else {
-            screenshot_io("save panel screenshot", source)
+            Error::io("save panel screenshot")(source)
         }
     })
 }

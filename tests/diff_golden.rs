@@ -66,7 +66,7 @@ fn diff_names_the_expected_top_five_directories() {
         .iter()
         .map(|d| (rel(&d.path, scan_root), d.delta_bytes))
         .collect();
-    let expected = [
+    for (index, (path, delta)) in [
         ("proj", 60),
         ("proj/media", 40),
         ("old", -30),
@@ -74,8 +74,10 @@ fn diff_names_the_expected_top_five_directories() {
         ("proj/cache", 20),
         ("logs", -8),
         ("fresh", 6),
-    ];
-    for (index, (path, delta)) in expected.into_iter().enumerate() {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         assert_eq!(dirs[index], (path.into(), delta * MIB as i64));
     }
     let fresh = report

@@ -45,18 +45,18 @@ fn a_ledger_duplicut_created_first_gets_the_arkos_tables_and_keeps_version_2() {
 
 #[test]
 fn an_arkos_ledger_that_a_later_member_migrated_still_opens() {
-    let root = temp_dir("suite-later");
-    let paths = Paths::from_home(root.join("home"));
-    paths.ensure_dirs().unwrap();
-    let mut conn = db::open_and_migrate(&paths.db, &paths.locks, 1000).unwrap();
-    let tree = support::tree(&root, &[("a.txt", 5)]);
-    support::scan(&mut conn, &paths, &tree, ScanMode::Walk, &[]).unwrap();
+    let (mut env, tree) = support::Env::with_tree("suite-later", &[("a.txt", 5)]);
+    env.scan(&tree);
     support::batch(
-        &conn,
+        &env.conn,
         "CREATE TABLE mamoru_jobs(id INTEGER PRIMARY KEY); PRAGMA user_version = 4;",
     );
+    let support::Env {
+        conn,
+        paths,
+        root: _root,
+    } = env;
     drop(conn);
-
     let mut conn = db::open_and_migrate(&paths.db, &paths.locks, 1000).unwrap();
     assert_eq!(db::migrate(&conn).unwrap(), 4);
     support::scan(&mut conn, &paths, &tree, ScanMode::Walk, &[]).unwrap();

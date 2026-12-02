@@ -1,5 +1,6 @@
 //! USN record parsing and two-phase MFT scanning through a platform-independent source.
 
+use super::SnapshotWriter;
 use crate::db::map_db_err;
 use crate::exit::{Error, Result};
 use crate::progress::Reporter;
@@ -7,8 +8,7 @@ use crate::scan::paths::{
     attrs_are_placeholder, matches_any_exclude, normalize_display_path, normalize_ext,
 };
 use crate::scan::walk::{
-    commit_due, modified_epoch, root_name, ScanFilter, WalkStats, INSERT_DIR, INSERT_FILE,
-    MAX_LOGGED_NAMES,
+    commit_due, modified_epoch, root_name, ScanFilter, WalkStats, MAX_LOGGED_NAMES,
 };
 use rusqlite::{params, Connection};
 use std::collections::HashMap;
@@ -237,10 +237,6 @@ pub fn scan_with_source(
     progress: &mut Reporter,
     dir_limit: usize,
 ) -> Result<UsnScan> {
-    let enum_err = |source| Error::Io {
-        context: "enumerate MFT",
-        source,
-    };
     let mut stats = WalkStats::default();
 
     let mut nodes = HashMap::new();
@@ -265,7 +261,7 @@ pub fn scan_with_source(
         }
         nodes.len() <= dir_limit
     })
-    .map_err(enum_err)?;
+    .map_err(Error::io("enumerate MFT"))?;
     diag.phase1_ms = phase_ms();
     if nodes.len() > dir_limit {
         return Ok(UsnScan::TooManyDirs);
@@ -344,7 +340,7 @@ pub fn scan_with_source(
         }
         Ok(())
     };
-    let mut insert_dir = conn.prepare_cached(INSERT_DIR).map_err(map_db_err)?;
+    let mut writer = SnapshotWriter::new(conn)?;
     let mut dir_ids = HashMap::with_capacity(dirs.len());
     for (depth, path, frn) in dirs {
         let (parent, name, mtime) = match nodes.get(&frn) {
@@ -357,10 +353,9 @@ pub fn scan_with_source(
                     .and_then(|m| modified_epoch(&m)),
             ),
         };
-        insert_dir
-            .execute(params![snapshot_id, parent, path, name, depth, mtime, 0, 0])
-            .map_err(map_db_err)?;
-        dir_ids.insert(frn, conn.last_insert_rowid());
+        let dir_id =
+            writer.insert_dir(params![snapshot_id, parent, path, name, depth, mtime, 0, 0])?;
+        dir_ids.insert(frn, dir_id);
         stats.dirs += 1;
         if depth > 0 {
             progress.tick(stats.files, stats.dirs, stats.bytes);
@@ -374,7 +369,6 @@ pub fn scan_with_source(
 
     let mut totals: HashMap<i64, (i64, i64)> = HashMap::new();
     let mut db_err = None;
-    let mut insert_file = conn.prepare_cached(INSERT_FILE).map_err(map_db_err)?;
     src.enumerate(&mut |rec| {
         diag.records_phase2 += 1;
         if rec.frn == root_frn || (rec.is_dir() && !rec.is_reparse()) || is_extend_frn(rec.parent) {
@@ -409,10 +403,8 @@ pub fn scan_with_source(
             };
             (stat.size, stat.mtime, normalize_ext(&rec.name))
         };
-        let write = insert_file
-            .execute(params![snapshot_id, dir_id, rec.name, size, mtime, ext])
-            .map_err(map_db_err)
-            .and_then(|_| wrote());
+        let write = writer.insert_file(params![snapshot_id, dir_id, rec.name, size, mtime, ext]);
+        let write = write.and_then(|_| wrote());
         if let Err(e) = write {
             db_err = Some(e);
             return false;
@@ -426,7 +418,7 @@ pub fn scan_with_source(
         progress.tick(stats.files, stats.dirs, stats.bytes);
         true
     })
-    .map_err(enum_err)?;
+    .map_err(Error::io("enumerate MFT"))?;
     if let Some(e) = db_err {
         return Err(e);
     }
@@ -450,55 +442,47 @@ pub fn scan_with_source(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::migrate;
-    use crate::top::collect_rows;
+    use crate::{db::migrate, top::collect_rows};
+    use rusqlite::{types::FromSql, Params};
 
     const ROOT: u64 = 5;
-
-    fn record_bytes(frn: u64, parent: u64, attrs: u32, name: &[u16]) -> Vec<u8> {
-        let name_bytes = name.len() * 2;
-        let len = (60 + name_bytes).div_ceil(8) * 8;
-        let mut b = vec![0u8; len];
-        b[0..4].copy_from_slice(&(len as u32).to_le_bytes());
-        b[4..6].copy_from_slice(&2u16.to_le_bytes());
-        b[8..16].copy_from_slice(&frn.to_le_bytes());
-        b[16..24].copy_from_slice(&parent.to_le_bytes());
-        b[32..40].copy_from_slice(&132_000_000_000_000_000u64.to_le_bytes());
-        b[52..56].copy_from_slice(&attrs.to_le_bytes());
-        b[56..58].copy_from_slice(&(name_bytes as u16).to_le_bytes());
-        b[58..60].copy_from_slice(&60u16.to_le_bytes());
-        for (slot, u) in b[60..].as_chunks_mut::<2>().0.iter_mut().zip(name) {
-            *slot = u.to_le_bytes();
-        }
-        b
-    }
+    const DIR: u32 = ATTR_DIRECTORY;
+    const FILE: u32 = 0x20;
+    const REPARSE: u32 = ATTR_REPARSE_POINT;
+    const TIMESTAMP: u64 = 132_000_000_000_000_000;
 
     #[test]
     fn parses_records_and_resume_frn() {
+        let ascii: Vec<_> = "a.txt".encode_utf16().collect();
+        let invalid = [0x0062, 0xD800, 0x0063];
         let mut buf = 777u64.to_le_bytes().to_vec();
         for (version, frn, attrs, name) in [
-            (
-                2u16,
-                10,
-                0x20,
-                &"a.txt".encode_utf16().collect::<Vec<_>>()[..],
-            ),
-            (2, 11, 0x10, &[0x0062, 0xD800, 0x0063]),
-            (3, 12, 0x20, &"a.txt".encode_utf16().collect::<Vec<_>>()[..]),
+            (2u16, 10u64, FILE, ascii.as_slice()),
+            (2, 11, DIR, &invalid),
+            (3, 12, FILE, &ascii),
         ] {
-            let mut record = record_bytes(frn, ROOT, attrs, name);
+            let name_bytes = name.len() * 2;
+            let len = (60 + name_bytes).next_multiple_of(8);
+            let mut record = vec![0; len];
+            record[..4].copy_from_slice(&(len as u32).to_le_bytes());
             record[4..6].copy_from_slice(&version.to_le_bytes());
+            record[8..16].copy_from_slice(&frn.to_le_bytes());
+            record[16..24].copy_from_slice(&ROOT.to_le_bytes());
+            record[32..40].copy_from_slice(&TIMESTAMP.to_le_bytes());
+            record[52..56].copy_from_slice(&attrs.to_le_bytes());
+            record[56..58].copy_from_slice(&(name_bytes as u16).to_le_bytes());
+            record[58..60].copy_from_slice(&60u16.to_le_bytes());
+            for (slot, unit) in record[60..].as_chunks_mut::<2>().0.iter_mut().zip(name) {
+                *slot = unit.to_le_bytes();
+            }
             buf.extend(record);
         }
-
         let mut seen = Vec::new();
-        let (next, stopped) = parse_usn_buffer(&buf, &mut |r| {
-            seen.push(r);
+        let result = parse_usn_buffer(&buf, &mut |record| {
+            seen.push(record);
             true
-        })
-        .unwrap();
-        assert_eq!(next, 777);
-        assert!(!stopped);
+        });
+        assert_eq!(result.unwrap(), (777, false));
         assert_eq!(seen.len(), 2);
         for (record, expected) in seen
             .iter()
@@ -510,190 +494,16 @@ mod tests {
             );
         }
         assert_eq!((seen[0].frn, seen[0].parent), (10, ROOT));
-
-        let (_, stopped) = parse_usn_buffer(&buf, &mut |_| false).unwrap();
-        assert!(stopped);
-        assert!(parse_usn_buffer(&[0u8; 4], &mut |_| true).is_err());
+        assert!(parse_usn_buffer(&buf, &mut |_| false).unwrap().1);
+        assert!(parse_usn_buffer(&[0; 4], &mut |_| true).is_err());
     }
 
     #[test]
     fn filetime_converts_to_unix_seconds() {
         for seconds in [0, 86_400] {
-            assert_eq!(
-                filetime_to_unix(116_444_736_000_000_000 + 10_000_000 * seconds),
-                seconds as i64
-            );
+            let ticks = 116_444_736_000_000_000 + 10_000_000 * seconds;
+            assert_eq!(filetime_to_unix(ticks), seconds as i64);
         }
-    }
-
-    struct Fake {
-        records: Vec<UsnRecord>,
-        sizes: HashMap<u64, i64>,
-    }
-
-    impl UsnSource for Fake {
-        fn enumerate(&self, f: &mut dyn FnMut(UsnRecord) -> bool) -> io::Result<()> {
-            for r in &self.records {
-                if !f(r.clone()) {
-                    break;
-                }
-            }
-            Ok(())
-        }
-
-        fn stat(&self, frn: u64) -> io::Result<FileStat> {
-            self.sizes
-                .get(&frn)
-                .map(|&size| FileStat {
-                    size,
-                    mtime: 1_700_000_000,
-                })
-                .ok_or_else(|| io::ErrorKind::PermissionDenied.into())
-        }
-    }
-
-    fn rec(frn: u64, parent: u64, attrs: u32, name: &str) -> UsnRecord {
-        UsnRecord {
-            frn,
-            parent,
-            usn: frn as i64,
-            attrs,
-            timestamp: 132_000_000_000_000_000,
-            name: name.to_owned(),
-            valid_unicode: true,
-        }
-    }
-
-    fn fake() -> Fake {
-        let (dir, file, reparse_dir) = (ATTR_DIRECTORY, 0x20, ATTR_DIRECTORY | ATTR_REPARSE_POINT);
-        let mut bad = rec(30, 10, file, "b\u{fffd}d");
-        bad.valid_unicode = false;
-        Fake {
-            records: vec![
-                rec(10, ROOT, dir, "a"),
-                rec(17, 10, dir, "b"), // record 11 is $Extend, so not 11
-                rec(12, ROOT, dir, "node_modules"),
-                rec(13, 12, dir, "x"),
-                rec(14, ROOT, reparse_dir, "link"),
-                rec(15, 99, dir, "lost-dir"),
-                rec(16, 15, dir, "below-lost"),
-                rec(20, 10, file, "f1.txt"),
-                rec(21, 17, file, "g.tar.GZ"),
-                rec(22, 13, file, "hidden.bin"),
-                rec(23, 50, file, "late.txt"),
-                rec(24, 10, file, "cannot-stat"),
-                bad,
-                rec(26, 10, file, "skip.tmp"),
-                rec(27, 16, file, "in-lost.txt"),
-            ],
-            sizes: HashMap::from([(20, 100), (21, 200), (22, 999), (26, 1), (27, 5)]),
-        }
-    }
-
-    fn setup() -> (Connection, i64) {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        migrate(&conn).unwrap();
-        conn.execute(
-            "INSERT INTO arkos_snapshots(volume, root, mode, elevated, state, started_at)
-             VALUES('C:', 'C:\\', 'mft', 1, 'running', 0)",
-            [],
-        )
-        .unwrap();
-        let id = conn.last_insert_rowid();
-        (conn, id)
-    }
-
-    fn scan(
-        conn: &Connection,
-        id: i64,
-        src: &Fake,
-        globs: &[String],
-        limit: usize,
-    ) -> Result<UsnScan> {
-        let filter = ScanFilter {
-            globs,
-            ..ScanFilter::default()
-        };
-        scan_with_source(
-            conn,
-            id,
-            Path::new("C:\\"),
-            ROOT,
-            src,
-            filter,
-            &mut Reporter::off(),
-            limit,
-        )
-    }
-
-    fn done(scan: Result<UsnScan>) -> (WalkStats, MftDiag) {
-        let UsnScan::Done(done) = scan.unwrap() else {
-            panic!("expected a finished scan")
-        };
-        *done
-    }
-
-    #[test]
-    fn two_phase_scan_writes_dirs_files_and_counts() {
-        let globs = vec!["node_modules".to_owned(), "*.tmp".to_owned()];
-        let (conn, id) = setup();
-        let (stats, diag) = done(scan(&conn, id, &fake(), &globs, DIR_LIMIT));
-
-        let dirs: Vec<(String, i32, Option<i64>)> = collect_rows(
-            &conn, "SELECT path, depth, parent_id FROM arkos_dirs WHERE snapshot_id = ?1 ORDER BY depth, path",
-            [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        ).unwrap();
-        let paths: Vec<&str> = dirs.iter().map(|d| d.0.as_str()).collect();
-        assert_eq!(paths, vec!["C:\\", "C:\\a", "C:\\a\\b"]);
-        assert!(dirs[0].2.is_none() && dirs[1].2.is_some() && dirs[2].2.is_some());
-
-        let mut files: Vec<(String, i64, Option<String>)> = collect_rows(
-            &conn,
-            "SELECT d.path || '|' || f.name, f.size, f.ext FROM arkos_files f
-                    JOIN arkos_dirs d ON d.id = f.dir_id ORDER BY 1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .unwrap();
-        files.sort();
-        let files: Vec<_> = files
-            .iter()
-            .map(|(path, size, ext)| (path.as_str(), *size, ext.as_deref()))
-            .collect();
-        assert_eq!(
-            files,
-            [
-                (r"C:\a\b|g.tar.GZ", 200, Some("tar.gz")),
-                (r"C:\a|f1.txt", 100, Some("txt")),
-                (r"C:\|link", 0, None),
-            ]
-        );
-        let a = conn
-            .query_row(
-                "SELECT bytes, files FROM arkos_dirs WHERE path = 'C:\\a'",
-                [],
-                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
-            )
-            .unwrap();
-        assert_eq!(a, (100, 1));
-
-        assert_eq!((stats.dirs, stats.files, stats.bytes), (3, 3, 300));
-        // denied: the orphan directory, late.txt (unknown parent), cannot-stat, and in-lost.txt.
-        assert_eq!(stats.denied, 4);
-        // skipped: node_modules (once, not its children), the non-Unicode name, and skip.tmp.
-        assert_eq!(stats.skipped, 3);
-        assert_eq!(stats.non_unicode, vec!["C:\\a\\b\u{fffd}d".to_owned()]);
-
-        assert_eq!(diag.records_phase1, 15);
-        assert_eq!(diag.records_phase2, 15);
-        assert_eq!((diag.usn_min, diag.usn_max), (Some(10), Some(30)));
-        assert_eq!(diag.orphan_dirs, 1);
-        assert_eq!(diag.orphan_parents, vec![99]);
-        assert_eq!(diag.late_files, 2);
-        let line = diag.to_string();
-        assert!(line.contains("orphan_parent_frns=[0x63]"), "{line}");
-        assert!(line.contains("usn_seen=10..30"), "{line}");
     }
 
     #[test]
@@ -709,91 +519,234 @@ mod tests {
         }
     }
 
-    #[test]
-    fn ntfs_metafiles_below_extend_are_skipped_without_counts() {
-        let (conn, id) = setup();
-        let (dir, file) = (0x10, 0x20);
-        let extend = 0x000b_0000_0000_000b; // FRN with sequence 0xb, record 11
-        let src = Fake {
-            records: vec![
-                rec(10, ROOT, dir, "a"),
-                rec(40, extend, dir, "$RmMetadata"),
-                rec(43, 40, dir, "$Txf"),
-                rec(20, 10, file, "ok.txt"),
-                rec(41, extend, file, "$Quota"),
-                rec(42, 40, file, "$Repair"),
-                rec(44, 43, file, "$TxfLog"),
-                rec(23, 50, file, "late.txt"),
-                rec(24, 10, file, "cannot-stat"),
-            ],
-            sizes: HashMap::from([(20, 5), (41, 1), (42, 1), (44, 1)]),
-        };
-        let (stats, diag) = done(scan(&conn, id, &src, &[], DIR_LIMIT));
-        assert_eq!((stats.dirs, stats.files, stats.bytes), (2, 1, 5));
-        // denied: late.txt (unknown parent 50) and cannot-stat; no metafile counts.
-        assert_eq!(stats.denied, 2);
-        assert_eq!(stats.skipped, 0);
-        assert_eq!(diag.orphan_dirs, 0);
-        assert!(diag.orphan_parents.is_empty());
-        assert_eq!(diag.late_files, 1);
+    // Each row holds the FRN, parent FRN, attributes, name (or its lossy form), and stat size.
+    type Record = (
+        u64,
+        u64,
+        u32,
+        std::result::Result<&'static str, &'static str>,
+        Option<i64>,
+    );
+
+    struct Fake<'a>(&'a [Record]);
+
+    impl UsnSource for Fake<'_> {
+        fn enumerate(&self, f: &mut dyn FnMut(UsnRecord) -> bool) -> io::Result<()> {
+            for &(frn, parent, attrs, name, _) in self.0 {
+                if !f(UsnRecord {
+                    frn,
+                    parent,
+                    attrs,
+                    usn: frn as i64,
+                    timestamp: TIMESTAMP,
+                    name: name.unwrap_or_else(|lossy| lossy).to_owned(),
+                    valid_unicode: name.is_ok(),
+                }) {
+                    break;
+                }
+            }
+            Ok(())
+        }
+
+        fn stat(&self, frn: u64) -> io::Result<FileStat> {
+            let size = self.0.iter().find(|row| row.0 == frn).and_then(|row| row.4);
+            size.map(|size| FileStat {
+                size,
+                mtime: 1_700_000_000,
+            })
+            .ok_or_else(|| io::ErrorKind::PermissionDenied.into())
+        }
     }
 
-    fn value<T: rusqlite::types::FromSql>(
+    const RECORDS: &[Record] = &[
+        (10, ROOT, DIR, Ok("a"), None),
+        (17, 10, DIR, Ok("b"), None),
+        (12, ROOT, DIR, Ok("node_modules"), None),
+        (13, 12, DIR, Ok("x"), None),
+        (14, ROOT, DIR | REPARSE, Ok("link"), None),
+        (15, 99, DIR, Ok("lost-dir"), None),
+        (16, 15, DIR, Ok("below-lost"), None),
+        (20, 10, FILE, Ok("f1.txt"), Some(100)),
+        (21, 17, FILE, Ok("g.tar.GZ"), Some(200)),
+        (22, 13, FILE, Ok("hidden.bin"), Some(999)),
+        (23, 50, FILE, Ok("late.txt"), None),
+        (24, 10, FILE, Ok("cannot-stat"), None),
+        (30, 10, FILE, Err("b\u{fffd}d"), None),
+        (26, 10, FILE, Ok("skip.tmp"), Some(1)),
+        (27, 16, FILE, Ok("in-lost.txt"), Some(5)),
+    ];
+
+    fn setup() -> (Connection, i64) {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        migrate(&conn).unwrap();
+        conn.execute(
+            r"INSERT INTO arkos_snapshots(volume, root, mode, elevated, state, started_at)
+             VALUES('C:', 'C:\', 'mft', 1, 'running', 0)",
+            [],
+        )
+        .unwrap();
+        let id = conn.last_insert_rowid();
+        (conn, id)
+    }
+
+    fn scan(
         conn: &Connection,
-        sql: &str,
-        args: impl rusqlite::Params,
-    ) -> T {
-        conn.query_row(sql, args, |r| r.get(0)).unwrap()
+        id: i64,
+        records: &[Record],
+        globs: &[String],
+        limit: usize,
+    ) -> Result<UsnScan> {
+        let filter = ScanFilter {
+            globs,
+            ..Default::default()
+        };
+        scan_with_source(
+            conn,
+            id,
+            Path::new(r"C:\"),
+            ROOT,
+            &Fake(records),
+            filter,
+            &mut Reporter::off(),
+            limit,
+        )
+    }
+
+    fn done(result: Result<UsnScan>) -> (WalkStats, MftDiag) {
+        match result.unwrap() {
+            UsnScan::Done(done) => *done,
+            UsnScan::TooManyDirs => panic!("expected a finished scan"),
+        }
+    }
+
+    fn value<T: FromSql>(conn: &Connection, sql: &str, args: impl Params) -> T {
+        conn.query_row(sql, args, |row| row.get(0)).unwrap()
+    }
+
+    #[test]
+    fn two_phase_scan_writes_dirs_files_and_counts() {
+        let globs = ["node_modules", "*.tmp"].map(str::to_owned);
+        let (conn, id) = setup();
+        let (stats, diag) = done(scan(&conn, id, RECORDS, &globs, DIR_LIMIT));
+
+        let dirs: Vec<(String, bool)> = collect_rows(
+            &conn,
+            "SELECT path, parent_id IS NOT NULL FROM arkos_dirs
+                    WHERE snapshot_id = ?1 ORDER BY depth, path",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+        let expected = [(r"C:\", false), (r"C:\a", true), (r"C:\a\b", true)];
+        assert_eq!(
+            dirs,
+            expected.map(|(path, has_parent)| (path.to_owned(), has_parent))
+        );
+
+        let files: Vec<(String, i64, Option<String>)> = collect_rows(
+            &conn,
+            "SELECT d.path || '|' || f.name, f.size, f.ext FROM arkos_files f
+                    JOIN arkos_dirs d ON d.id = f.dir_id ORDER BY 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+        let expected = [
+            (r"C:\a\b|g.tar.GZ", 200, Some("tar.gz")),
+            (r"C:\a|f1.txt", 100, Some("txt")),
+            (r"C:\|link", 0, None),
+        ];
+        assert_eq!(
+            files,
+            expected.map(|(path, size, ext)| (path.to_owned(), size, ext.map(str::to_owned)))
+        );
+        let totals: (i64, i64) = conn
+            .query_row(
+                r"SELECT bytes, files FROM arkos_dirs WHERE path = 'C:\a'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(totals, (100, 1));
+
+        assert_eq!((stats.dirs, stats.files, stats.bytes), (3, 3, 300));
+        assert_eq!((stats.denied, stats.skipped), (4, 3));
+        assert_eq!(stats.non_unicode, ["C:\\a\\b\u{fffd}d"]);
+        assert_eq!((diag.records_phase1, diag.records_phase2), (15, 15));
+        assert_eq!((diag.usn_min, diag.usn_max), (Some(10), Some(30)));
+        assert_eq!((diag.orphan_dirs, diag.late_files), (1, 2));
+        assert_eq!(diag.orphan_parents, [99]);
+        let line = diag.to_string();
+        for field in ["orphan_parent_frns=[0x63]", "usn_seen=10..30"] {
+            assert!(line.contains(field), "{line}");
+        }
+    }
+
+    #[test]
+    fn ntfs_metafiles_below_extend_are_skipped_without_counts() {
+        const EXTEND: u64 = 0x000b_0000_0000_000b;
+        let records = [
+            (10, ROOT, DIR, Ok("a"), None),
+            (40, EXTEND, DIR, Ok("$RmMetadata"), None),
+            (43, 40, DIR, Ok("$Txf"), None),
+            (20, 10, FILE, Ok("ok.txt"), Some(5)),
+            (41, EXTEND, FILE, Ok("$Quota"), Some(1)),
+            (42, 40, FILE, Ok("$Repair"), Some(1)),
+            (44, 43, FILE, Ok("$TxfLog"), Some(1)),
+            (23, 50, FILE, Ok("late.txt"), None),
+            (24, 10, FILE, Ok("cannot-stat"), None),
+        ];
+        let (conn, id) = setup();
+        let (stats, diag) = done(scan(&conn, id, &records, &[], DIR_LIMIT));
+        assert_eq!((stats.dirs, stats.files, stats.bytes), (2, 1, 5));
+        assert_eq!((stats.denied, stats.skipped), (2, 0));
+        assert_eq!((diag.orphan_dirs, diag.late_files), (0, 1));
+        assert!(diag.orphan_parents.is_empty());
     }
 
     #[test]
     fn a_cloud_placeholder_keeps_its_logical_size_and_is_counted() {
+        const RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
+        let records = [
+            (10, ROOT, DIR, Ok("docs"), None),
+            (
+                20,
+                10,
+                FILE | REPARSE | RECALL_ON_DATA_ACCESS,
+                Ok("online.docx"),
+                Some(4096),
+            ),
+            (21, 10, FILE | REPARSE, Ok("link.lnk"), Some(77)),
+        ];
         let (conn, id) = setup();
-        let file = 0x20;
-        let src = Fake {
-            records: vec![
-                rec(10, ROOT, 0x10, "docs"),
-                // Reparse point with RECALL_ON_DATA_ACCESS: a OneDrive style placeholder.
-                rec(20, 10, file | 0x400 | 0x40_0000, "online.docx"),
-                // A plain reparse point is still a size-0 entry.
-                rec(21, 10, file | 0x400, "link.lnk"),
-            ],
-            sizes: HashMap::from([(20, 4096), (21, 77)]),
-        };
-        let (stats, _) = done(scan(&conn, id, &src, &[], DIR_LIMIT));
+        let (stats, _) = done(scan(&conn, id, &records, &[], DIR_LIMIT));
         assert_eq!((stats.files, stats.bytes, stats.placeholders), (2, 4096, 1));
-        let ext: Option<String> = value(
-            &conn,
-            "SELECT ext FROM arkos_files WHERE name = 'online.docx'",
-            [],
+        let sql = "SELECT ext FROM arkos_files WHERE name = 'online.docx'";
+        assert_eq!(
+            value::<Option<String>>(&conn, sql, []).as_deref(),
+            Some("docx")
         );
-        assert_eq!(ext.as_deref(), Some("docx"));
     }
 
     #[test]
     fn too_many_directories_writes_nothing_and_asks_for_the_walk() {
         let (conn, id) = setup();
         assert!(matches!(
-            scan(&conn, id, &fake(), &[], 3).unwrap(),
+            scan(&conn, id, RECORDS, &[], 3).unwrap(),
             UsnScan::TooManyDirs
         ));
-        let n: i64 = value(
-            &conn,
-            "SELECT count(*) FROM arkos_dirs WHERE snapshot_id = ?1",
-            [id],
-        );
-        assert_eq!(n, 0);
+        let sql = "SELECT count(*) FROM arkos_dirs WHERE snapshot_id = ?1";
+        assert_eq!(value::<i64>(&conn, sql, [id]), 0);
     }
 
     #[test]
     fn a_failed_insert_rolls_back_the_transaction() {
         let (conn, id) = setup();
-        conn.execute_batch(
-            "CREATE TRIGGER boom BEFORE INSERT ON arkos_files
-             BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
-        )
-        .unwrap();
-        assert!(scan(&conn, id, &fake(), &[], DIR_LIMIT).is_err());
+        let trigger = "CREATE TRIGGER boom BEFORE INSERT ON arkos_files
+                       BEGIN SELECT RAISE(ABORT, 'disk full'); END;";
+        conn.execute_batch(trigger).unwrap();
+        assert!(scan(&conn, id, RECORDS, &[], DIR_LIMIT).is_err());
         conn.execute_batch("BEGIN; COMMIT;").unwrap();
         assert_eq!(
             value::<i64>(&conn, "SELECT count(*) FROM arkos_dirs", []),

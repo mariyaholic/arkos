@@ -8,12 +8,12 @@
 mod support;
 
 use arkos::elevated::{data_chain, enter, enter_forced};
-use arkos::exit::Error;
+use arkos::exit::Exit;
 use arkos::paths::{PathEnvironment, Paths};
 use arkos::volumes::is_elevated;
 use std::fs;
 use std::path::{Path, PathBuf};
-use support::{temp_dir, TempDir};
+use support::{exits, mkdir, temp_dir, write, TempDir};
 
 struct Setup {
     paths: Paths,
@@ -38,12 +38,8 @@ fn setup(name: &str) -> Setup {
     }
 }
 
-fn refused(result: arkos::exit::Result<arkos::elevated::PinnedDirs>) -> String {
-    match result {
-        Err(Error::Refused(msg)) => msg,
-        Err(other) => panic!("expected a refusal, got {other}"),
-        Ok(_) => panic!("expected a refusal, got success"),
-    }
+fn refuse(s: &Setup) -> String {
+    exits(enter_forced(&s.paths, &s.chain), Exit::Refused).to_string()
 }
 
 /// Make `link` point at `target`: a junction through `mklink /J`, else a directory symlink.
@@ -76,53 +72,47 @@ fn clean_chain_is_created_and_pinned() {
 }
 
 #[test]
-fn a_junction_at_logs_is_refused_and_named() {
-    let s = setup("elev-junction");
-    support::mkdir(&s.paths.locks);
-    let target = support::mkdir(s.root.join("elsewhere"));
-    redirect(&s.paths.logs, &target);
-    let msg = refused(enter_forced(&s.paths, &s.chain));
-    assert!(msg.contains("logs"), "{msg}");
-    assert!(
-        msg.contains("reparse point") || msg.contains("resolves to"),
-        "{msg}"
-    );
+fn junctions_at_logs_or_home_are_refused_and_named() {
+    for field in ["logs", "home"] {
+        let s = setup(field);
+        let target = mkdir(s.root.join("elsewhere"));
+        let link = if field == "logs" {
+            mkdir(&s.paths.locks);
+            &s.paths.logs
+        } else {
+            &s.paths.home
+        };
+        redirect(link, &target);
+        let msg = refuse(&s);
+        assert!(msg.contains(field), "{msg}");
+        if field == "logs" {
+            assert!(
+                msg.contains("reparse point") || msg.contains("resolves to"),
+                "{msg}"
+            );
+        }
+    }
 }
 
 #[test]
-fn a_redirected_home_is_refused() {
-    let s = setup("elev-home");
-    let target = support::mkdir(s.root.join("elsewhere"));
-    redirect(&s.paths.home, &target);
-    let msg = refused(enter_forced(&s.paths, &s.chain));
-    assert!(msg.contains("home"), "{msg}");
-}
-
-#[test]
-fn a_hard_linked_log_is_refused() {
+fn hard_linked_files_are_refused_and_named() {
     let s = setup("elev-hardlink");
     s.paths.ensure_dirs().unwrap();
     let outside = s.root.join("outside.txt");
-    fs::write(&outside, b"x").unwrap();
-    fs::hard_link(&outside, s.paths.logs.join("arkos.log")).unwrap();
-    let msg = refused(enter_forced(&s.paths, &s.chain));
-    assert!(
-        msg.contains("arkos.log") && msg.contains("hard link"),
-        "{msg}"
-    );
-}
-
-#[test]
-fn a_hard_linked_ledger_or_lock_is_refused() {
-    let s = setup("elev-hardlink2");
-    s.paths.ensure_dirs().unwrap();
-    let outside = s.root.join("outside.txt");
-    fs::write(&outside, b"x").unwrap();
+    write(&outside, b"x");
     let lock = arkos::lock::lock_path_for(&s.paths.locks, "C:");
-    for (path, label) in [(&lock, ".lock"), (&s.paths.db, "shimatsu.sqlite")] {
+    let log = s.paths.logs.join("arkos.log");
+    for (path, label) in [
+        (&log, "arkos.log"),
+        (&lock, ".lock"),
+        (&s.paths.db, "shimatsu.sqlite"),
+    ] {
         fs::hard_link(&outside, path).unwrap();
-        let msg = refused(enter_forced(&s.paths, &s.chain));
+        let msg = refuse(&s);
         assert!(msg.contains(label), "{msg}");
+        if path == &log {
+            assert!(msg.contains("hard link"), "{msg}");
+        }
         fs::remove_file(path).unwrap();
     }
 }
@@ -131,12 +121,16 @@ fn a_hard_linked_ledger_or_lock_is_refused() {
 fn ordinary_files_pass() {
     let s = setup("elev-files");
     s.paths.ensure_dirs().unwrap();
-    fs::write(s.paths.logs.join("arkos.log"), b"{}\n").unwrap();
-    fs::write(s.paths.logs.join("arkos.log.1"), b"{}\n").unwrap();
     let lock = arkos::lock::lock_path_for(&s.paths.locks, "C:");
-    fs::write(&lock, b"").unwrap();
-    fs::write(arkos::lock::heartbeat_path(&lock), b"1 2").unwrap();
-    fs::write(&s.paths.db, b"").unwrap();
+    for (path, bytes) in [
+        (s.paths.logs.join("arkos.log"), &b"{}\n"[..]),
+        (s.paths.logs.join("arkos.log.1"), &b"{}\n"[..]),
+        (arkos::lock::heartbeat_path(&lock), &b"1 2"[..]),
+        (lock, &b""[..]),
+        (s.paths.db.clone(), &b""[..]),
+    ] {
+        write(path, bytes);
+    }
     enter_forced(&s.paths, &s.chain).unwrap();
 }
 
@@ -152,15 +146,16 @@ fn a_pinned_folder_cannot_be_renamed_until_released() {
     fs::rename(&log, s.paths.logs.join("arkos.log.1")).expect("rotate a log while pinned");
     fs::remove_file(s.paths.logs.join("arkos.log.1")).expect("delete a log while pinned");
     let moved = s.paths.home.join("logs-moved");
-    assert!(
-        fs::rename(&s.paths.logs, &moved).is_err(),
-        "a pinned folder was renamed"
-    );
-    let moved_home = s.root.join("home-moved");
-    assert!(
-        fs::rename(&s.paths.home, &moved_home).is_err(),
-        "a pinned chain was renamed"
-    );
+    for (from, to) in [
+        (&s.paths.logs, &moved),
+        (&s.paths.home, &s.root.join("home-moved")),
+    ] {
+        assert!(
+            fs::rename(from, to).is_err(),
+            "renamed pinned {}",
+            from.display()
+        );
+    }
     drop(pinned);
     fs::rename(&s.paths.logs, &moved).expect("rename works once the pins are released");
 }

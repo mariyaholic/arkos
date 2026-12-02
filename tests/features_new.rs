@@ -8,7 +8,7 @@ use arkos::stats::query_stats;
 use arkos::top::{query_top, query_top_filtered, TopBy};
 use rusqlite::{params, Connection};
 use std::fs;
-use support::Env;
+use support::{exits, Env};
 
 const SNAPSHOT: i64 = 1;
 const DAY: i64 = 86_400;
@@ -169,14 +169,12 @@ fn csv_file_refuses_existing_paths() {
     assert_eq!(export_csv_file(&conn, SNAPSHOT, &opts, &output).unwrap(), 7);
     let original = fs::read(&output).unwrap();
     assert!(original.starts_with(b"path,size,mtime,ext\r\n"));
-    assert!(matches!(
-        export_csv_file(&conn, SNAPSHOT, &opts, &output),
-        Err(Error::Refused(_))
-    ));
-    assert!(matches!(
-        export_csv_file(&conn, SNAPSHOT, &opts, &env.paths.db),
-        Err(Error::Refused(_))
-    ));
+    for path in [&output, &env.paths.db] {
+        assert!(matches!(
+            export_csv_file(&conn, SNAPSHOT, &opts, path),
+            Err(Error::Refused(_))
+        ));
+    }
     assert_eq!(fs::read(output).unwrap(), original);
 }
 
@@ -191,18 +189,11 @@ fn csv_and_search_reject_extension_filters_for_directories() {
     };
     let output = env.root.join("invalid.csv");
     let mut out = Vec::new();
-    assert_eq!(
-        write_csv(&conn, SNAPSHOT, &export, &mut out)
-            .unwrap_err()
-            .exit(),
-        Exit::Cli
-    );
+    exits(write_csv(&conn, SNAPSHOT, &export, &mut out), Exit::Cli);
     assert!(out.is_empty());
-    assert_eq!(
-        export_csv_file(&conn, SNAPSHOT, &export, &output)
-            .unwrap_err()
-            .exit(),
-        Exit::Cli
+    exits(
+        export_csv_file(&conn, SNAPSHOT, &export, &output),
+        Exit::Cli,
     );
     assert!(!output.exists());
 
@@ -211,12 +202,7 @@ fn csv_and_search_reject_extension_filters_for_directories() {
         ext: Some("txt".into()),
         ..search_options("reports")
     };
-    assert_eq!(
-        search_snapshot(&conn, SNAPSHOT, &search)
-            .unwrap_err()
-            .exit(),
-        Exit::Cli
-    );
+    exits(search_snapshot(&conn, SNAPSHOT, &search), Exit::Cli);
 }
 
 #[cfg(unix)]
@@ -240,8 +226,10 @@ fn queries_require_a_complete_snapshot() {
     let output = env.root.join("invalid.csv");
     for id in [2, 3, 4, 999] {
         let mut out = Vec::new();
-        let error = write_csv(&conn, id, &export_options(), &mut out).unwrap_err();
-        assert_eq!(error.exit(), Exit::Input);
+        exits(
+            write_csv(&conn, id, &export_options(), &mut out),
+            Exit::Input,
+        );
         assert_eq!(Exit::Input.code(), 3);
         assert!(out.is_empty());
         assert!(matches!(
@@ -305,13 +293,14 @@ fn search_matches_names_and_full_paths_and_sorts_before_limiting() {
 fn search_filters_sizes_extensions_and_directories() {
     let env = fixture();
     let conn = env.reader();
+    let search = |opts| search_snapshot(&conn, SNAPSHOT, &opts).unwrap();
     let mut opts = SearchOptions {
         min_size: 80,
         max_size: Some(100),
         ext: Some(".TAR.GZ".into()),
         ..search_options("*")
     };
-    let hits = search_snapshot(&conn, SNAPSHOT, &opts).unwrap();
+    let hits = search(opts.clone());
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].bytes, 100);
     assert_eq!(hits[0].ext.as_deref(), Some("tar.gz"));
@@ -319,7 +308,7 @@ fn search_filters_sizes_extensions_and_directories() {
     opts.min_size = 30;
     opts.max_size = Some(30);
     opts.ext = Some("(none)".into());
-    let hits = search_snapshot(&conn, SNAPSHOT, &opts).unwrap();
+    let hits = search(opts.clone());
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].ext, None);
 
@@ -329,13 +318,14 @@ fn search_filters_sizes_extensions_and_directories() {
         max_size: Some(260),
         ..search_options("rEPORT*")
     };
-    let hits = search_snapshot(&conn, SNAPSHOT, &opts).unwrap();
+    let hits = search(opts.clone());
     assert_eq!(hits.len(), 2);
     assert_eq!(hits[0].path, join_display("Root", "Reports"));
-    assert_eq!(hits[0].bytes, 260);
-    assert_eq!(hits[0].files, Some(4));
-    assert_eq!(hits[0].mtime, Some(FINISHED));
-    assert_eq!(hits[0].ext, None);
+    let dir = &hits[0];
+    assert_eq!(
+        (dir.bytes, dir.files, dir.mtime, &dir.ext),
+        (260, Some(4), Some(FINISHED), &None)
+    );
     assert_eq!(hits[1].files, Some(3));
 
     for (min_size, max_size) in [(-1, None), (10, Some(9)), (0, Some(-1))] {
@@ -373,8 +363,9 @@ fn stats_rank_extensions_and_bucket_ages_at_snapshot_finish() {
             .collect::<Vec<_>>(),
         [("tar.gz", 2, 210), ("(none)", 1, 30)]
     );
-    assert!((stats.extensions[0].share_pct - 210.0 / 460.0 * 100.0).abs() < 1e-10);
-    assert!((stats.extensions[1].share_pct - 30.0 / 460.0 * 100.0).abs() < 1e-10);
+    for (group, bytes) in stats.extensions.iter().zip([210.0, 30.0]) {
+        assert!((group.share_pct - bytes / 460.0 * 100.0).abs() < 1e-10);
+    }
     assert_eq!(
         stats
             .age_buckets
@@ -444,16 +435,17 @@ fn top_filtered_preserves_sorting_and_supports_extensionless_files() {
         serde_json::to_value(same).unwrap()
     );
 
-    let hits = query_top_filtered(&conn, SNAPSHOT, false, TopBy::Size, Some(".TAR.GZ"), 1).unwrap();
+    let top =
+        |by, ext, limit| query_top_filtered(&conn, SNAPSHOT, false, by, Some(ext), limit).unwrap();
+    let hits = top(TopBy::Size, ".TAR.GZ", 1);
     assert_eq!(hits.len(), 1);
     assert!(hits[0].path.ends_with("Backup.tar.gz"));
     assert_eq!(hits[0].bytes, 110);
-    let hits = query_top_filtered(&conn, SNAPSHOT, false, TopBy::Mtime, Some("txt"), 2).unwrap();
+    let hits = top(TopBy::Mtime, "txt", 2);
     assert_eq!(hits.len(), 2);
     assert!(hits[0].path.ends_with("Report2.txt"));
     assert!(hits[1].path.ends_with("Report1.TXT"));
-    let hits =
-        query_top_filtered(&conn, SNAPSHOT, false, TopBy::Count, Some("(none)"), 10).unwrap();
+    let hits = top(TopBy::Count, "(none)", 10);
     assert_eq!(hits.len(), 1);
     assert!(hits[0].path.ends_with("README"));
     assert_eq!(hits[0].ext, None);
