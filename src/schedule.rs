@@ -225,17 +225,37 @@ impl State {
         home.join("schedule.json")
     }
 
-    /// Read the state; a missing or unreadable file reads as empty.
-    pub fn load(home: &Path) -> State {
-        fs::read(Self::path(home))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+    /// Read the state; a missing file reads as empty while read or parse failures return an error.
+    pub fn load(home: &Path) -> Result<State> {
+        let Some(bytes) = crate::paths::ignore_missing(fs::read(Self::path(home)))
+            .map_err(Error::io("read schedule state"))?
+        else {
+            return Ok(State::default());
+        };
+        serde_json::from_slice(&bytes)
+            .map_err(|e| Error::Input(format!("invalid schedule state: {e}")))
     }
+
     pub fn save(&self, home: &Path) -> Result<()> {
         let bytes = serde_json::to_vec_pretty(self).map_err(|e| Error::Cli(e.to_string()))?;
+        atomic_write(
+            &Self::path(home),
+            &bytes,
+            "arkos-schedule",
+            "write schedule state",
+        )
+    }
+
+    /// Atomically load, mutate, and save `schedule.json` under a dedicated lock file.
+    pub fn update<T>(home: &Path, f: impl FnOnce(&mut State) -> T) -> Result<T> {
         let path = Self::path(home);
-        atomic_write(&path, &bytes, "arkos-schedule", "write schedule state")
+        fs::create_dir_all(home).map_err(Error::io("create schedule directory"))?;
+        let _lock = crate::paths::lock_file(&path.with_extension("json.lock"))
+            .map_err(Error::io("lock schedule state"))?;
+        let mut state = Self::load(home)?;
+        let out = f(&mut state);
+        state.save(home)?;
+        Ok(out)
     }
 }
 
@@ -513,7 +533,7 @@ mod tests {
     #[test]
     fn state_round_trips_and_a_missing_file_reads_empty() {
         let dir = std::env::temp_dir().join(crate::paths::temp_name("arkos-schedule-test"));
-        assert_eq!(State::load(&dir), State::default());
+        assert_eq!(State::load(&dir).unwrap(), State::default());
         let state = State {
             plan: Some(plan()),
             last_run: Some(RunRecord {
@@ -526,7 +546,7 @@ mod tests {
             }),
         };
         state.save(&dir).unwrap();
-        assert_eq!(State::load(&dir), state);
+        assert_eq!(State::load(&dir).unwrap(), state);
         fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -776,11 +776,13 @@ fn update_command(
     let state_path = UpdateState::path(&paths.home);
     let current = SemVer::parse(env!("CARGO_PKG_VERSION"))?;
     if cached {
-        let mut state = UpdateState::load(&state_path)?;
-        if let Some(allow) = prerelease {
-            state.allow_prerelease = allow;
-            state.save(&state_path)?;
-        }
+        let state = match prerelease {
+            Some(allow) => UpdateState::update(&state_path, |state| {
+                state.allow_prerelease = allow;
+                state.clone()
+            })?,
+            None => UpdateState::load(&state_path)?,
+        };
         let available = available_update(&current, &state);
         if json {
             return print_json(&json!({
@@ -832,11 +834,9 @@ fn update_command(
                 }
             });
             result.inspect_err(|error| {
-                let saved = UpdateState::load(&state_path).and_then(|mut state| {
+                if let Err(save_err) = UpdateState::update(&state_path, |state| {
                     state.last_error = Some(error.to_string());
-                    state.save(&state_path)
-                });
-                if let Err(save_err) = saved {
+                }) {
                     eprintln!("arkos: warning: could not save update error state: {save_err}");
                 }
             })?;
@@ -958,11 +958,11 @@ fn schedule_command(
                 })?,
             };
             schedule::install(&plan)?;
-            let mut state = State::load(home);
-            state.plan = Some(plan);
-            state.save(home)?;
+            let plan = State::update(home, |state| {
+                state.plan = Some(plan);
+                state.plan.clone().expect("installed plan")
+            })?;
             schedule_log(&format!("installed {task}"));
-            let plan = state.plan.expect("installed plan");
             let when = match plan.every {
                 schedule::Every::Daily => format!("daily after {}", plan.at),
                 schedule::Every::Weekly => format!("weekly on {:?} after {}", plan.day, plan.at),
@@ -979,9 +979,7 @@ fn schedule_command(
         }
         ScheduleAction::Remove => {
             let removed = schedule::remove()?;
-            let mut state = State::load(home);
-            let had_plan = state.plan.take().is_some();
-            state.save(home)?;
+            let had_plan = State::update(home, |state| state.plan.take().is_some())?;
             if removed {
                 schedule_log(&format!("removed {task}"));
                 println!("removed task {task}; its snapshots stay");
@@ -992,7 +990,7 @@ fn schedule_command(
             }
         }
         ScheduleAction::Status { json } => {
-            let State { plan, last_run } = State::load(home);
+            let State { plan, last_run } = State::load(home)?;
             let registered = schedule::task_exists()?;
             output!(compact json, json!({
                 "task": task, "registered": registered, "plan": plan, "last_run": last_run,
@@ -1115,9 +1113,7 @@ fn record_run(home: &Path, outcome: Outcome, reason: String) -> Result<()> {
 }
 
 fn save_run(home: &Path, run: RunRecord) -> Result<()> {
-    let mut state = State::load(home);
-    state.last_run = Some(run);
-    state.save(home)
+    State::update(home, |state| state.last_run = Some(run))
 }
 
 struct QuietWatch {

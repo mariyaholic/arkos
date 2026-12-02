@@ -248,6 +248,19 @@ impl UpdateState {
             "save update state",
         )
     }
+
+    /// Atomically load, mutate, and save `update-state.json` under a dedicated lock file.
+    pub fn update<T>(path: impl AsRef<Path>, f: impl FnOnce(&mut Self) -> T) -> Result<T> {
+        let path = path.as_ref();
+        fs::create_dir_all(crate::paths::parent_dir(path))
+            .map_err(Error::io("create update state directory"))?;
+        let _lock = crate::paths::lock_file(&path.with_extension("json.lock"))
+            .map_err(Error::io("lock update state"))?;
+        let mut state = Self::load(path)?;
+        let out = f(&mut state);
+        state.save(path)?;
+        Ok(out)
+    }
 }
 
 pub fn should_auto_check(mode: UpdateCheckMode, state: &UpdateState, now_epoch: u64) -> bool {
@@ -300,39 +313,38 @@ pub(crate) fn run_manual_check_with_prerelease(
     let current = SemVer::parse(env!("CARGO_PKG_VERSION"))?;
     let checked = check_latest_release_with_prerelease(effective_allow);
     let now = unix_now() as u64;
-    // Reload before saving so concurrent preference updates are preserved.
-    let mut state = UpdateState::load(state_path)?;
-    if let Some(allow) = allow_prerelease {
-        state.allow_prerelease = allow;
-    }
-    let outcome = match checked {
-        Ok((version, release_url)) => {
-            state.last_checked_epoch = Some(now);
-            state.retry_after_epoch = None;
-            state.last_error = None;
-            state.latest_release = Some(AvailableUpdate {
-                version,
-                release_url,
-            });
-            Ok(available_update(&current, &state).map_or(
-                UpdateCheckOutcome::UpToDate,
-                UpdateCheckOutcome::UpdateAvailable,
-            ))
+    // Reload under lock so concurrent preference updates are preserved.
+    UpdateState::update(state_path, |state| {
+        if let Some(allow) = allow_prerelease {
+            state.allow_prerelease = allow;
         }
-        Err(error) => {
-            if state
-                .last_checked_epoch
-                .is_some_and(|last| last > now.saturating_add(CLOCK_SKEW_TOLERANCE))
-            {
-                state.last_checked_epoch = None;
+        match checked {
+            Ok((version, release_url)) => {
+                state.last_checked_epoch = Some(now);
+                state.retry_after_epoch = None;
+                state.last_error = None;
+                state.latest_release = Some(AvailableUpdate {
+                    version,
+                    release_url,
+                });
+                Ok(available_update(&current, state).map_or(
+                    UpdateCheckOutcome::UpToDate,
+                    UpdateCheckOutcome::UpdateAvailable,
+                ))
             }
-            state.retry_after_epoch = Some(now.saturating_add(mode.error_backoff()));
-            state.last_error = Some(error.to_string());
-            Err(error)
+            Err(error) => {
+                if state
+                    .last_checked_epoch
+                    .is_some_and(|last| last > now.saturating_add(CLOCK_SKEW_TOLERANCE))
+                {
+                    state.last_checked_epoch = None;
+                }
+                state.retry_after_epoch = Some(now.saturating_add(mode.error_backoff()));
+                state.last_error = Some(error.to_string());
+                Err(error)
+            }
         }
-    };
-    state.save(state_path)?;
-    outcome
+    })?
 }
 
 pub fn installer_asset_name(version: &SemVer) -> String {
