@@ -28,15 +28,15 @@
 - **Schema 0002 layout and the suite ledger version**
   - From→To: claude.review → owner (Maria) and DupliCut
   - Done: owner decision 2026-11-25: the layout's migration takes the next free suite number, 0005 today; Arkos now accepts `user_version` up to 4 and creates its tables on a ledger another member started (`tests/suite_ledger.rs`); 32 MiB scan cache kept
-  - Next: review and merge mariyaholic/duplicut#4 (DupliCut accepts versions up to 4, also fixes its Unix lock and path separator); 0005 code waits on the merge gate in `docs/schema-0002-plan.md` section 7 and on the walk research
+  - Next: 0005 code waits on the merge gate in `docs/schema-0002-plan.md` section 7 and on the walk research; DupliCut raises its `KNOWN_MAX_VERSION` in the same change
   - Files: `src/db/mod.rs`, `docs/schema-0002-plan.md`, `docs/schema-contract.md`, `docs/h1-1.md`
   - Verify: `cargo test --test suite_ledger --test schema_contract --test contract`
-  - Blockers: until duplicut#4 merges, a ledger that Haki or Mamoru moves past 2 locks DupliCut out; DupliCut has no CI
+  - Blockers: none since mariyaholic/duplicut#4 merged (DupliCut accepts versions up to 4); DupliCut has no CI
 
 - **H2 features** (spec section 8: growth alerts, scheduled quiet snapshots, age and type heat, panel 1M-file gate)
   - From→To: claude.impl → claude.review
   - Done: `arkos alerts` and the scan's `growth:` line (`src/alerts.rs`); treemap colour by age or file type (`src/heat.rs`, `arkos panel --color`); `arkos schedule install|remove|status|run` (`src/schedule.rs`, uninstaller deletes the task); the 1M-file panel gate passes on Linux at 25 ms (`tests/panel_open.rs`); DupliCut reads snapshots (`duplicut/src/snapshot.rs`)
-  - Next: review; the Windows hand test (sections 7 to 9) checks the task, the checks and the panel on real hardware; Haki has no repository yet, so its side of "consuming snapshots" waits
+  - Next: merged in mariyaholic/arkos#11; owner decisions 2026-11-26 keep the 5-minute idle wait and the shared `--keep` (`docs/h1-1.md` rows 10 and 11); the Windows hand test (sections 7 to 9) checks the task, the checks and the panel on real hardware; Haki has no repository yet, so its side of "consuming snapshots" waits
   - Files: `src/alerts.rs`, `src/heat.rs`, `src/schedule.rs`, `src/cli.rs`, `src/panel/mod.rs`, `installer/arkos.iss`, `tests/alerts.rs`, `tests/heat.rs`, `tests/schedule.rs`, `tests/panel_open.rs`, `docs/user-guide.md`
   - Verify: the checks below; `cargo test --release --features panel --test panel_open -- --ignored --nocapture`
   - Blockers: the mid-scan stop and the fullscreen check only run on Windows; CI covers them through `ARKOS_QUIET_TEST` in debug builds. Hand test 2026-11-26: install, task XML and remove pass; `schtasks /Run` stays `Queued` until the machine is idle 5 minutes; the panel gate passes on NTFS at 87 ms; the rest waits for the later session
