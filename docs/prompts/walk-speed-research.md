@@ -72,6 +72,24 @@ indexes are filled in random order.
 6. The walk runs unelevated. The elevated MFT reader (`src/scan/mft.rs`) is a separate, experimental
    path and is out of scope.
 
+## Decisions already made
+
+The owner has settled these. Take them as fixed, and do not spend experiments on them unless your
+numbers show one of them blocks the floor; in that case, say so in the report and leave the change
+to the owner.
+
+| Date | Decision | Where it is recorded |
+|---|---|---|
+| 2026-11-18 | Tune the writer before any schema change (done; it took the walk from 35k to 80k files/s) | `docs/h1-1.md` row 1, Q1 |
+| 2026-11-18 | The new layout ships only together with a matching DupliCut change | `docs/h1-1.md` row 2 |
+| 2026-11-25 | The new layout's migration takes the next free suite number, 0005 today; `user_version` is one counter for the whole shared ledger and Arkos accepts up to 4 | `docs/schema-0002-plan.md` section 5 |
+| 2026-11-25 | The 32 MiB SQLite cache during a scan stays | `docs/h1-1.md` row 9 |
+| 2026-11-26 | Scheduled quiet snapshots keep waiting for 5 idle minutes before they start, so the walk's speed there matters less than in a manual scan | `docs/h1-1.md` row 10 |
+| 2026-11-26 | Scheduled runs prune to `--keep` together with manual scans of the same volume and root | `docs/h1-1.md` row 11 |
+
+The MFT reader stays experimental and out of scope (constraint 6). Release signing, the branch
+name and the six won't-fix scan findings in `docs/h1-1.md` are also settled.
+
 ## Questions to answer
 
 1. Where does the time go? Profile the writer and the workers separately (for example `perf` on
