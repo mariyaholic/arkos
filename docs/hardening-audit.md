@@ -1,0 +1,142 @@
+# CLI hardening audit (2026-12-17, branch `fix/cli-hardening`)
+
+This note records the explicit state machines and remaining gaps added on top of
+[`state-machines.md`](state-machines.md). Reproducing tests are in `tests/adverse.rs` and
+`tests/stress.rs`.
+
+## Scan lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> Locked: resolve_target, VolumeLock::acquire
+    Locked --> Locked: dead running rows abandoned + partial rows deleted
+    Locked --> Running: INSERT arkos_snapshots(state='running')
+    Running --> Running: walk batches; verify_lock before each commit
+    Running --> Complete: rollup, verify_lock, guarded UPDATE (state='running')
+    Running --> Failed: scan error, interrupt, lock lost, root lost, rollup error
+    Running --> Abandoned: sweep after crash (lock free) + partial rows deleted
+    Running --> Abandoned: next scan under the volume lock + partial rows deleted
+    Complete --> Deleted: prune --yes
+    Failed --> Deleted: prune --yes
+    Abandoned --> Deleted: prune --yes
+```
+
+| Transition | Trigger | Guards and behaviour |
+|---|---|---|
+| start -> running | `scan_with_finish` | lock held before the dead-row sweep and INSERT; dead rows found under the lock are marked `abandoned` and their `arkos_dirs`/`arkos_files` rows deleted in one transaction before INSERT |
+| running -> running | each walk batch | `progress.verify_lock()` checks that the lock file is still the file the handle locks before every commit; interruption is checked per entry, per directory and per batch |
+| running -> failed | any scan, rollup or completion error | `fail_snapshot` deletes the snapshot's partial rows and sets `failed` in one transaction; lock released on return |
+| running -> failed | SIGINT or SIGTERM (Unix) | handler sets an atomic flag; walk returns `Error::Busy("scan interrupted")`; active batch rolls back; exit 6; `fail_snapshot` runs |
+| running -> abandoned | next writable open or next scan of the same volume | lock free, or scan holds the lock; `abandon_running_row` sets `abandoned`, `finished_at` and deletes partial rows in the same transaction |
+| running -> complete | final guarded UPDATE | `AND state='running'`, row count must be 1; lock verified after walk and after rollup |
+| any -> deleted | prune | single DELETE statement evaluates plan and delete on one ledger snapshot; incremental vacuum beyond 32 MiB |
+
+Walk error policy:
+
+- An unreadable root at depth 0 (`read_dir` error) fails the scan: Input exit 3 if the root
+  disappeared, Io exit 1 for permission denied. It never produces an empty complete snapshot.
+- A child directory that disappears while the root remains is counted `skipped`; permission and
+  other per-entry errors are counted `denied`. The scan continues.
+- A child `NotFound` or other error while the scan root can no longer be stat'ed (unplugged drive,
+  unmount, renamed/deleted folder) fails the scan as root lost (Input exit 3).
+- A file entry that disappears between listing and `metadata()` is counted `skipped`; other metadata
+  errors are counted `denied` unless the root is gone.
+- The `denied` warning says entries, not directories, because the count covers both.
+
+The interrupt handler is installed when a scan starts (Unix). Windows has no handler yet; Ctrl-C
+terminates the process and the next writable open sweeps the `running` row and deletes partial rows.
+The MFT path verifies the lock after the scanner returns and before completion, not inside its phase
+loop.
+
+## Ledger open states
+
+`open_ledger` reads `user_version` and the table layout inside one `read_tx` snapshot, then refuses
+before writing any pragma or table:
+
+| Condition | Result |
+|---|---|
+| file is not SQLite | `Refused`, message contains `ledger.not_a_database`, exit 4 |
+| image corrupt or truncated | `Refused` or query error mapped to `ledger.corrupt`, exit 4; file untouched |
+| `user_version=0` with `arkos_*` tables | `Refused` `ledger.inconsistent`, exit 4 |
+| `user_version>=1` with only some `arkos_*` tables (no `arkos_snapshots`) | `Refused` `ledger.inconsistent: partial Arkos schema`, exit 4 |
+| `user_version=0`, no Arkos tables, other tables exist | `Refused` `ledger.foreign`, exit 4; foreign database untouched |
+| `user_version=0`, no tables | empty ledger; writable open creates 0001 in one transaction |
+| `user_version` 1..4, other member's tables only | allowed; Arkos creates its tables and keeps the higher version |
+| `user_version>4` | `Refused` `ledger.newer`, exit 4; nothing written |
+| absent ledger and read verb | `None` (empty list/status, exit 3 for snapshot verbs); no file created |
+
+The version and layout check runs inside `read_tx`, so a concurrent first migration cannot be seen
+between the two queries. `atomic_write` syncs the temp file, renames, and syncs the parent directory
+on Unix. The low-level `db::open` keeps its pre-test behaviour; CLI paths use `open_read` and
+`open_and_migrate_with`, which enforce the layout checks.
+
+## Lock, config and state lifecycle
+
+- Missing, unlocked, garbage or replaced-while-free lock files are recovered on the next acquire.
+- A held lock whose file is unlinked or replaced mid-scan is detected by `VolumeLock::verify()`
+  before the next commit, after the walk and before completion: exit 6 (`volume lock ... was removed
+  or replaced during the scan`) and the batch rolls back.
+- Same-volume concurrent scans: one holds the lock, the other exits 6 after `busy_timeout_ms`.
+  Different-volume scans both succeed through SQLite's busy timeout. Readers do not take write
+  transactions or sweep and keep working during a live scan.
+- `arkos.toml` is parsed under a sidecar lock and replaced atomically. A malformed file fails with
+  Cli exit 2, includes the config path, and is not overwritten. `schedule.json` and
+  `update-state.json` validate before any scheduler or network work, fail with Input exit 3 on
+  corrupt JSON, and leave the bytes unchanged. Missing files read as defaults.
+
+## Remaining gaps
+
+| Gap | Current behaviour | Needed next |
+|---|---|---|
+| Windows Ctrl-C | process termination; next open sweeps `running` and cleans partial rows | `SetConsoleCtrlHandler` for graceful abort |
+| Real Windows runs | `x86_64-pc-windows-gnu` check and Clippy pass with Zig cc; no Wine on this host | run on NTFS: mapped network drive refusal (`GetDriveTypeW`), long paths, UNC, junctions/reparse points, locked files, elevated NTFS guard, MFT reader, Task Scheduler |
+| Scan resume | interrupted/crashed scan restarts from zero; abandoned partial rows are deleted | out of scope for 0001 |
+| Corrupt ledger repair | clear refusal; no automatic rebuild or backup | restore from backup; schema 0002 backup plan is not implemented |
+| Lock loss window | verified at commit boundaries (<= 2 s or batch), not on every stat | acceptable race; detected before a complete snapshot commits |
+| Schema 0002 layout marker | not implemented; merge gate in `schema-0002-plan.md` still open | follow plan when DupliCut is ready |
+| Windows memory measurements | peak RSS measured on Linux only | measure on Windows hardware |
+
+## Measured stress results
+
+Linux 6.18 x86_64 container, 4 cores, release build, command
+`cargo test --locked --release --test stress -- --ignored --nocapture`. Fixture generated by
+`tests/support/fixture.rs`: 15,000 files, 800 dirs, depth 6, seed 11, 1,109,300,513 logical bytes,
+manifest hash `6e70b289b92ef6bb`; generation 1,987 ms. Query rows are medians of 5 CLI runs including
+process startup.
+
+| Operation | Result |
+|---|---|
+| First scan | 585.1 ms wall, peak RSS 15.7 MiB, 25,638 files/s |
+| Mutation during scan | complete snapshot, integrity_check ok |
+| `list --json` / `search '*.txt'` / `top --limit 20` / `stats` / `diff 1 latest --top 20` / `tree --depth 6` | 10.5 / 16.7 / 23.2 / 34.0 / 36.0 / 23.1 ms |
+| Prune cycles (3 x scan + `--dry-run` + `--yes --keep 2`) | 2 complete snapshots kept each cycle, integrity_check ok |
+| Concurrent scans, different volumes | both exit 0, 773.5 ms wall |
+| Concurrent scans, same volume (`busy_timeout_ms=100`) | statuses `[0, 6]`, 723.9 ms wall, one complete snapshot, integrity_check ok |
+| Concurrent reads during a scan | 20 `list --json` calls succeeded while scan took 988.7 ms |
+| Ledger size after cycles | 6,565,888 bytes |
+
+Interrupt stress (55,000 files, 1,000 dirs, depth 5, seed 19):
+
+| Case | Result |
+|---|---|
+| SIGINT while scan runs | exit 6, abort in 5.1 ms, snapshot `failed`, 0 partial rows, integrity_check ok; restart scan completes |
+| SIGKILL after a committed batch | partial rows before sweep `(702 dirs, 38,601 files)`; next scan sweeps row to `abandoned`, deletes partial rows `(0, 0)`, integrity_check ok; restart scan completes |
+| Total ignored stress command wall | 174 s (two heavy tests in parallel, including creating and deleting ~70k fixture files) |
+
+## Adverse cases (`tests/adverse.rs`, 15 tests, all pass)
+
+Root renamed mid-scan fails with Input exit 3 and leaves `failed` with no partial rows; removed lock
+file aborts before commit (Busy exit 6); dead-scan sweep deletes partial rows; garbage ledger refused
+as `ledger.not_a_database` without modification; truncated ledger refused clearly; foreign SQLite DB
+refused as `ledger.foreign` without writing; partial Arkos schema refused; corrupt `arkos.toml` fails
+with the path in the message and is not overwritten; corrupt `update-state.json` and `schedule.json`
+fail with exit 3 and are not overwritten; corrupt/wiped locks recover; locked and 1 GiB sparse files
+are scanned read-only with mtimes unchanged and no update state created; permission-denied entry is
+counted (`denied=1`) and the scan continues; unreadable root fails cleanly; read-only ledger fails
+write without corruption; 12-case deterministic random corruption matrix each either reads valid
+JSON or fails with a clear `arkos: ...` error (exit 4) and the read-only case leaves the file
+untouched.
+
+Toolchain checks: `cargo fmt --check`; Linux `cargo clippy --locked --all-targets -- -D warnings`;
+default and `--no-default-features` `cargo test --locked --all-targets`; Windows target
+`x86_64-pc-windows-gnu` check and Clippy with Zig 0.15.2 as C/link driver. Wine is not installed.
