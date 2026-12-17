@@ -17,7 +17,7 @@ pub const ARKOS_MIGRATION: u32 = 1;
 const MIGRATION_0001: &str = include_str!("0001.sql");
 
 pub fn open(path: &Path, busy_timeout_ms: u64, writable: bool) -> Result<Connection> {
-    open_with(path, busy_timeout_ms, writable, false)
+    open_ledger(path, busy_timeout_ms, writable, false, false)
 }
 
 /// Enable defensive settings and require a passing integrity check when `harden` is true.
@@ -27,7 +27,7 @@ pub fn open_with(
     writable: bool,
     harden: bool,
 ) -> Result<Connection> {
-    open_ledger(path, busy_timeout_ms, writable, harden)
+    open_ledger(path, busy_timeout_ms, writable, harden, true)
 }
 
 fn open_ledger(
@@ -35,6 +35,7 @@ fn open_ledger(
     busy_timeout_ms: u64,
     writable: bool,
     harden: bool,
+    check_layout: bool,
 ) -> Result<Connection> {
     let flags = if writable {
         fs::create_dir_all(parent_dir(path)).map_err(Error::io("create ledger directory"))?;
@@ -51,7 +52,15 @@ fn open_ledger(
     if harden {
         quick_check(&conn)?;
     }
-    let ver = version(&conn)?;
+    // Read version and schema identity in one snapshot so a concurrent migration cannot be
+    // observed half-applied between the two queries.
+    let ver = read_tx(&conn, || {
+        let ver = version(&conn)?;
+        if check_layout {
+            check_schema_identity(&conn, ver)?;
+        }
+        Ok(ver)
+    })?;
     conn.execute_batch("PRAGMA foreign_keys=ON;")
         .map_err(map_db_err)?;
     if writable {
@@ -152,7 +161,7 @@ pub fn open_read(path: &Path, busy_timeout_ms: u64) -> Result<Option<Connection>
     if !path.try_exists().map_err(Error::io("open ledger"))? {
         return Ok(None);
     }
-    let conn = open(path, busy_timeout_ms, false)?;
+    let conn = open_ledger(path, busy_timeout_ms, false, false, true)?;
     let initialized = read_tx(&conn, || {
         let ver = version(&conn)?;
         if ver == 0 && arkos_tables_exist(&conn)? {
@@ -185,6 +194,43 @@ fn inconsistent() -> Error {
     Error::Refused("ledger.inconsistent: tables present but user_version is 0".into())
 }
 
+fn any_arkos_table(conn: &Connection) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name LIKE 'arkos\\_%' ESCAPE '\\')",
+        [],
+        |r| r.get(0),
+    )
+    .map_err(map_db_err)
+}
+
+fn other_tables_exist(conn: &Connection) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\')",
+        [],
+        |r| r.get(0),
+    )
+    .map_err(map_db_err)
+}
+
+/// Refuse a partial Arkos schema or an unrelated SQLite database before writing anything.
+fn check_schema_identity(conn: &Connection, ver: u32) -> Result<()> {
+    let arkos = any_arkos_table(conn)?;
+    if ver == 0 && arkos {
+        return Err(inconsistent());
+    }
+    if arkos && !table_exists(conn, "arkos_snapshots")? {
+        return Err(Error::Refused(
+            "ledger.inconsistent: partial Arkos schema (arkos_snapshots is missing)".into(),
+        ));
+    }
+    if ver == 0 && !arkos && other_tables_exist(conn)? {
+        return Err(Error::Refused(
+            "ledger.foreign: database has user_version 0 and no Arkos tables; refusing to treat it as shimatsu.sqlite".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Install Arkos tables when absent, preserving a higher version set by another suite member.
 pub fn migrate(conn: &Connection) -> Result<u32> {
     let ver = version(conn)?;
@@ -194,9 +240,7 @@ pub fn migrate(conn: &Connection) -> Result<u32> {
     let tx =
         Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(map_db_err)?;
     let ver = version(&tx)?;
-    if ver == 0 && arkos_tables_exist(&tx)? {
-        return Err(inconsistent());
-    }
+    check_schema_identity(&tx, ver)?;
     if !table_exists(&tx, "arkos_snapshots")? {
         tx.execute_batch(MIGRATION_0001).map_err(map_db_err)?;
     }
@@ -239,9 +283,15 @@ fn with_tx<T>(
 }
 
 pub(crate) fn map_db_err(err: rusqlite::Error) -> Error {
-    use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
+    use rusqlite::ErrorCode::{DatabaseBusy, DatabaseCorrupt, DatabaseLocked, NotADatabase};
     match err.sqlite_error_code() {
         Some(DatabaseBusy | DatabaseLocked) => Error::Busy(format!("database busy: {err}")),
+        Some(DatabaseCorrupt) => Error::Refused(format!(
+            "ledger.corrupt: database image is malformed: {err}"
+        )),
+        Some(NotADatabase) => Error::Refused(format!(
+            "ledger.not_a_database: file is not a SQLite database: {err}"
+        )),
         _ => Error::Db(err),
     }
 }

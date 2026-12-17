@@ -1,6 +1,6 @@
 //! Bounded-worker iterative directory walker streaming batches into SQLite.
 
-use super::SnapshotWriter;
+use super::{interrupted, SnapshotWriter};
 use crate::db::map_db_err;
 use crate::exit::{Error, Result};
 use crate::progress::Reporter;
@@ -179,6 +179,7 @@ pub fn walk_into_snapshot(
         non_unicode: Mutex::default(),
         filter,
         has_path_globs: filter.globs.iter().any(|p| is_path_glob(p)),
+        root: root.to_path_buf(),
     };
     let (tx, rx) = mpsc::sync_channel(WRITER_QUEUE_CAPACITY);
     let mut stats = std::thread::scope(|scope| {
@@ -205,6 +206,21 @@ struct WalkCtx<'a> {
     non_unicode: Mutex<(u64, Vec<String>)>,
     filter: ScanFilter<'a>,
     has_path_globs: bool,
+    root: PathBuf,
+}
+
+fn root_unavailable(root: &Path) -> bool {
+    match fs::metadata(to_os_open_path(root)) {
+        Ok(meta) => !meta.is_dir(),
+        Err(_) => true,
+    }
+}
+
+fn root_lost(root: &Path) -> Error {
+    Error::Input(format!(
+        "scan root became unavailable during scan: {}",
+        normalize_display_path(root)
+    ))
 }
 
 impl WalkCtx<'_> {
@@ -247,15 +263,42 @@ impl WalkCtx<'_> {
         let item = &batch.item;
         let read_dir = match fs::read_dir(&open_path) {
             Ok(rd) => rd,
-            Err(e) if matches!(e.kind(), ErrorKind::PermissionDenied | ErrorKind::NotFound) => {
-                batch.denied += 1;
-                return Ok((batch, Vec::new()));
+            Err(e) => {
+                if item.depth == 0 {
+                    if e.kind() == ErrorKind::NotFound {
+                        return Err(root_lost(&item.path));
+                    }
+                    return Err(Error::io("read scan root")(e));
+                }
+                match e.kind() {
+                    ErrorKind::NotFound => {
+                        // A vanished subtree is skipped, unless the scan root itself went away.
+                        if root_unavailable(&self.root) {
+                            return Err(root_lost(&self.root));
+                        }
+                        batch.skipped += 1;
+                        return Ok((batch, Vec::new()));
+                    }
+                    ErrorKind::PermissionDenied => {
+                        batch.denied += 1;
+                        return Ok((batch, Vec::new()));
+                    }
+                    _ => {
+                        if root_unavailable(&self.root) {
+                            return Err(root_lost(&self.root));
+                        }
+                        batch.denied += 1;
+                        return Ok((batch, Vec::new()));
+                    }
+                }
             }
-            Err(source) => return Err(Error::io("read directory")(source)),
         };
 
         let mut children = Vec::new();
         for entry_res in read_dir {
+            if interrupted() {
+                return Err(Error::Busy("scan interrupted".into()));
+            }
             let Ok(entry) = entry_res else {
                 batch.denied += 1;
                 continue;
@@ -298,9 +341,23 @@ impl WalkCtx<'_> {
             }
 
             // Windows supplies the attributes in the directory listing. Unix reads link metadata.
-            let Ok(meta) = entry.metadata() else {
-                batch.denied += 1;
-                continue;
+            let meta = match entry.metadata() {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    // The entry was deleted after its directory was listed.
+                    if root_unavailable(&self.root) {
+                        return Err(root_lost(&self.root));
+                    }
+                    batch.skipped += 1;
+                    continue;
+                }
+                Err(_) => {
+                    if root_unavailable(&self.root) {
+                        return Err(root_lost(&self.root));
+                    }
+                    batch.denied += 1;
+                    continue;
+                }
             };
             let attrs = attributes(&meta);
             let placeholder = !meta.is_dir() && super::paths::attrs_are_placeholder(attrs);
@@ -344,6 +401,9 @@ fn consume_and_insert(
     let mut token_to_id: HashMap<u64, (i64, usize)> = HashMap::with_capacity(WRITER_QUEUE_CAPACITY);
 
     loop {
+        if interrupted() {
+            return Err(Error::Busy("scan interrupted".into()));
+        }
         let tx = conn.transaction().map_err(map_db_err)?;
         let since = Instant::now();
         let mut ops = 0;
@@ -352,6 +412,9 @@ fn consume_and_insert(
             loop {
                 let Ok(batch) = rx.recv() else { break true };
                 let batch = batch?;
+                if interrupted() {
+                    return Err(Error::Busy("scan interrupted".into()));
+                }
                 let parent_id = batch.item.parent_token.map(|token| {
                     let (id, remaining) = token_to_id
                         .get_mut(&token)
@@ -403,6 +466,10 @@ fn consume_and_insert(
                 }
             }
         };
+        if interrupted() {
+            return Err(Error::Busy("scan interrupted".into()));
+        }
+        progress.verify_lock()?;
         tx.commit().map_err(map_db_err)?;
         if finished {
             return Ok(stats);
