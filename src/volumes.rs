@@ -97,7 +97,7 @@ fn is_network_path(path: &Path) -> bool {
         match prefix.kind() {
             std::path::Prefix::UNC(..) | std::path::Prefix::VerbatimUNC(..) => return true,
             std::path::Prefix::Disk(letter) => {
-                // A mapped network drive (Z:\\) is a network path even though it looks local.
+                // A mapped network drive (Z:\) is a network path even though it looks local.
                 const DRIVE_REMOTE: u32 = 4;
                 let root = [u16::from(letter), u16::from(b':'), u16::from(b'\\'), 0];
                 let kind = unsafe {

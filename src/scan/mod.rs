@@ -460,7 +460,7 @@ pub(crate) fn growth_summary(
         conn,
         a,
         b,
-        AlertOptions {
+        alerts::AlertOptions {
             min_bytes: config.alert_min_bytes,
             min_percent: config.alert_min_percent,
             limit: 1,
