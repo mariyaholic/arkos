@@ -1,7 +1,9 @@
 //! Throttled scan progress on stderr.
 
-use crate::lock::Heartbeat;
+use crate::exit::Result;
+use crate::lock::{Heartbeat, VolumeLock};
 use std::io::{IsTerminal, Write};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const INTERVAL: Duration = Duration::from_millis(500);
@@ -12,6 +14,7 @@ pub struct Reporter {
     interval: Duration,
     last_line: Option<(Instant, usize)>,
     heartbeat: Option<Heartbeat>,
+    lock: Option<Arc<VolumeLock>>,
 }
 
 impl Reporter {
@@ -21,6 +24,7 @@ impl Reporter {
             interval: INTERVAL,
             last_line: None,
             heartbeat: None,
+            lock: None,
         }
     }
 
@@ -44,6 +48,19 @@ impl Reporter {
     }
     pub fn clear_heartbeat(&mut self) {
         self.heartbeat = None;
+    }
+    pub fn set_lock(&mut self, lock: Arc<VolumeLock>) {
+        self.lock = Some(lock);
+    }
+    pub fn clear_lock(&mut self) {
+        self.lock = None;
+    }
+    /// Fail if the volume lock file was removed or replaced while the scan runs.
+    pub fn verify_lock(&self) -> Result<()> {
+        match &self.lock {
+            Some(lock) => lock.verify(),
+            None => Ok(()),
+        }
     }
     pub fn tick(&mut self, files: u64, dirs: u64, bytes: u64) {
         if let Some(hb) = self.heartbeat.as_mut() {

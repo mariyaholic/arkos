@@ -136,6 +136,11 @@ pub(crate) fn atomic_write(
         let _ = fs::remove_file(&temp);
         return Err(Error::io(context)(source));
     }
+    // Make the rename durable on Unix; Windows has no portable directory fsync.
+    #[cfg(unix)]
+    if let Ok(dir) = File::open(dir) {
+        let _ = dir.sync_all();
+    }
     Ok(())
 }
 

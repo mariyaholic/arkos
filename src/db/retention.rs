@@ -39,11 +39,30 @@ pub fn sweep_abandoned_with_locks(conn: &Connection, locks_dir: &Path, now: i64)
     with_tx(conn, TransactionBehavior::Immediate, || {
         let mut changed = 0;
         for (id, _, _) in running_rows(conn)?.into_iter().filter(is_dead) {
-            let sql = "UPDATE arkos_snapshots SET state = 'abandoned', finished_at = ?1 WHERE id = ?2 AND state = 'running'";
-            changed += conn.execute(sql, params![now, id]).map_err(map_db_err)?;
+            if abandon_running_row(conn, id, now)? {
+                changed += 1;
+            }
         }
         Ok(changed)
     })
+}
+
+/// Mark one running row abandoned, and remove the partial directories and files it left.
+/// Callers must hold a write transaction or an autocommit connection.
+pub(crate) fn abandon_running_row(conn: &Connection, id: i64, now: i64) -> Result<bool> {
+    let updated = conn
+        .execute(
+            "UPDATE arkos_snapshots SET state = 'abandoned', finished_at = ?1 WHERE id = ?2 AND state = 'running'",
+            params![now, id],
+        )
+        .map_err(map_db_err)?;
+    if updated == 1 {
+        for table in ["arkos_files", "arkos_dirs"] {
+            conn.execute(&format!("DELETE FROM {table} WHERE snapshot_id = ?1"), [id])
+                .map_err(map_db_err)?;
+        }
+    }
+    Ok(updated == 1)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

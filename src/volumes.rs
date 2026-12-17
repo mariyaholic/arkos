@@ -62,6 +62,12 @@ fn parse_volume(input: &str) -> Result<(String, PathBuf)> {
     }
     let path_text = input.strip_prefix("dir:").unwrap_or(input);
     let path = Path::new(path_text);
+    if path.is_absolute() && is_network_path(path) {
+        return Err(Error::Unsupported(format!(
+            "lock.unsupported_fs: network share not supported: {}",
+            path.display()
+        )));
+    }
     let root = match fs::canonicalize(path) {
         Ok(canonical) if canonical.is_dir() => {
             Some(PathBuf::from(normalize_display_path(&canonical)))
@@ -88,10 +94,21 @@ fn parse_volume(input: &str) -> Result<(String, PathBuf)> {
 fn is_network_path(path: &Path) -> bool {
     #[cfg(windows)]
     if let Some(std::path::Component::Prefix(prefix)) = path.components().next() {
-        return matches!(
-            prefix.kind(),
-            std::path::Prefix::UNC(..) | std::path::Prefix::VerbatimUNC(..)
-        );
+        match prefix.kind() {
+            std::path::Prefix::UNC(..) | std::path::Prefix::VerbatimUNC(..) => return true,
+            std::path::Prefix::Disk(letter) => {
+                // A mapped network drive (Z:\\) is a network path even though it looks local.
+                const DRIVE_REMOTE: u32 = 4;
+                let root = [u16::from(letter), u16::from(b':'), u16::from(b'\\'), 0];
+                let kind = unsafe {
+                    windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(root.as_ptr())
+                };
+                if kind == DRIVE_REMOTE {
+                    return true;
+                }
+            }
+            _ => {}
+        }
     }
     let s = path.to_string_lossy();
     s.starts_with(r"\\") && !s.starts_with(r"\\?\") && !s.starts_with(r"\\.\")

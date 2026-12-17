@@ -113,7 +113,8 @@ impl Default for Config {
 
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
-        Self::parse(&read_config(path)?)
+        let text = read_config(path)?;
+        Self::parse(&text).map_err(|err| with_path(path, err))
     }
     pub fn set_update_check_policy(path: &Path, mode: UpdateCheckMode) -> Result<()> {
         Self::set_keys(path, &[("update_check", mode.as_str())])
@@ -158,7 +159,7 @@ impl Config {
             }
         }
         content.extend(updates.into_iter().filter_map(|(_, line)| line));
-        Self::parse(&content)?;
+        Self::parse(&content).map_err(|err| with_path(path, err))?;
         atomic_write(path, content.as_bytes(), ".arkos.toml.tmp", CONTEXT)
     }
     pub fn parse(text: &str) -> Result<Self> {
@@ -202,6 +203,15 @@ impl Config {
             }
         }
         Ok(cfg)
+    }
+}
+
+fn with_path(path: &Path, err: Error) -> Error {
+    let msg = format!("{}: {err}", path.display());
+    match err {
+        Error::Cli(_) => Error::Cli(msg),
+        Error::Refused(_) => Error::Refused(msg),
+        other => other,
     }
 }
 
