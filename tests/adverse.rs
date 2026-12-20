@@ -551,10 +551,10 @@ fn randomized_state_corruption_matrix_recovers_or_refuses_cleanly() {
                 // A flip in unused space can still leave a valid ledger; output must parse.
                 let _: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
             }
-            Some(code @ 1..=6) => {
+            Some(code) => {
+                assert_eq!(code, 4, "case {mode}: {err}");
                 assert!(err.starts_with("arkos: "), "case {mode}: {err}");
                 assert!(!err.contains("panicked"), "case {mode}: {err}");
-                assert_ne!(code, 2);
             }
             other => panic!("case {mode}: unexpected exit {other:?}: {err}"),
         }

@@ -270,27 +270,16 @@ impl WalkCtx<'_> {
                     }
                     return Err(Error::io("read scan root")(e));
                 }
-                match e.kind() {
-                    ErrorKind::NotFound => {
-                        // A vanished subtree is skipped, unless the scan root itself went away.
-                        if root_unavailable(&self.root) {
-                            return Err(root_lost(&self.root));
-                        }
-                        batch.skipped += 1;
-                        return Ok((batch, Vec::new()));
-                    }
-                    ErrorKind::PermissionDenied => {
-                        batch.denied += 1;
-                        return Ok((batch, Vec::new()));
-                    }
-                    _ => {
-                        if root_unavailable(&self.root) {
-                            return Err(root_lost(&self.root));
-                        }
-                        batch.denied += 1;
-                        return Ok((batch, Vec::new()));
-                    }
+                // A vanished or unreadable child is skipped, unless the scan root itself went away.
+                if root_unavailable(&self.root) {
+                    return Err(root_lost(&self.root));
                 }
+                if e.kind() == ErrorKind::NotFound {
+                    batch.skipped += 1;
+                } else {
+                    batch.denied += 1;
+                }
+                return Ok((batch, Vec::new()));
             }
         };
 
@@ -300,6 +289,9 @@ impl WalkCtx<'_> {
                 return Err(Error::Busy("scan interrupted".into()));
             }
             let Ok(entry) = entry_res else {
+                if root_unavailable(&self.root) {
+                    return Err(root_lost(&self.root));
+                }
                 batch.denied += 1;
                 continue;
             };
