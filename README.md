@@ -101,6 +101,34 @@ absolute folder path to store Arkos data there. Run `arkos paths` to see the
 resolved data paths. Arkos stores update state in `update-state.json` outside
 SQLite to keep Schema 0001 compatible with DupliCut.
 
+### Data safety and behaviour
+
+Arkos keeps the ledger safe when a scan stops early or a state file is damaged.
+
+- If a scan is killed or the machine loses power, the snapshot stays `running` until
+  the next scan of that volume. That scan marks it `abandoned` and deletes the partial
+  folder and file rows in the same transaction.
+- On Unix, Ctrl-C or `SIGTERM` during a scan stops the walk, rolls back the current
+  batch, marks the snapshot `failed`, and exits with code 6. On Windows, Ctrl-C ends
+  the process and the next scan cleans the partial snapshot as above.
+- A corrupt, truncated or foreign `shimatsu.sqlite` is refused with a clear `arkos:`
+  error and exit code 4, and the file is left untouched. Arkos also refuses a partial
+  Arkos schema and a ledger from a newer version. To recover a damaged ledger, restore
+  a backup; Arkos does not rebuild it.
+- If the scan root is removed, renamed or becomes unreadable during a scan, the scan
+  fails with a clear error and does not save a complete snapshot.
+- If the volume lock file is removed or replaced during a scan, the scan stops with
+  exit code 6 before the next batch commits.
+- Mapped network drives and UNC shares are refused. Scan a local folder instead.
+- A damaged `arkos.toml`, `schedule.json` or `update-state.json` fails with a clear
+  error that names the file, and the file is not overwritten. Delete the file to use
+  the defaults again.
+- On Unix, Arkos writes config and state files to a temporary file, syncs it, renames
+  it, and syncs the folder entry.
+
+See the [CLI hardening audit](docs/hardening-audit.md) for the state machines,
+remaining gaps and measured results.
+
 ## Build from source
 
 ```powershell
@@ -117,6 +145,7 @@ cargo test --no-default-features --all-targets
 - [M0 build contract](docs/spec-m0.md)
 - [Schema contract](docs/schema-contract.md)
 - [State machines](docs/state-machines.md)
+- [CLI hardening audit](docs/hardening-audit.md)
 - [Performance measurements](docs/measurements.md)
 
 ## License
