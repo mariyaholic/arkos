@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Arkos | Disk space, surveyed and compared</title>
+  <title>Arkos | Local disk snapshots for Windows</title>
   <meta name="description" content="Compare local disk snapshots on Windows, trace folder growth and export a static HTML treemap with Arkos.">
   <link rel="icon" href="./assets/images/arkos-icon.svg">
   <link rel="preload" href="./assets/fonts/cinzel-latin-700-normal.woff2" as="font" type="font/woff2" crossorigin>
@@ -21,9 +21,9 @@
     <button id="menu" aria-controls="nav" aria-expanded="false" class="js-only">Menu</button>
     <nav id="nav" aria-label="Main">
       <a href="#survey">Survey</a>
-      <a href="#reports">Panel &amp; Reports</a>
+      <a href="#reports">Reports</a>
       <a href="#schedule">Schedule</a>
-      <a href="#measurements">Measurements</a>
+      <a href="#measurements">Performance</a>
       <a href="#download">Download</a>
       <a href="https://github.com/mariyaholic/arkos/blob/main/docs/user-guide.md">Manual ↗</a>
     </nav>
@@ -40,15 +40,15 @@
       <div class="engraving">
         <img src="./assets/images/arkos-desk.webp" width="1200" height="800" fetchpriority="high" alt="A brass desk lamp lights a wooden treemap tray beside a pair of dividers and an open ledger.">
       </div>
-      <h1 id="title">Disk space, surveyed and compared</h1>
-      <p>Arkos records folder sizes on Windows, compares snapshots and shows where your disk space went.</p>
+      <h1 id="title">Track folder sizes</h1>
+      <p>Compare local Windows disk snapshots and see what grew.</p>
       <div class="actions">
         <a class="primary" href="#download"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 2v14m-6-6 6 6 6-6M3 16v5h18v-5"/></svg>Download v0.2.0</a>
         <a href="https://github.com/mariyaholic/arkos">GitHub source ↗</a>
       </div>
     </div>
     <div class="instrument hardware">
-      <div class="strip"><span><i class="lamp"></i> Sample survey</span><code id="root-path">D:\Studio</code><strong id="totals">68 → 76 GiB</strong></div>
+      <div class="strip"><span><i class="lamp"></i> Sample diff</span><code id="root-path">D:\Studio</code><strong id="totals">68 → 76 GiB</strong></div>
       <div class="glass">
         <!-- generated:map -->
         <svg id="map" viewBox="0 0 1200 760" width="1200" height="760" role="img" aria-labelledby="map-title">
@@ -516,7 +516,7 @@
         <button class="switch js-only" id="explain" aria-pressed="false">Explain growth</button>
       </div>
       <div class="legend"><span id="meaning">Selected folder</span><span id="outline-key" hidden>Selection</span><b id="denied">denied: 3</b></div>
-      <small class="missing">The blank box marks unreadable paths. Its area is not proportional to missing bytes.</small>
+      <small class="missing">Dashed box counts unreadable folders.</small>
       <div id="reason" aria-live="polite">
         <strong>Growth thresholds · 1 GiB and 20%</strong>
         <!-- generated:alert -->
@@ -624,7 +624,7 @@
 </section>
 
 <section id="reports" aria-labelledby="report-title">
-  <div class="chapter"><h2 id="report-title">Panel &amp; static reports</h2><span class="rule"></span><span>01 / 04</span></div>
+  <div class="chapter"><h2 id="report-title">Panel and reports</h2><span class="rule"></span><span>01 / 04</span></div>
   <div class="exhibit">
     <figure class="display hardware">
       <a id="screen" href="./assets/images/panel-dark-standard.png">
@@ -634,7 +634,7 @@
       <figcaption><i class="lamp"></i><span id="provenance" aria-live="polite">Dark panel · Standard · 860 × 580</span><i class="vents"></i></figcaption>
     </figure>
     <div class="console">
-      <p>Explore folders by depth, file age or file type in the native panel. Export a self-contained HTML treemap to open offline without scripts.</p>
+      <p>Browse folders by depth, age or type, or export an offline HTML treemap.</p>
       <div class="controls js-only">
         <div class="pair" role="group" aria-label="View"><button>Panel</button><button>Static HTML</button></div>
         <div class="pair" role="group" aria-label="Panel theme"><button>Dark</button><button>Light</button></div>
@@ -661,10 +661,10 @@
 </section>
 
 <section id="schedule" aria-labelledby="schedule-title">
-  <div class="chapter"><h2 id="schedule-title">Quiet snapshots &amp; shared ledger</h2><span class="rule"></span><span>02 / 04</span></div>
+  <div class="chapter"><h2 id="schedule-title">Schedules</h2><span class="rule"></span><span>02 / 04</span></div>
   <div class="units">
     <article class="hardware" id="watch">
-      <h3>Snapshot schedule</h3>
+      <h3>Task schedule</h3>
       <div class="watch-body">
         <svg viewBox="0 0 300 300" role="img" aria-label="24-hour dial with the start time set to 03:00 local">
           <defs>
@@ -701,11 +701,11 @@
         </div>
       </div>
       <div class="plaque" role="status"><i class="lamp"></i><span id="status">Scheduled: ready to scan unelevated</span></div>
-      <p>Windows Task Scheduler starts the walk <span id="cadence">daily</span> after 03:00 local on AC power with five idle minutes. Arkos skips fullscreen use and checks again every 10 seconds during a scan.</p>
+      <p>Runs <span id="cadence">daily</span> after 03:00 on AC power when idle for five minutes. Pauses during fullscreen apps.</p>
       <code id="plan">arkos schedule install --volume C: --every daily</code>
     </article>
     <article class="hardware">
-      <h3>Shared ledger</h3>
+      <h3>Shared database</h3>
       <svg id="vault" viewBox="0 0 550 284" role="group" aria-label="Schema 0001 table inspector">
         <defs>
           <linearGradient id="steel" x2="0" y2="1">
@@ -753,15 +753,15 @@
         </g>
       </svg>
       <div class="plaque" role="status" id="record">arkos_snapshots · Scan roots, times and status</div>
-      <p>Arkos holds an advisory lock per volume while it writes. DupliCut reads completed snapshots, folder totals and file metadata without taking that lock.</p>
+      <p>Arkos locks a volume while writing. DupliCut reads completed snapshots without waiting.</p>
       <a href="https://github.com/mariyaholic/arkos/blob/main/docs/schema-contract.md">Schema contract ↗</a>
     </article>
   </div>
 </section>
 
 <section id="measurements" aria-labelledby="measure-title">
-  <div class="chapter"><h2 id="measure-title">Panel speed &amp; limits</h2><span class="rule"></span><span>03 / 04</span></div>
-  <p>Panel open time for 1 million files in 55,561 folders, including the first headless frame. These November 2026 runs exclude GPU upload. <a href="https://github.com/mariyaholic/arkos/blob/main/docs/measurements.md">Measurements ↗</a></p>
+  <div class="chapter"><h2 id="measure-title">Performance</h2><span class="rule"></span><span>03 / 04</span></div>
+  <p>Panel open time for 1 million files in 55,561 folders (November 2026 headless runs, excluding GPU upload). <a href="https://github.com/mariyaholic/arkos/blob/main/docs/measurements.md">Measurements ↗</a></p>
   <div class="bench">
     <div class="hardware">
       <div class="strip"><span>Panel open</span><strong id="time" aria-live="polite">25 ms median</strong></div>
@@ -799,18 +799,18 @@
     </div>
   </div>
   <div class="limits">
-    <p><strong>Unelevated walk</strong> The default scan reads accessible paths and counts denied entries. Scan and report generation use zero network requests.</p>
-    <p><strong>Experimental elevated MFT</strong> <code>--mode mft --experimental</code> requires an administrator on NTFS. The Windows VHD run took 40,492 ms for about 121,000 files.</p>
+    <p><strong>Default scan</strong> Reads accessible paths without elevation, counts denied entries, and makes zero network requests.</p>
+    <p><strong>Elevated MFT (experimental)</strong> <code>--mode mft --experimental</code> requires admin on NTFS. Windows VHD run took 40,492 ms for ~121,000 files.</p>
   </div>
 </section>
 
 <section id="download" aria-labelledby="install-title">
-  <div class="chapter"><h2 id="install-title">Install v0.2.0</h2><span class="rule"></span><span>04 / 04</span></div>
+  <div class="chapter"><h2 id="install-title">Download</h2><span class="rule"></span><span>04 / 04</span></div>
   <div class="sheet">
     <div class="strip"><strong>Windows x64</strong><span>2026-12-02 · MIT</span><a href="https://github.com/mariyaholic/arkos/releases/tag/v0.2.0">Release notes ↗</a></div>
     <div class="paper">
       <div>
-        <h3>Downloads &amp; SHA-256</h3>
+        <h3>Windows x64 builds</h3>
         <!-- generated:assets -->
         <div class="artifact"><a href="https://github.com/mariyaholic/arkos/releases/download/v0.2.0/arkos-0.2.0-windows-x64-setup.exe">arkos-0.2.0-windows-x64-setup.exe</a><span>3,109,648 B</span><code>c2fa36886f594b667e7a47a2809fbbf4a7ec1125fdc299d42d092e6e03577dcb</code></div>
         <div class="artifact"><a href="https://github.com/mariyaholic/arkos/releases/download/v0.2.0/arkos-0.2.0-windows-x64.zip">arkos-0.2.0-windows-x64.zip</a><span>1,342,137 B</span><code>1c333fb62b65a7bcead2ef3e2632f7778e5a4368c2e2527b048cf0e52b30abd3</code></div>
@@ -820,12 +820,12 @@
         <p>The November 2026 benchmark binaries measured 2.06 MB on Linux and 2.40 MB on Windows GNU.</p>
       </div>
       <div>
-        <h3>Installer verification</h3>
-        <p>In PowerShell, open the download folder and compare the resulting hash with the installer’s SHA-256.</p>
+        <h3>Verify checksum</h3>
+        <p>Run in PowerShell from your download folder and compare against the hash on the left.</p>
         <div class="command"><code id="command">Get-FileHash .\arkos-0.2.0-windows-x64-setup.exe -Algorithm SHA256</code><button class="js-only" id="copy">Copy</button></div>
         <small id="feedback" role="status"></small>
-        <h3>Snapshot commands</h3>
-        <p>Replace 2 and 3 with your snapshot IDs. The last command previews which snapshots Arkos would prune.</p>
+        <h3>CLI examples</h3>
+        <p>Replace 2 and 3 with your snapshot IDs. <code>--dry-run</code> previews pruning without deleting data.</p>
         <pre>arkos scan --volume C: --label before-update
 arkos diff 2 3 --top 20
 arkos tree --snapshot 3 --out report.html
