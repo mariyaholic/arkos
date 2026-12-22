@@ -3,60 +3,53 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Arkos | Survey</title>
-  <meta name="description" content="Arkos records folder sizes on Windows, compares snapshots and exports local HTML treemaps.">
+  <title>Arkos | Disk space, surveyed and compared</title>
+  <meta name="description" content="Compare local disk snapshots on Windows, trace folder growth and export a static HTML treemap with Arkos.">
   <link rel="icon" href="./assets/images/arkos-icon.svg">
-  <link rel="preload" href="./assets/fonts/cinzel-latin-600-normal.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="./assets/fonts/cinzel-latin-700-normal.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="preload" href="./assets/fonts/outfit-latin-400-normal.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="preload" href="./assets/fonts/outfit-latin-500-normal.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="preload" href="./assets/fonts/cutive-mono-latin-400-normal.woff2" as="font" type="font/woff2" crossorigin>
   <script src="./scripts/theme.js"></script>
   <link rel="stylesheet" href="./styles/tokens.css">
   <link rel="stylesheet" href="./styles/site.css">
   <script type="module" src="./scripts/site.mjs"></script>
 </head>
 <body>
-  <a class="skip" href="#content">Skip to content</a>
-  <header class="rail">
-    <a class="brand" href="./"><img src="./assets/images/arkos-icon.svg" width="32" height="32" alt="">Arkos</a>
-    <nav aria-label="Main">
-      <a href="./" aria-current="page"><svg aria-hidden="true" class="icon Survey" viewBox="0 0 24 24"><path d="M3 4h18v16H3zM12 4v16m0-9h9"/></svg>Survey</a>
-      <a href="./reports/"><svg aria-hidden="true" class="icon Reports" viewBox="0 0 24 24"><path d="M6 3h9l4 4v14H6zM14 3v5h5M9 12h7m-7 4h5"/></svg>Reports</a>
-      <a href="./measurements/"><svg aria-hidden="true" class="icon Measurements" viewBox="0 0 24 24"><path d="M3 3v18h18M8 16v-5m5 5V5m5 11V9"/></svg>Measurements</a>
-      <a href="https://github.com/mariyaholic/arkos/blob/main/docs/user-guide.md"><svg aria-hidden="true" class="icon Manual" viewBox="0 0 24 24"><path d="M12 6Q8 3 2 5v14q6-2 10 1 4-3 10-1V5q-6-2-10 1v14"/></svg>Manual<span aria-hidden="true">↗</span></a>
-      <a href="#download"><svg aria-hidden="true" class="icon Download" viewBox="0 0 24 24"><path d="M12 3v12l-5-5m5 5 5-5M4 15v5h16v-5"/></svg>Download</a>
+<a class="skip" href="#content">Skip to content</a>
+<header>
+  <div class="bar">
+    <a class="brand" href="#survey"><img src="./assets/images/arkos-icon.svg" width="34" height="34" alt="">Arkos</a>
+    <span class="rule"></span>
+    <button id="menu" aria-controls="nav" aria-expanded="false" class="js-only">Menu</button>
+    <nav id="nav" aria-label="Main">
+      <a href="#survey">Survey</a>
+      <a href="#reports">Panel &amp; Reports</a>
+      <a href="#schedule">Schedule</a>
+      <a href="#measurements">Measurements</a>
+      <a href="#download">Download</a>
+      <a href="https://github.com/mariyaholic/arkos/blob/main/docs/user-guide.md">Manual ↗</a>
     </nav>
-    <div class="preferences js-only">
-      <button id="theme"><svg aria-hidden="true" class="icon Light" viewBox="0 0 24 24"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0"/></svg><svg aria-hidden="true" class="icon Dark" viewBox="0 0 24 24"><path d="M21 14A9 9 0 0 1 10 3a9 9 0 1 0 11 11Z"/></svg><span>Light mode</span></button>
-      <button id="motion"><svg aria-hidden="true" class="icon Pause" viewBox="0 0 24 24"><path d="M8 5v14m8-14v14"/></svg><svg aria-hidden="true" class="icon Resume" viewBox="0 0 24 24"><path d="M7 4v16l12-8z"/></svg><span>Pause motion</span></button>
+    <div class="prefs js-only">
+      <button id="theme"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 1v4m0 14v4M1 12h4m14 0h4M4 4l3 3m10 10 3 3M4 20l3-3M17 7l3-3M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0"/></svg><span>Light</span></button>
+      <button id="motion"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 4v16M16 4v16"/></svg><span>Pause motion</span></button>
     </div>
-  </header>
-  <main id="content">
-    <div class="heading">
-      <h1>Disk space survey</h1>
-      <button id="explain" aria-pressed="false" class="js-only">
-        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 18l7-8 4 4 7-9m-7 0h7v7"/></svg>Explain growth
-      </button>
+  </div>
+</header>
+<main id="content">
+<section id="survey" aria-labelledby="title">
+  <div class="counter">
+    <div class="intro">
+      <div class="engraving">
+        <img src="./assets/images/arkos-desk.webp" width="1200" height="800" fetchpriority="high" alt="A brass desk lamp lights a wooden treemap tray beside a pair of dividers and an open ledger.">
+      </div>
+      <h1 id="title">Disk space, surveyed and compared</h1>
+      <p>Arkos records folder sizes on Windows, compares snapshots and shows where your disk space went.</p>
+      <div class="actions">
+        <a class="primary" href="#download"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 2v14m-6-6 6 6 6-6M3 16v5h18v-5"/></svg>Download v0.2.0</a>
+        <a href="https://github.com/mariyaholic/arkos">GitHub source ↗</a>
+      </div>
     </div>
-    <p class="intro">Arkos scans Windows folders and compares their sizes across local snapshots.</p>
-    <figure id="survey">
-      <div class="map-key">
-        <strong><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 15l3-10h12l3 10v4H3zm0 0h18m-5 2h2"/></svg><code id="root-path">D:\Studio</code></strong>
-        <span>Demonstration snapshot pair</span>
-        <code id="totals">68 → 76 GiB</code>
-      </div>
-      <div class="controls js-only">
-        <button id="before">Before <code>#10</code></button>
-        <input type="range" id="wipe" aria-label="After snapshot visible" min="0" max="100" value="50">
-        <button id="after">After <code>#11</code></button>
-      </div>
-      <div class="plate">
-        <svg class="registration" viewBox="0 0 1200 800" width="1200" height="800" preserveAspectRatio="none" aria-hidden="true">
-          <path d="M0 0L932 800 1200 0 0 300 1200 800 900 0 0 800 1200 420 0 0M430 0L0 600 1200 77 721 800 0 135 1120 0 1200 690 114 800Z"/>
-          <circle cx="600" cy="400" r="410"/><circle cx="600" cy="400" r="590"/>
-        </svg>
-        <div class="scale" aria-hidden="true"><span>After #11</span><i></i><span>Before #10</span></div>
+    <div class="instrument hardware">
+      <div class="strip"><span><i class="lamp"></i> Sample survey</span><code id="root-path">D:\Studio</code><strong id="totals">68 → 76 GiB</strong></div>
+      <div class="glass">
         <!-- generated:map -->
         <svg id="map" viewBox="0 0 1200 760" width="1200" height="760" role="img" aria-labelledby="map-title">
           <title id="map-title">Folder sizes for snapshots #10 and #11. The comparison table below lists every folder.</title>
@@ -112,8 +105,8 @@
             <g id="pin" fill="none" stroke="currentColor" stroke-width="2">
               <circle r="15"/><circle r="4" fill="currentColor"/><path d="M-23 0h13m20 0h13M0-23v13m0 20v13"/>
             </g>
-            <clipPath id="new"><rect width="600" height="760"/></clipPath>
-            <clipPath id="old"><rect x="600" width="600" height="760"/></clipPath>
+            <clipPath id="new"><rect width="1200" height="760"/></clipPath>
+            <clipPath id="old"><rect x="1200" width="0" height="760"/></clipPath>
           </defs>
           <g clip-path="url(#new)">
             <svg x="3" y="3" width="673" height="43" class="tile zone0 group small" data-folder="0">
@@ -498,51 +491,46 @@
             </svg>
           </g>
           <path id="bracket" fill="none"/>
-          <g id="divider" transform="translate(600 0)">
-            <path stroke="var(--bg-deepest)" stroke-width="7" d="M0 0V760"/>
-            <path stroke="var(--text)" stroke-width="3" d="M0 0V760"/>
-            <circle cy="295" r="28" fill="var(--text)"/>
-            <path stroke="var(--bg-ground)" stroke-width="3" fill="none" d="M-6 286l-9 9 9 9m12-18 9 9-9 9"/>
-            <rect x="-22" width="44" height="760" fill="transparent"/>
+          <g id="divider" class="js-only" transform="translate(600 0)">
+            <path stroke="#100e15" stroke-width="11" d="M0 0V760"/>
+            <path stroke="#f5d18c" stroke-width="5" d="M0 0V760"/>
+            <path d="M0 324l42 56-42 56-42-56Z" fill="url(#brass)" stroke="#251824" stroke-width="5"/>
+            <path d="M0 343l28 37-28 37-28-37Z" fill="#332a27" stroke="#f6d898" stroke-width="3"/>
+            <path stroke="#ffe0a3" stroke-width="4" fill="none" d="M-6 371l-8 9 8 9m12-18 8 9-8 9"/>
+            <rect x="-32" width="64" height="760" fill="transparent"/>
           </g>
         </svg>
         <!-- end:map -->
       </div>
-      <div class="denied"><span aria-hidden="true"></span><strong><code id="denied">denied: 3</code></strong> <span>Arkos skipped these unreadable folders. The blank box is not proportional to missing bytes.</span></div>
-      <figcaption>Snapshot #10 (before) and snapshot #11 (after) use <a href="./assets/fixtures/snapshots.json">demonstration data</a> pending a live export. Tile area represents logical size within each parent. <span class="hint js-only">Drag the divider or select a folder.</span></figcaption>
-    </figure>
-    <div id="inspector-slot">
-      <aside id="inspector" aria-label="Folder inspector">
-        <div aria-live="polite" aria-atomic="true">
-          <h2>Selected folder</h2>
+      <div class="wipe js-only">
+        <button id="before">Before #10</button>
+        <input type="range" min="0" max="100" value="50" id="wipe" aria-label="After snapshot coverage">
+        <button id="after">After #11</button>
+      </div>
+      <div class="inspect">
+        <a href="#folders" id="readout" aria-live="polite">
           <code id="path">D:\Studio\Video\Renders</code>
-          <dl>
-            <dt id="byte-label">Logical bytes (#11)</dt><dd id="bytes">21,474,836,480 B</dd>
-            <dt>Change</dt><dd id="delta">+8 GiB</dd>
-            <dt id="share-label">Parent share (#11)</dt><dd id="share">57.1%</dd>
-          </dl>
-        </div>
-        <div class="legend">
-          <h2>Legend</h2>
-          <p><i class="swatch"></i><span id="meaning" aria-live="polite">Selected folder</span></p>
-          <p id="outline-key" hidden><i class="swatch edge"></i>Selected folder</p>
-          <p><i class="swatch gap"></i>Unreadable</p>
-          <p class="threshold" hidden>≥ 1 GiB and ≥ 20%</p>
-        </div>
-      </aside>
-    </div>
-    <div id="reason" hidden>
-      <h2>Growth alert</h2>
-      <!-- generated:alert -->
+          <strong id="delta">+8 GiB</strong>
+          <small><span id="bytes">21,474,836,480 B</span> · <span id="share">57.1%</span> of parent <span id="snapshot">#11</span></small>
+        </a>
+        <button class="switch js-only" id="explain" aria-pressed="false">Explain growth</button>
+      </div>
+      <div class="legend"><span id="meaning">Selected folder</span><span id="outline-key" hidden>Selection</span><b id="denied">denied: 3</b></div>
+      <small class="missing">The blank box marks unreadable paths. Its area is not proportional to missing bytes.</small>
+      <div id="reason" aria-live="polite">
+        <strong>Growth thresholds · 1 GiB and 20%</strong>
+        <!-- generated:alert -->
       <p><code>Video\Renders</code> grew by +8 GiB (66.7%). It accounts for 8 of the 9 GiB increase in <code>Video</code> (88.9%). Arkos reports the child alone when it meets both thresholds and accounts for at least half the parent’s growth.</p>
       <!-- end:alert -->
+      </div>
     </div>
-    <section>
-      <h2>Folder comparison</h2>
-      <p>Each parent total includes its children. The last column gives each folder’s share of its parent in snapshot #11.</p>
-      <table id="folders">
-        <thead><tr><th scope="col">Folder</th><th scope="col">#10</th><th scope="col">#11</th><th scope="col">Change</th><th scope="col">Share</th></tr></thead>
-        <!-- generated:table -->
+  </div>
+  <details id="folders" open>
+    <summary>Folder comparison <span>19 folders · #10 to #11</span></summary>
+    <p>Sample sizes are logical bytes. Each parent includes its children. Share refers to the parent in snapshot #11.</p>
+    <table>
+      <thead><tr><th scope="col">Folder</th><th scope="col">#10</th><th scope="col">#11</th><th scope="col">Change</th><th scope="col">Share</th></tr></thead>
+      <!-- generated:table -->
         <tbody>
           <tr data-folder="0" data-path="D:\Studio\Video" data-bytes="37,580,963,840 B" data-before="27,917,287,424 B" data-share="38.2%" class="parent">
             <th scope="row"><span title="D:\Studio\Video">Video</span></th>
@@ -630,55 +618,224 @@
           </tr>
         </tbody>
         <!-- end:table -->
-      </table>
-    </section>
-    <section id="download">
-      <h2>v0.2.0 Download</h2>
-      <p>Windows x64 · <time datetime="2026-12-02T09:10:25Z">2 December 2026</time> · MIT · <a href="https://github.com/mariyaholic/arkos/releases/tag/v0.2.0">Release notes ↗</a></p>
-      <p>Run the installer, extract the ZIP, or use <code>arkos.exe</code> directly. The standalone file is 2.66 MB. Verify your download in PowerShell against the matching entry in <code>SHA256SUMS.txt</code>.</p>
-      <ul>
-        <li>
-          <a href="https://github.com/mariyaholic/arkos/releases/download/v0.2.0/arkos-0.2.0-windows-x64-setup.exe">Windows x64 installer ↓</a>
-          <code>3,109,648 B</code>
-          <details>
-            <summary>Verify <code>arkos-0.2.0-windows-x64-setup.exe</code></summary>
-            <code class="command">Get-FileHash -Algorithm SHA256 .\arkos-0.2.0-windows-x64-setup.exe</code>
-            <button class="copy" hidden>Copy command</button>
-            <p>Expected SHA-256</p>
-            <code>c2fa36886f594b667e7a47a2809fbbf4a7ec1125fdc299d42d092e6e03577dcb</code>
-          </details>
-        </li>
-        <li>
-          <a href="https://github.com/mariyaholic/arkos/releases/download/v0.2.0/arkos-0.2.0-windows-x64.zip">Portable ZIP ↓</a>
-          <code>1,342,137 B</code>
-          <details>
-            <summary>Verify <code>arkos-0.2.0-windows-x64.zip</code></summary>
-            <code class="command">Get-FileHash -Algorithm SHA256 .\arkos-0.2.0-windows-x64.zip</code>
-            <button class="copy" hidden>Copy command</button>
-            <p>Expected SHA-256</p>
-            <code>1c333fb62b65a7bcead2ef3e2632f7778e5a4368c2e2527b048cf0e52b30abd3</code>
-          </details>
-        </li>
-        <li>
-          <a href="https://github.com/mariyaholic/arkos/releases/download/v0.2.0/arkos.exe">Standalone executable ↓</a>
-          <code>2,664,448 B</code>
-          <details>
-            <summary>Verify <code>arkos.exe</code></summary>
-            <code class="command">Get-FileHash -Algorithm SHA256 .\arkos.exe</code>
-            <button class="copy" hidden>Copy command</button>
-            <p>Expected SHA-256</p>
-            <code>52db7931a4555587d0d921c7cb6bd0ca5c3db32c1e3f49adee3aa4d9d7460cfb</code>
-          </details>
-        </li>
-        <li>
-          <a href="https://github.com/mariyaholic/arkos/releases/download/v0.2.0/SHA256SUMS.txt">SHA256SUMS.txt ↓</a>
-          <code>273 B</code>
-        </li>
-      </ul>
-      <a href="https://github.com/mariyaholic/arkos/blob/main/docs/user-guide.md">Installation and user guide ↗</a>
-    </section>
+    </table>
+    <a href="#readout" class="js-only">Selected folder on the map ↑</a>
+  </details>
+</section>
 
-    <footer><a href="https://github.com/mariyaholic/arkos">Source on GitHub ↗</a><a href="https://github.com/mariyaholic/arkos/releases">GitHub Releases ↗</a></footer>
-  </main>
+<section id="reports" aria-labelledby="report-title">
+  <div class="chapter"><h2 id="report-title">Panel &amp; static reports</h2><span class="rule"></span><span>01 / 04</span></div>
+  <div class="exhibit">
+    <figure class="display hardware">
+      <a id="screen" href="./assets/images/panel-dark-standard.png">
+        <img src="./assets/images/panel-dark-standard.webp" width="860" height="580" loading="lazy" alt="Dark Arkos panel with a treemap of the workstation snapshot">
+        <span aria-hidden="true">⛶</span>
+      </a>
+      <figcaption><i class="lamp"></i><span id="provenance" aria-live="polite">Dark panel · Standard · 860 × 580</span><i class="vents"></i></figcaption>
+    </figure>
+    <div class="console">
+      <p>Explore folders by depth, file age or file type in the native panel. Export a self-contained HTML treemap to open offline without scripts.</p>
+      <div class="controls js-only">
+        <div class="pair" role="group" aria-label="View"><button>Panel</button><button>Static HTML</button></div>
+        <div class="pair" role="group" aria-label="Panel theme"><button>Dark</button><button>Light</button></div>
+        <div class="pair" role="group" aria-label="Panel size"><button>Standard</button><button>Compact</button></div>
+      </div>
+      <div class="rack">
+        <a href="./assets/images/panel-dark-standard.png" data-size="860x580"><img loading="lazy" src="./assets/images/panel-dark-standard.webp" width="860" height="580" alt="">Dark standard</a>
+        <a href="./assets/images/panel-light-standard.png" data-size="860x580"><img loading="lazy" src="./assets/images/panel-light-standard.webp" width="860" height="580" alt="">Light standard</a>
+        <a href="./assets/images/panel-dark-compact.png" data-size="680x480"><img loading="lazy" src="./assets/images/panel-dark-compact.webp" width="680" height="480" alt="">Dark compact</a>
+        <a href="./assets/images/panel-light-compact.png" data-size="680x480"><img loading="lazy" src="./assets/images/panel-light-compact.webp" width="680" height="480" alt="">Light compact</a>
+        <a href="./assets/images/treemap.png" data-size="1360x980"><img loading="lazy" src="./assets/images/treemap.webp" width="860" height="620" alt="">HTML treemap</a>
+        <a href="./assets/images/treemap-full.png" data-size="1360x1650"><img loading="lazy" src="./assets/images/treemap-full.webp" width="860" height="1043" alt="">Full report</a>
+      </div>
+    </div>
+  </div>
+  <dialog aria-label="Arkos captures">
+    <div class="toolbar">
+      <button id="prev">← Prev</button><button id="next">Next →</button>
+      <span id="caption" aria-live="polite"></span>
+      <button id="zoom" aria-pressed="false">150%</button><button id="close">Close</button>
+    </div>
+    <div class="viewport" tabindex="0" aria-label="Capture"></div>
+  </dialog>
+</section>
+
+<section id="schedule" aria-labelledby="schedule-title">
+  <div class="chapter"><h2 id="schedule-title">Quiet snapshots &amp; shared ledger</h2><span class="rule"></span><span>02 / 04</span></div>
+  <div class="units">
+    <article class="hardware" id="watch">
+      <h3>Snapshot schedule</h3>
+      <div class="watch-body">
+        <svg viewBox="0 0 300 300" role="img" aria-label="24-hour dial with the start time set to 03:00 local">
+          <defs>
+            <linearGradient id="brass" x2=".8" y2="1">
+              <stop stop-color="#855328"/><stop offset=".24" stop-color="#ffe1a0"/><stop offset=".48" stop-color="#936334"/><stop offset=".76" stop-color="#f7d99d"/><stop offset="1" stop-color="#75492d"/>
+            </linearGradient>
+            <radialGradient id="enamel"><stop stop-color="#253d39"/><stop offset=".86" stop-color="#152524"/><stop offset="1" stop-color="#080e14"/></radialGradient>
+          </defs>
+          <circle cx="150" cy="150" r="147" fill="url(#brass)" stroke="#171216" stroke-width="4"/>
+          <circle cx="150" cy="150" r="136" fill="url(#enamel)" stroke="#5a3b28" stroke-width="4"/>
+          <g stroke="#edcd92" fill="none">
+            <circle cx="150" cy="150" r="125" stroke-dasharray="1 5" pathLength="576" stroke-width="6"/>
+            <circle cx="150" cy="150" r="121" stroke-dasharray="2 30" pathLength="768" stroke-width="14" transform="rotate(-.47 150 150)"/>
+            <circle cx="150" cy="150" r="83" opacity=".45"/>
+            <path d="M150 68v164M68 150h164" opacity=".22"/>
+            <path d="M235 65l7-7" stroke-width="9"/>
+          </g>
+          <g text-anchor="middle" fill="#ffe2ac" font-family="var(--mono)" font-size="22">
+            <text x="150" y="54">00</text><text x="222" y="84">03</text>
+            <text x="252" y="158">06</text><text x="222" y="228">09</text>
+            <text x="150" y="259">12</text><text x="78" y="228">15</text>
+            <text x="48" y="158">18</text><text x="78" y="84">21</text>
+            <rect x="108" y="182" width="84" height="29" rx="3" fill="#090e13" stroke="#937345"/>
+            <text x="150" y="204">03:00</text>
+          </g>
+          <path id="needle" fill="url(#brass)" stroke="#f8d599" d="M150 22l6 129-6 24-6-24Z"/>
+          <circle cx="150" cy="150" r="12" fill="url(#brass)" stroke="#090e13" stroke-width="3"/>
+        </svg>
+        <div class="conditions js-only">
+          <div class="pair" role="group" aria-label="Schedule frequency"><button aria-pressed="true">Daily</button><button aria-pressed="false">Weekly</button></div>
+          <button id="ac" class="switch" role="switch" aria-checked="true">AC power connected</button>
+          <button id="idle" class="switch" role="switch" aria-checked="true">5 min idle</button>
+          <button id="game" class="switch" role="switch" aria-checked="false">Fullscreen game active</button>
+        </div>
+      </div>
+      <div class="plaque" role="status"><i class="lamp"></i><span id="status">Scheduled: ready to scan unelevated</span></div>
+      <p>Windows Task Scheduler starts the walk <span id="cadence">daily</span> after 03:00 local on AC power with five idle minutes. Arkos skips fullscreen use and checks again every 10 seconds during a scan.</p>
+      <code id="plan">arkos schedule install --volume C: --every daily</code>
+    </article>
+    <article class="hardware">
+      <h3>Shared ledger</h3>
+      <svg id="vault" viewBox="0 0 550 284" role="group" aria-label="Schema 0001 table inspector">
+        <defs>
+          <linearGradient id="steel" x2="0" y2="1">
+            <stop stop-color="#646672"/><stop offset=".18" stop-color="#393b48"/><stop offset="1" stop-color="#20202a"/>
+          </linearGradient>
+          <g id="rivets" fill="url(#brass)" stroke="#18131c" stroke-width="2">
+            <circle cx="68" cy="28" r="6"/><circle cx="482" cy="28" r="6"/>
+          </g>
+        </defs>
+        <path fill="#0c0d14" stroke="#8d7655" d="M50 20l33-17h384l33 17v202H50Z"/>
+        <rect x="50" y="16" width="450" height="208" rx="10" fill="url(#steel)" stroke="#ae956f"/>
+        <use href="#rivets"/><use href="#rivets" y="181"/>
+        <path d="M85 48h380v154H85Z" fill="#0d0e14" stroke="#17141d" stroke-width="6"/>
+        <g fill="#fff1d9" font-family="var(--mono)" font-size="20">
+          <text x="93" y="38">shimatsu.sqlite</text><text x="455" y="38" text-anchor="end">Schema 0001</text>
+          <path d="M27 238V77h65M458 77h65v161" fill="none" stroke="#cfad73" stroke-width="4"/>
+          <path d="M16 176v-16a11 11 0 0 1 22 0v16" fill="#13161c" stroke="url(#brass)" stroke-width="5"/>
+          <rect x="9" y="170" width="36" height="28" rx="4" fill="url(#brass)"/><path d="M27 180v9" stroke="#15121e" stroke-width="6"/>
+          <g class="drawer" transform="translate(0 0)">
+            <path d="M27 77h496" stroke="currentColor" stroke-width="4"/>
+            <path d="M69 70l14 7-14 7M504 70l14 7-14 7" fill="currentColor"/>
+            <path d="M90 62l13-8h344l13 8v31H90Z" fill="#827563"/>
+            <rect x="90" y="62" width="370" height="35" rx="3" fill="url(#steel)" stroke="currentColor" stroke-width="2"/>
+            <path d="M108 75h37v10h-37zM405 75h37v10h-37z" fill="url(#brass)" stroke="#141217" stroke-width="3"/>
+            <text x="275" y="87" text-anchor="middle">arkos_snapshots</text>
+          </g>
+          <g class="drawer" transform="translate(0 50)">
+            <path d="M27 77h496" stroke="currentColor" stroke-width="4"/>
+            <path d="M69 70l14 7-14 7M504 70l14 7-14 7" fill="currentColor"/>
+            <path d="M90 62l13-8h344l13 8v31H90Z" fill="#827563"/>
+            <rect x="90" y="62" width="370" height="35" rx="3" fill="url(#steel)" stroke="currentColor" stroke-width="2"/>
+            <path d="M108 75h37v10h-37zM405 75h37v10h-37z" fill="url(#brass)" stroke="#141217" stroke-width="3"/>
+            <text x="275" y="87" text-anchor="middle">arkos_dirs</text>
+          </g>
+          <g class="drawer" transform="translate(0 100)">
+            <path d="M27 77h496" stroke="currentColor" stroke-width="4"/>
+            <path d="M69 70l14 7-14 7M504 70l14 7-14 7" fill="currentColor"/>
+            <path d="M90 62l13-8h344l13 8v31H90Z" fill="#827563"/>
+            <rect x="90" y="62" width="370" height="35" rx="3" fill="url(#steel)" stroke="currentColor" stroke-width="2"/>
+            <path d="M108 75h37v10h-37zM405 75h37v10h-37z" fill="url(#brass)" stroke="#141217" stroke-width="3"/>
+            <text x="275" y="87" text-anchor="middle">arkos_files</text>
+          </g>
+          <text x="12" y="262" fill="var(--text)">Arkos writes</text>
+          <text x="538" y="262" fill="var(--text)" text-anchor="end">DupliCut reads</text>
+        </g>
+      </svg>
+      <div class="plaque" role="status" id="record">arkos_snapshots · Scan roots, times and status</div>
+      <p>Arkos holds an advisory lock per volume while it writes. DupliCut reads completed snapshots, folder totals and file metadata without taking that lock.</p>
+      <a href="https://github.com/mariyaholic/arkos/blob/main/docs/schema-contract.md">Schema contract ↗</a>
+    </article>
+  </div>
+</section>
+
+<section id="measurements" aria-labelledby="measure-title">
+  <div class="chapter"><h2 id="measure-title">Panel speed &amp; limits</h2><span class="rule"></span><span>03 / 04</span></div>
+  <p>Panel open time for 1 million files in 55,561 folders, including the first headless frame. These November 2026 runs exclude GPU upload. <a href="https://github.com/mariyaholic/arkos/blob/main/docs/measurements.md">Measurements ↗</a></p>
+  <div class="bench">
+    <div class="hardware">
+      <div class="strip"><span>Panel open</span><strong id="time" aria-live="polite">25 ms median</strong></div>
+      <div class="meter"><div id="level"></div></div>
+      <div class="marks"><span>0</span><span>500</span><span>1,000</span><span>1,500 ms</span></div>
+      <div class="modes">
+        <div>Depth treemap (Linux)<strong>25 ms</strong></div>
+        <div>Depth treemap (Windows VHD)<strong>87 ms</strong></div>
+        <div>Age heat (Windows VHD)<strong>1,322 ms</strong></div>
+        <div>Stats tab (Windows VHD)<strong>1,402 ms</strong></div>
+      </div>
+    </div>
+    <div class="lookup">
+      <h3>Index lookup</h3>
+      <svg id="routes" viewBox="0 0 960 320" width="960" height="320" role="img" aria-label="The depth treemap reads up to 2,049 folder rows and zero file rows. Age heat reads every file row once. Stats groups file rows by age and extension.">
+        <g fill="none" stroke="currentColor" stroke-width="3">
+          <path d="M20 80v150c0 36 164 36 164 0V80M20 130c0 36 164 36 164 0M20 180c0 36 164 36 164 0" fill="var(--bg-panel)"/>
+          <ellipse cx="102" cy="80" rx="82" ry="28" fill="var(--bg-panel)"/>
+        </g>
+        <text x="102" y="91">SQLite</text>
+        <g class="route">
+          <path d="M184 120h40V78h696m-20-15 20 15-20 15"/>
+          <rect x="272" y="37" width="360" height="82" rx="5"/>
+          <text x="452" y="89">arkos_dirs_bytes</text>
+          <text x="785" y="53">≤ 2,049 folders</text><text x="785" y="121">0 files</text>
+        </g>
+        <g class="route">
+          <path d="M184 194h40v46h696m-20-15 20 15-20 15"/>
+          <rect x="272" y="199" width="360" height="82" rx="5"/>
+          <text x="452" y="251">arkos_files</text>
+          <text x="785" y="215">1,000,000 files</text><text x="785" y="283">Full scan</text>
+        </g>
+      </svg>
+      <p id="metric" aria-live="polite">Depth uses the folder size index. Age heat reads every file row once. Stats totals extensions and ages.</p>
+    </div>
+  </div>
+  <div class="limits">
+    <p><strong>Unelevated walk</strong> The default scan reads accessible paths and counts denied entries. Scan and report generation use zero network requests.</p>
+    <p><strong>Experimental elevated MFT</strong> <code>--mode mft --experimental</code> requires an administrator on NTFS. The Windows VHD run took 40,492 ms for about 121,000 files.</p>
+  </div>
+</section>
+
+<section id="download" aria-labelledby="install-title">
+  <div class="chapter"><h2 id="install-title">Install v0.2.0</h2><span class="rule"></span><span>04 / 04</span></div>
+  <div class="sheet">
+    <div class="strip"><strong>Windows x64</strong><span>2026-12-02 · MIT</span><a href="https://github.com/mariyaholic/arkos/releases/tag/v0.2.0">Release notes ↗</a></div>
+    <div class="paper">
+      <div>
+        <h3>Downloads &amp; SHA-256</h3>
+        <!-- generated:assets -->
+        <div class="artifact"><a href="https://github.com/mariyaholic/arkos/releases/download/v0.2.0/arkos-0.2.0-windows-x64-setup.exe">arkos-0.2.0-windows-x64-setup.exe</a><span>3,109,648 B</span><code>c2fa36886f594b667e7a47a2809fbbf4a7ec1125fdc299d42d092e6e03577dcb</code></div>
+        <div class="artifact"><a href="https://github.com/mariyaholic/arkos/releases/download/v0.2.0/arkos-0.2.0-windows-x64.zip">arkos-0.2.0-windows-x64.zip</a><span>1,342,137 B</span><code>1c333fb62b65a7bcead2ef3e2632f7778e5a4368c2e2527b048cf0e52b30abd3</code></div>
+        <div class="artifact"><a href="https://github.com/mariyaholic/arkos/releases/download/v0.2.0/arkos.exe">arkos.exe</a><span>2,664,448 B</span><code>52db7931a4555587d0d921c7cb6bd0ca5c3db32c1e3f49adee3aa4d9d7460cfb</code></div>
+        <div class="artifact"><a href="https://github.com/mariyaholic/arkos/releases/download/v0.2.0/SHA256SUMS.txt">SHA256SUMS.txt</a><span>273 B</span></div>
+        <!-- end:assets -->
+        <p>The November 2026 benchmark binaries measured 2.06 MB on Linux and 2.40 MB on Windows GNU.</p>
+      </div>
+      <div>
+        <h3>Installer verification</h3>
+        <p>In PowerShell, open the download folder and compare the resulting hash with the installer’s SHA-256.</p>
+        <div class="command"><code id="command">Get-FileHash .\arkos-0.2.0-windows-x64-setup.exe -Algorithm SHA256</code><button class="js-only" id="copy">Copy</button></div>
+        <small id="feedback" role="status"></small>
+        <h3>Snapshot commands</h3>
+        <p>Replace 2 and 3 with your snapshot IDs. The last command previews which snapshots Arkos would prune.</p>
+        <pre>arkos scan --volume C: --label before-update
+arkos diff 2 3 --top 20
+arkos tree --snapshot 3 --out report.html
+arkos prune --keep 4 --dry-run</pre>
+        <a href="https://github.com/mariyaholic/arkos/blob/main/docs/user-guide.md">Arkos user guide ↗</a>
+      </div>
+    </div>
+  </div>
+</section>
+</main>
+<footer><a class="brand" href="#survey"><img src="./assets/images/arkos-icon.svg" width="30" height="30" alt="">Arkos</a><span class="rule"></span><a href="https://github.com/mariyaholic/arkos">GitHub ↗</a><a href="#survey">Back to survey ↑</a></footer>
 </body>
 </html>

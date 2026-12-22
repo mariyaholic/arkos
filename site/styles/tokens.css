@@ -41,11 +41,11 @@
   --bg-panel: #14101c;
   --bg-panel-2: #1a1424;
   --text: #f7f3ea;
-  --muted: #a69ea8;
+  --muted: #c6bcc6;
   --gold: #bb9955;
-  --gold-text: #bb9955;
-  --lavender: #a497d6;
-  --sage: #6e9c7e;
+  --gold-text: #e4c17c;
+  --lavender: #bcafe8;
+  --sage: #91c4a3;
   --marigold: #e08d3c;
   --lining: #a2434d;
   --lining-text: #c7656f;
@@ -54,7 +54,9 @@
   --display: "Cinzel", "Palatino Linotype", Georgia, serif;
   --body: "Outfit", "Segoe UI", system-ui, sans-serif;
   --mono: "Cutive Mono", "Courier New", monospace;
-  --rail: 230px;
+  --plum: #1b1428;
+  --moss: #12231e;
+  --slate: #1e1b24;
 }
 
 /* AA on paper: gold rules use #a37f2e, gold lettering uses the darker
@@ -73,7 +75,10 @@
   --sage: #36634a;
   --marigold: #934600;
   --lining: #a2434d;
-  --lining-text: #a2434d;
+  --lining-text: #913943;
+  --plum: #ece6f0;
+  --moss: #e0ece6;
+  --slate: #f2eadc;
   --line: #d5cbb7;
   --inverse: #fffdf7;
 }

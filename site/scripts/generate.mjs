@@ -4,8 +4,12 @@ import { readFileSync, writeFileSync } from 'node:fs';
 
 const file = new URL('../index.html', import.meta.url);
 const fixture = new URL('../assets/fixtures/snapshots.json', import.meta.url);
+const release = JSON.parse(readFileSync(new URL('../assets/release.json', import.meta.url)));
 const { root, folders, selection, before, after, denied } = JSON.parse(readFileSync(fixture));
 const esc = s => s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
+const assets = release.assets.map(({name, size, url, sha256}) =>
+  `<div class="artifact"><a href="${esc(url)}">${esc(name)}</a><span>${size.toLocaleString('en-US')} B</span>` +
+  (sha256 ? `<code>${esc(sha256)}</code>` : '') + '</div>').join('\n        ');
 const sum = (items, side) => items.reduce((n, item) => n + item.size[side], 0);
 const delta = node => node.size[1] - node.size[0];
 const signed = n => (n > 0 ? '+' : '') + n + ' GiB';
@@ -120,8 +124,8 @@ const map = `<svg id="map" viewBox="0 0 1200 760" width="1200" height="760" role
             <g id="pin" fill="none" stroke="currentColor" stroke-width="2">
               <circle r="15"/><circle r="4" fill="currentColor"/><path d="M-23 0h13m20 0h13M0-23v13m0 20v13"/>
             </g>
-            <clipPath id="new"><rect width="600" height="760"/></clipPath>
-            <clipPath id="old"><rect x="600" width="600" height="760"/></clipPath>
+            <clipPath id="new"><rect width="1200" height="760"/></clipPath>
+            <clipPath id="old"><rect x="1200" width="0" height="760"/></clipPath>
           </defs>
           <g clip-path="url(#new)">
             ${layer(1)}
@@ -130,16 +134,17 @@ const map = `<svg id="map" viewBox="0 0 1200 760" width="1200" height="760" role
             ${layer(0)}
           </g>
           <path id="bracket" fill="none"/>
-          <g id="divider" transform="translate(600 0)">
-            <path stroke="var(--bg-deepest)" stroke-width="7" d="M0 0V760"/>
-            <path stroke="var(--text)" stroke-width="3" d="M0 0V760"/>
-            <circle cy="295" r="28" fill="var(--text)"/>
-            <path stroke="var(--bg-ground)" stroke-width="3" fill="none" d="M-6 286l-9 9 9 9m12-18 9 9-9 9"/>
-            <rect x="-22" width="44" height="760" fill="transparent"/>
+          <g id="divider" class="js-only" transform="translate(600 0)">
+            <path stroke="#100e15" stroke-width="11" d="M0 0V760"/>
+            <path stroke="#f5d18c" stroke-width="5" d="M0 0V760"/>
+            <path d="M0 324l42 56-42 56-42-56Z" fill="url(#brass)" stroke="#251824" stroke-width="5"/>
+            <path d="M0 343l28 37-28 37-28-37Z" fill="#332a27" stroke="#f6d898" stroke-width="3"/>
+            <path stroke="#ffe0a3" stroke-width="4" fill="none" d="M-6 371l-8 9 8 9m12-18 8 9-8 9"/>
+            <rect x="-32" width="64" height="760" fill="transparent"/>
           </g>
         </svg>`;
 let html = readFileSync(file, 'utf8');
-for (const [name, block] of Object.entries({map, table, alert: explanation})) {
+for (const [name, block] of Object.entries({map, table, alert: explanation, assets})) {
   const start = '<!-- generated:' + name + ' -->';
   const end = '<!-- end:' + name + ' -->';
   const indent = name === 'alert' ? '      ' : '        ';
