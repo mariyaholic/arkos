@@ -50,6 +50,10 @@
   --plum: #1b1428;
   --moss: #12231e;
   --slate: #1e1b24;
+  --elev-top: rgba(255, 240, 204, 0.10);
+  --elev-bottom: rgba(0, 0, 0, 0.44);
+  --elev-lip: rgba(4, 3, 7, 0.78);
+  --elev-drop: rgba(0, 0, 0, 0.36);
 }
 
 /* AA on paper: gold rules use #a37f2e, gold lettering uses the darker
@@ -74,4 +78,8 @@
   --slate: #f2eadc;
   --line: #d5cbb7;
   --inverse: #fffdf7;
+  --elev-top: rgba(255, 255, 255, 0.92);
+  --elev-bottom: rgba(65, 50, 30, 0.14);
+  --elev-lip: rgba(65, 50, 30, 0.22);
+  --elev-drop: rgba(35, 28, 33, 0.12);
 }
