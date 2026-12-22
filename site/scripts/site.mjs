@@ -270,6 +270,9 @@ if ($('#reports')) {
   ];
 
   const state = { view: 'Panel', theme: 'Dark', size: 'Standard', index: 0 };
+  let screenInitialized = false;
+  let screenAnim = null;
+  let screenGhostAnim = null;
 
   function renderCapture(idx) {
     state.index = (idx + captures.length) % captures.length;
@@ -277,11 +280,48 @@ if ($('#reports')) {
     state.view = item.view;
     state.theme = item.theme;
     state.size = item.size;
+    const prevSrc = screenImg.currentSrc || screenImg.getAttribute('src');
     screen.href = item.href;
-    screenImg.src = item.webp;
-    screenImg.width = item.w;
-    screenImg.height = item.h;
-    screenImg.alt = item.alt;
+
+    if (screenInitialized && !reduced.matches && !paused && prevSrc && !prevSrc.endsWith(item.webp.slice(1))) {
+      screenAnim?.cancel();
+      screenGhostAnim?.cancel();
+      screen.querySelectorAll('.screen-ghost').forEach(el => el.remove());
+
+      const ghost = document.createElement('img');
+      ghost.className = 'screen-ghost';
+      ghost.alt = '';
+      ghost.setAttribute('aria-hidden', 'true');
+      ghost.src = prevSrc;
+      screen.append(ghost);
+
+      screenImg.src = item.webp;
+      screenImg.width = item.w;
+      screenImg.height = item.h;
+      screenImg.alt = item.alt;
+
+      const ease = 'cubic-bezier(.22, 1, .36, 1)';
+      const gAnim = screenGhostAnim = ghost.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 280, easing: ease, fill: 'forwards' });
+      const cleanup = () => {
+        ghost.remove();
+        if (screenGhostAnim === gAnim) screenGhostAnim = null;
+      };
+      gAnim.onfinish = cleanup;
+      gAnim.oncancel = cleanup;
+      screenAnim = screenImg.animate(
+        [{ opacity: 0.25, transform: 'scale(1.012)' }, { opacity: 1, transform: 'scale(1)' }],
+        { duration: 280, easing: ease }
+      );
+      screen.classList.remove('retune');
+      void screen.offsetWidth;
+      screen.classList.add('retune');
+    } else {
+      screenImg.src = item.webp;
+      screenImg.width = item.w;
+      screenImg.height = item.h;
+      screenImg.alt = item.alt;
+    }
+    screenInitialized = true;
     provenance.textContent = item.label;
 
     const vals = [state.view, state.theme, state.size];
@@ -499,21 +539,37 @@ if (copyBtn && commandEl) {
 
 // Scroll choreography (respects reduced motion and pause toggle)
 function initReveals() {
-  if (reduced.matches || paused || !('IntersectionObserver' in window)) return;
-  const targets = $$('.chapter, .exhibit > *, .units > .hardware, .bench > *, .limits, .sheet');
+  const targets = $$('.chapter, .exhibit > *, .units > .hardware, .bench > *, .bench-table, .limits, .sheet');
+  const show = el => { el.classList.remove('waiting'); el.classList.add('in-view'); };
+  if (reduced.matches || paused || !('IntersectionObserver' in window)) {
+    for (const el of targets) show(el);
+    return;
+  }
   const io = new IntersectionObserver(entries => {
     for (const entry of entries) {
       if (!entry.isIntersecting) continue;
-      entry.target.classList.remove('waiting');
+      show(entry.target);
       io.unobserve(entry.target);
     }
   }, { rootMargin: '0px 0px 40px' });
   for (const el of targets) {
-    if (el.getBoundingClientRect().top < innerHeight) continue;
+    if (el.getBoundingClientRect().top < innerHeight) {
+      show(el);
+      continue;
+    }
     el.classList.add('waiting');
-    el.addEventListener('focusin', () => el.classList.remove('waiting'), { once: true });
+    el.addEventListener('focusin', () => show(el), { once: true });
     io.observe(el);
   }
+  const sweep = () => {
+    for (const el of targets) {
+      if (el.classList.contains('waiting') && el.getBoundingClientRect().top <= innerHeight + 60) {
+        show(el);
+        io.unobserve(el);
+      }
+    }
+  };
+  window.addEventListener('scroll', sweep, { passive: true });
 }
 
 updateMotion();
