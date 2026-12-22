@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Arkos | Reports</title>
+  <meta name="description" content="Arkos records folder sizes on Windows, compares snapshots and exports local HTML treemaps.">
+  <link rel="icon" href="../assets/images/arkos-icon.svg">
+  <link rel="preload" href="../assets/fonts/cinzel-latin-600-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="../assets/fonts/cinzel-latin-700-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="../assets/fonts/outfit-latin-400-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="../assets/fonts/outfit-latin-500-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="../assets/fonts/cutive-mono-latin-400-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <script src="../scripts/theme.js"></script>
+  <link rel="stylesheet" href="../styles/tokens.css">
+  <link rel="stylesheet" href="../styles/site.css">
+  <script type="module" src="../scripts/site.mjs"></script>
+</head>
+<body>
+  <a class="skip" href="#content">Skip to content</a>
+  <header class="rail">
+    <a class="brand" href="../"><img src="../assets/images/arkos-icon.svg" width="32" height="32" alt="">Arkos</a>
+    <nav aria-label="Main">
+      <a href="../"><svg aria-hidden="true" class="icon Survey" viewBox="0 0 24 24"><path d="M3 4h18v16H3zM12 4v16m0-9h9"/></svg>Survey</a>
+      <a href="../reports/" aria-current="page"><svg aria-hidden="true" class="icon Reports" viewBox="0 0 24 24"><path d="M6 3h9l4 4v14H6zM14 3v5h5M9 12h7m-7 4h5"/></svg>Reports</a>
+      <a href="../measurements/"><svg aria-hidden="true" class="icon Measurements" viewBox="0 0 24 24"><path d="M3 3v18h18M8 16v-5m5 5V5m5 11V9"/></svg>Measurements</a>
+      <a href="https://github.com/mariyaholic/arkos/blob/main/docs/user-guide.md"><svg aria-hidden="true" class="icon Manual" viewBox="0 0 24 24"><path d="M12 6Q8 3 2 5v14q6-2 10 1 4-3 10-1V5q-6-2-10 1v14"/></svg>Manual<span aria-hidden="true">↗</span></a>
+      <a href="../#download"><svg aria-hidden="true" class="icon Download" viewBox="0 0 24 24"><path d="M12 3v12l-5-5m5 5 5-5M4 15v5h16v-5"/></svg>Download</a>
+    </nav>
+    <div class="preferences js-only">
+      <button id="theme"><svg aria-hidden="true" class="icon Light" viewBox="0 0 24 24"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0"/></svg><svg aria-hidden="true" class="icon Dark" viewBox="0 0 24 24"><path d="M21 14A9 9 0 0 1 10 3a9 9 0 1 0 11 11Z"/></svg><span>Light mode</span></button>
+      
+    </div>
+  </header>
+  <main id="content">
+    <h1>Reports</h1>
+    <p class="intro">Arkos writes a static HTML treemap with inline SVG. Open the file offline or share it with someone who needs the folder totals.</p>
+    <code class="command">arkos tree --snapshot 3 --out report.html --depth 4</code>
+    <div class="prints">
+      <figure>
+        <a href="../assets/images/treemap.png"><img src="../assets/images/treemap.png" width="1360" height="980" alt="Arkos HTML treemap report with folder rectangles sized by logical bytes"></a>
+        <figcaption>Treemap view (1360 × 980)</figcaption>
+      </figure>
+      <figure>
+        <a href="../assets/images/treemap-full.png"><img src="../assets/images/treemap-full.png" width="1360" height="1650" alt="Full page of the exported Arkos treemap report"></a>
+        <figcaption>Full report (1360 × 1650)</figcaption>
+      </figure>
+    </div>
+    <section id="panel">
+      <h2>Desktop panel</h2>
+      <p>The egui panel colours folders by depth, file age or the share of bytes in a file type. Age and type each read all file rows on first use.</p>
+      <div class="switches js-only">
+        <div role="group" aria-label="Panel theme">
+          <button data-theme="dark" aria-pressed="true">Dark</button>
+          <button data-theme="light" aria-pressed="false">Light</button>
+        </div>
+        <div role="group" aria-label="Panel size">
+          <button data-size="standard" aria-pressed="true">Standard</button>
+          <button data-size="compact" aria-pressed="false">Compact</button>
+        </div>
+      </div>
+      <div class="captures" aria-live="polite">
+        <figure data-theme="dark" data-size="standard">
+          <a href="../assets/images/panel-dark-standard.png"><img loading="lazy" src="../assets/images/panel-dark-standard.png" width="860" height="580" alt="Arkos dark standard panel"></a>
+          <figcaption>Dark panel, standard size (860 × 580)</figcaption>
+        </figure>
+        <figure data-theme="light" data-size="standard">
+          <a href="../assets/images/panel-light-standard.png"><img loading="lazy" src="../assets/images/panel-light-standard.png" width="860" height="580" alt="Arkos light standard panel"></a>
+          <figcaption>Light panel, standard size (860 × 580)</figcaption>
+        </figure>
+        <figure data-theme="dark" data-size="compact">
+          <a href="../assets/images/panel-dark-compact.png"><img loading="lazy" src="../assets/images/panel-dark-compact.png" width="680" height="480" alt="Arkos dark compact panel"></a>
+          <figcaption>Dark panel, compact size (680 × 480)</figcaption>
+        </figure>
+        <figure data-theme="light" data-size="compact">
+          <a href="../assets/images/panel-light-compact.png"><img loading="lazy" src="../assets/images/panel-light-compact.png" width="680" height="480" alt="Arkos light compact panel"></a>
+          <figcaption>Light panel, compact size (680 × 480)</figcaption>
+        </figure>
+      </div>
+    </section>
+    <section>
+      <h2>Quiet snapshots</h2>
+      <p>Windows Task Scheduler starts the walk on AC power after 5 minutes of idle time. Arkos skips a run during fullscreen use or on battery. It checks every 10 seconds and stops an active scan if either condition starts. The next open marks that scan as abandoned.</p>
+      <code class="command">arkos schedule install --volume C: --every weekly --day sat</code>
+      <p>Use <code>arkos schedule status</code> to check the last run. <code>arkos schedule remove</code> removes the task and keeps your snapshots.</p>
+    </section>
+    <section>
+      <h2>Shared ledger</h2>
+      <p>Arkos writes Schema 0001 in <code>shimatsu.sqlite</code>. DupliCut opens the ledger read-only. It reads completed scans from <code>arkos_snapshots</code>, folder totals from <code>arkos_dirs</code> and file metadata from <code>arkos_files</code>.</p>
+      <a href="https://github.com/mariyaholic/arkos/blob/main/docs/schema-contract.md">Schema contract ↗</a>
+    </section>
+
+    <footer><a href="https://github.com/mariyaholic/arkos">Source on GitHub ↗</a><a href="https://github.com/mariyaholic/arkos/releases">GitHub Releases ↗</a></footer>
+  </main>
+</body>
+</html>

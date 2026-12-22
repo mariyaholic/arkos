@@ -1,0 +1,79 @@
+@font-face {
+  font-family: "Cinzel";
+  src: url("../assets/fonts/cinzel-latin-600-normal.woff2") format("woff2");
+  font-weight: 600;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Cinzel";
+  src: url("../assets/fonts/cinzel-latin-700-normal.woff2") format("woff2");
+  font-weight: 700;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Outfit";
+  src: url("../assets/fonts/outfit-latin-400-normal.woff2") format("woff2");
+  font-weight: 400;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Outfit";
+  src: url("../assets/fonts/outfit-latin-500-normal.woff2") format("woff2");
+  font-weight: 500;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Outfit";
+  src: url("../assets/fonts/outfit-latin-600-normal.woff2") format("woff2");
+  font-weight: 600;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Cutive Mono";
+  src: url("../assets/fonts/cutive-mono-latin-400-normal.woff2") format("woff2");
+  font-weight: 400;
+  font-display: swap;
+}
+:root {
+  color-scheme: dark;
+  --bg-deepest: #060509;
+  --bg-ground: #0b0913;
+  --bg-panel: #14101c;
+  --bg-panel-2: #1a1424;
+  --text: #f7f3ea;
+  --muted: #a69ea8;
+  --gold: #bb9955;
+  --gold-text: #bb9955;
+  --lavender: #a497d6;
+  --sage: #6e9c7e;
+  --marigold: #e08d3c;
+  --lining: #a2434d;
+  --lining-text: #c7656f;
+  --line: #39313f;
+  --inverse: #0b0913;
+  --display: "Cinzel", "Palatino Linotype", Georgia, serif;
+  --body: "Outfit", "Segoe UI", system-ui, sans-serif;
+  --mono: "Cutive Mono", "Courier New", monospace;
+  --rail: 230px;
+}
+
+/* AA on paper: gold rules use #a37f2e, gold lettering uses the darker
+   #755616. Muted ink, data colours and alert ink also darken for contrast. */
+[data-face="sumimi"] {
+  color-scheme: light;
+  --bg-deepest: #eee8dc;
+  --bg-ground: #f7f3ea;
+  --bg-panel: #fffdf7;
+  --bg-panel-2: #efe9dc;
+  --text: #231c21;
+  --muted: #5f5650;
+  --gold: #a37f2e;
+  --gold-text: #755616;
+  --lavender: #625080;
+  --sage: #36634a;
+  --marigold: #934600;
+  --lining: #a2434d;
+  --lining-text: #a2434d;
+  --line: #d5cbb7;
+  --inverse: #fffdf7;
+}

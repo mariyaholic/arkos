@@ -1,0 +1,76 @@
+{
+  "source": "Demonstration snapshot pair. Synthetic logical sizes in GiB, pending replacement with a live export.",
+  "root": "D:\\Studio",
+  "before": 10,
+  "after": 11,
+  "denied": 3,
+  "selection": "Video\\Renders",
+  "folders": {
+    "Video": {
+      "Renders": [
+        12,
+        20
+      ],
+      "Footage": [
+        9,
+        10
+      ],
+      "Proxies": [
+        5,
+        5
+      ]
+    },
+    "Projects": {
+      "Orion": [
+        8,
+        8
+      ],
+      "Vega": [
+        6,
+        5
+      ],
+      "Lyra": [
+        3,
+        3
+      ]
+    },
+    "Audio": {
+      "Sessions": [
+        5,
+        5
+      ],
+      "Samples": [
+        3,
+        3
+      ]
+    },
+    "Archive": {
+      "Masters": [
+        6,
+        6
+      ],
+      "Stills": [
+        3,
+        3
+      ],
+      "Notes": [
+        2,
+        2
+      ]
+    },
+    "Tools": {
+      "Editors": [
+        3,
+        3
+      ],
+      "Plugins": [
+        2,
+        2
+      ],
+      "Presets": [
+        1,
+        1
+      ]
+    }
+  }
+}

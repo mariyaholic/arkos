@@ -1,0 +1,33 @@
+{
+  "tag": "v0.2.0",
+  "publishedAt": "2026-12-02T09:10:25Z",
+  "license": "MIT",
+  "releaseUrl": "https://github.com/mariyaholic/arkos/releases/tag/v0.2.0",
+  "releasesUrl": "https://github.com/mariyaholic/arkos/releases",
+  "manualUrl": "https://github.com/mariyaholic/arkos/blob/main/docs/user-guide.md",
+  "assets": [
+    {
+      "name": "arkos-0.2.0-windows-x64-setup.exe",
+      "size": 3109648,
+      "sha256": "c2fa36886f594b667e7a47a2809fbbf4a7ec1125fdc299d42d092e6e03577dcb",
+      "url": "https://github.com/mariyaholic/arkos/releases/download/v0.2.0/arkos-0.2.0-windows-x64-setup.exe"
+    },
+    {
+      "name": "arkos-0.2.0-windows-x64.zip",
+      "size": 1342137,
+      "sha256": "1c333fb62b65a7bcead2ef3e2632f7778e5a4368c2e2527b048cf0e52b30abd3",
+      "url": "https://github.com/mariyaholic/arkos/releases/download/v0.2.0/arkos-0.2.0-windows-x64.zip"
+    },
+    {
+      "name": "arkos.exe",
+      "size": 2664448,
+      "sha256": "52db7931a4555587d0d921c7cb6bd0ca5c3db32c1e3f49adee3aa4d9d7460cfb",
+      "url": "https://github.com/mariyaholic/arkos/releases/download/v0.2.0/arkos.exe"
+    },
+    {
+      "name": "SHA256SUMS.txt",
+      "size": 273,
+      "url": "https://github.com/mariyaholic/arkos/releases/download/v0.2.0/SHA256SUMS.txt"
+    }
+  ]
+}
