@@ -433,41 +433,43 @@ if ($('#watch')) {
 // Measurements segmented meter (#measurements)
 if ($('#measurements .modes')) {
   const modeItems = $$('#measurements .modes > div');
-  const routes = $$('#routes .route');
+  const benchRows = $$('.bench-table tbody tr[data-mode]');
   const level = $('#level');
   const timeEl = $('#time');
   const metric = $('#metric');
   const specs = [
-    { ms: 25, label: '25 ms median', route: 0, text: 'Depth treemap (Linux) reads up to 2,049 indexed rows from arkos_dirs_bytes and zero file rows.' },
-    { ms: 87, label: '87 ms median', route: 0, text: 'Depth treemap (Windows VHD) reads up to 2,049 indexed rows from arkos_dirs_bytes and zero file rows.' },
-    { ms: 1322, label: '1,322 ms median', route: 1, text: 'Age heat (Windows VHD) scans every row in arkos_files once to bucket 1,000,000 files by modified time.' },
-    { ms: 1402, label: '1,402 ms median', route: 1, text: 'Stats tab (Windows VHD) groups all 1,000,000 rows in arkos_files by extension and age.' },
+    { ms: 25, label: '25 ms median', heavy: false, text: 'Depth treemap (Linux) reads only pre-aggregated folder totals (up to 2,049 rows) and zero file rows.' },
+    { ms: 87, label: '87 ms median', heavy: false, text: 'Depth treemap (Windows VHD) reads only pre-aggregated folder totals (up to 2,049 rows) and zero file rows.' },
+    { ms: 1322, label: '1,322 ms median', heavy: true, text: 'Age heat (Windows VHD) reads all 1,000,000 file entries once to bucket files by modified date.' },
+    { ms: 1402, label: '1,402 ms median', heavy: true, text: 'Stats tab (Windows VHD) groups all 1,000,000 file entries by extension and age.' },
   ];
 
   function selectMode(idx) {
     const spec = specs[idx];
     timeEl.textContent = spec.label;
     level.style.width = Math.min(100, (spec.ms / 1500) * 100).toFixed(2) + '%';
-    level.classList.toggle('heavy', spec.route === 1);
+    level.classList.toggle('heavy', spec.heavy);
     metric.textContent = spec.text;
     modeItems.forEach((item, i) => {
       item.setAttribute('aria-pressed', String(i === idx));
       item.classList.toggle('active', i === idx);
     });
-    routes.forEach((route, i) => route.classList.toggle('active', i === spec.route));
+    benchRows.forEach((row, i) => row.classList.toggle('active', i === idx));
   }
 
-  modeItems.forEach((item, i) => {
-    item.setAttribute('role', 'button');
-    item.setAttribute('tabindex', '0');
-    item.onclick = () => selectMode(i);
-    item.onkeydown = event => {
-      if (event.key === 'Enter' || event.key === ' ') {
-        event.preventDefault();
-        selectMode(i);
-      }
-    };
-  });
+  for (const list of [modeItems, benchRows]) {
+    list.forEach((item, i) => {
+      item.setAttribute('role', 'button');
+      item.setAttribute('tabindex', '0');
+      item.onclick = () => selectMode(i);
+      item.onkeydown = event => {
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault();
+          selectMode(i);
+        }
+      };
+    });
+  }
   selectMode(0);
 }
 

@@ -502,6 +502,7 @@
         </svg>
         <!-- end:map -->
       </div>
+      <p class="hint">Drag the brass divider to compare snapshots. Click any folder to inspect.</p>
       <div class="wipe js-only">
         <button id="before">Before #10</button>
         <input type="range" min="0" max="100" value="50" id="wipe" aria-label="After snapshot coverage">
@@ -525,7 +526,7 @@
       </div>
     </div>
   </div>
-  <details id="folders" open>
+  <details id="folders">
     <summary>Folder comparison <span>19 folders · #10 to #11</span></summary>
     <p>Sample sizes are logical bytes. Each parent includes its children. Share refers to the parent in snapshot #11.</p>
     <table>
@@ -705,55 +706,13 @@
       <code id="plan">arkos schedule install --volume C: --every daily</code>
     </article>
     <article class="hardware">
-      <h3>Shared database</h3>
-      <svg id="vault" viewBox="0 0 550 284" role="group" aria-label="Schema 0001 table inspector">
-        <defs>
-          <linearGradient id="steel" x2="0" y2="1">
-            <stop stop-color="#646672"/><stop offset=".18" stop-color="#393b48"/><stop offset="1" stop-color="#20202a"/>
-          </linearGradient>
-          <g id="rivets" fill="url(#brass)" stroke="#18131c" stroke-width="2">
-            <circle cx="68" cy="28" r="6"/><circle cx="482" cy="28" r="6"/>
-          </g>
-        </defs>
-        <path fill="#0c0d14" stroke="#8d7655" d="M50 20l33-17h384l33 17v202H50Z"/>
-        <rect x="50" y="16" width="450" height="208" rx="10" fill="url(#steel)" stroke="#ae956f"/>
-        <use href="#rivets"/><use href="#rivets" y="181"/>
-        <path d="M85 48h380v154H85Z" fill="#0d0e14" stroke="#17141d" stroke-width="6"/>
-        <g fill="#fff1d9" font-family="var(--mono)" font-size="20">
-          <text x="93" y="38">shimatsu.sqlite</text><text x="455" y="38" text-anchor="end">Schema 0001</text>
-          <path d="M27 238V77h65M458 77h65v161" fill="none" stroke="#cfad73" stroke-width="4"/>
-          <path d="M16 176v-16a11 11 0 0 1 22 0v16" fill="#13161c" stroke="url(#brass)" stroke-width="5"/>
-          <rect x="9" y="170" width="36" height="28" rx="4" fill="url(#brass)"/><path d="M27 180v9" stroke="#15121e" stroke-width="6"/>
-          <g class="drawer" transform="translate(0 0)">
-            <path d="M27 77h496" stroke="currentColor" stroke-width="4"/>
-            <path d="M69 70l14 7-14 7M504 70l14 7-14 7" fill="currentColor"/>
-            <path d="M90 62l13-8h344l13 8v31H90Z" fill="#827563"/>
-            <rect x="90" y="62" width="370" height="35" rx="3" fill="url(#steel)" stroke="currentColor" stroke-width="2"/>
-            <path d="M108 75h37v10h-37zM405 75h37v10h-37z" fill="url(#brass)" stroke="#141217" stroke-width="3"/>
-            <text x="275" y="87" text-anchor="middle">arkos_snapshots</text>
-          </g>
-          <g class="drawer" transform="translate(0 50)">
-            <path d="M27 77h496" stroke="currentColor" stroke-width="4"/>
-            <path d="M69 70l14 7-14 7M504 70l14 7-14 7" fill="currentColor"/>
-            <path d="M90 62l13-8h344l13 8v31H90Z" fill="#827563"/>
-            <rect x="90" y="62" width="370" height="35" rx="3" fill="url(#steel)" stroke="currentColor" stroke-width="2"/>
-            <path d="M108 75h37v10h-37zM405 75h37v10h-37z" fill="url(#brass)" stroke="#141217" stroke-width="3"/>
-            <text x="275" y="87" text-anchor="middle">arkos_dirs</text>
-          </g>
-          <g class="drawer" transform="translate(0 100)">
-            <path d="M27 77h496" stroke="currentColor" stroke-width="4"/>
-            <path d="M69 70l14 7-14 7M504 70l14 7-14 7" fill="currentColor"/>
-            <path d="M90 62l13-8h344l13 8v31H90Z" fill="#827563"/>
-            <rect x="90" y="62" width="370" height="35" rx="3" fill="url(#steel)" stroke="currentColor" stroke-width="2"/>
-            <path d="M108 75h37v10h-37zM405 75h37v10h-37z" fill="url(#brass)" stroke="#141217" stroke-width="3"/>
-            <text x="275" y="87" text-anchor="middle">arkos_files</text>
-          </g>
-          <text x="12" y="262" fill="var(--text)">Arkos writes</text>
-          <text x="538" y="262" fill="var(--text)" text-anchor="end">DupliCut reads</text>
-        </g>
-      </svg>
-      <div class="plaque" role="status" id="record">arkos_snapshots · Scan roots, times and status</div>
-      <p>Arkos locks a volume while writing. DupliCut reads completed snapshots without waiting.</p>
+      <h3>Local history</h3>
+      <ul class="ledger-list">
+        <li><strong>Private local database</strong><span>Snapshots are stored on your PC in SQLite. Scans and reports make zero cloud or network requests.</span></li>
+        <li><strong>Instant snapshot diffs</strong><span>Compare any two past runs without rescanning your drives to see exactly which folder grew.</span></li>
+        <li><strong>Offline HTML export</strong><span>Save a standalone treemap report you can open in any browser, even without scripts or Arkos installed.</span></li>
+      </ul>
+      <p class="note">Arkos locks a volume only while writing. Companion tools can read completed snapshots without waiting.</p>
       <a href="https://github.com/mariyaholic/arkos/blob/main/docs/schema-contract.md">Schema contract ↗</a>
     </article>
   </div>
@@ -775,27 +734,17 @@
       </div>
     </div>
     <div class="lookup">
-      <h3>Index lookup</h3>
-      <svg id="routes" viewBox="0 0 960 320" width="960" height="320" role="img" aria-label="The depth treemap reads up to 2,049 folder rows and zero file rows. Age heat reads every file row once. Stats groups file rows by age and extension.">
-        <g fill="none" stroke="currentColor" stroke-width="3">
-          <path d="M20 80v150c0 36 164 36 164 0V80M20 130c0 36 164 36 164 0M20 180c0 36 164 36 164 0" fill="var(--bg-panel)"/>
-          <ellipse cx="102" cy="80" rx="82" ry="28" fill="var(--bg-panel)"/>
-        </g>
-        <text x="102" y="91">SQLite</text>
-        <g class="route">
-          <path d="M184 120h40V78h696m-20-15 20 15-20 15"/>
-          <rect x="272" y="37" width="360" height="82" rx="5"/>
-          <text x="452" y="89">arkos_dirs_bytes</text>
-          <text x="785" y="53">≤ 2,049 folders</text><text x="785" y="121">0 files</text>
-        </g>
-        <g class="route">
-          <path d="M184 194h40v46h696m-20-15 20 15-20 15"/>
-          <rect x="272" y="199" width="360" height="82" rx="5"/>
-          <text x="452" y="251">arkos_files</text>
-          <text x="785" y="215">1,000,000 files</text><text x="785" y="283">Full scan</text>
-        </g>
-      </svg>
-      <p id="metric" aria-live="polite">Depth uses the folder size index. Age heat reads every file row once. Stats totals extensions and ages.</p>
+      <h3>Why depth view opens fast</h3>
+      <table class="bench-table">
+        <thead><tr><th scope="col">View (1M files)</th><th scope="col">Median open</th></tr></thead>
+        <tbody>
+          <tr data-mode="0" class="active"><th scope="row">Depth treemap (Linux)</th><td style="--pct:1.7%">25 ms</td></tr>
+          <tr data-mode="1"><th scope="row">Depth treemap (Windows VHD)</th><td style="--pct:5.8%">87 ms</td></tr>
+          <tr data-mode="2"><th scope="row">Age heat (Windows VHD)</th><td style="--pct:88.1%">1,322 ms</td></tr>
+          <tr data-mode="3"><th scope="row">Stats tab (Windows VHD)</th><td style="--pct:93.5%">1,402 ms</td></tr>
+        </tbody>
+      </table>
+      <p id="metric" aria-live="polite">Depth treemap reads only pre-aggregated folder totals (up to 2,049 rows). Age heat and Stats read all 1,000,000 file entries.</p>
     </div>
   </div>
   <div class="limits">
@@ -811,19 +760,23 @@
     <div class="paper">
       <div>
         <h3>Windows x64 builds</h3>
-        <!-- generated:assets -->
-        <div class="artifact"><a href="https://github.com/mariyaholic/arkos/releases/download/v0.2.0/arkos-0.2.0-windows-x64-setup.exe">arkos-0.2.0-windows-x64-setup.exe</a><span>3,109,648 B</span><code>c2fa36886f594b667e7a47a2809fbbf4a7ec1125fdc299d42d092e6e03577dcb</code></div>
-        <div class="artifact"><a href="https://github.com/mariyaholic/arkos/releases/download/v0.2.0/arkos-0.2.0-windows-x64.zip">arkos-0.2.0-windows-x64.zip</a><span>1,342,137 B</span><code>1c333fb62b65a7bcead2ef3e2632f7778e5a4368c2e2527b048cf0e52b30abd3</code></div>
-        <div class="artifact"><a href="https://github.com/mariyaholic/arkos/releases/download/v0.2.0/arkos.exe">arkos.exe</a><span>2,664,448 B</span><code>52db7931a4555587d0d921c7cb6bd0ca5c3db32c1e3f49adee3aa4d9d7460cfb</code></div>
-        <div class="artifact"><a href="https://github.com/mariyaholic/arkos/releases/download/v0.2.0/SHA256SUMS.txt">SHA256SUMS.txt</a><span>273 B</span></div>
-        <!-- end:assets -->
+        <div class="download-cards">
+          <a class="dl-card primary-card" href="https://github.com/mariyaholic/arkos/releases/download/v0.2.0/arkos-0.2.0-windows-x64-setup.exe">
+            <div><strong>Windows Installer (.exe)</strong><small>Recommended setup for Windows 10 and 11</small></div>
+            <span>3.0 MB</span>
+          </a>
+          <a class="dl-card" href="https://github.com/mariyaholic/arkos/releases/download/v0.2.0/arkos-0.2.0-windows-x64.zip">
+            <div><strong>Portable ZIP</strong><small>Extract anywhere and run without installing</small></div>
+            <span>1.3 MB</span>
+          </a>
+          <a class="dl-card" href="https://github.com/mariyaholic/arkos/releases/download/v0.2.0/arkos.exe">
+            <div><strong>Standalone EXE</strong><small>Single executable for CLI or scripts</small></div>
+            <span>2.5 MB</span>
+          </a>
+        </div>
         <p>The November 2026 benchmark binaries measured 2.06 MB on Linux and 2.40 MB on Windows GNU.</p>
       </div>
       <div>
-        <h3>Verify checksum</h3>
-        <p>Run in PowerShell from your download folder and compare against the hash on the left.</p>
-        <div class="command"><code id="command">Get-FileHash .\arkos-0.2.0-windows-x64-setup.exe -Algorithm SHA256</code><button class="js-only" id="copy">Copy</button></div>
-        <small id="feedback" role="status"></small>
         <h3>CLI examples</h3>
         <p>Replace 2 and 3 with your snapshot IDs. <code>--dry-run</code> previews pruning without deleting data.</p>
         <pre>arkos scan --volume C: --label before-update
@@ -833,6 +786,20 @@ arkos prune --keep 4 --dry-run</pre>
         <a href="https://github.com/mariyaholic/arkos/blob/main/docs/user-guide.md">Arkos user guide ↗</a>
       </div>
     </div>
+    <details class="checksums">
+      <summary>Verify checksums (SHA-256)</summary>
+      <div class="checksum-body">
+        <!-- generated:assets -->
+        <div class="artifact"><a href="https://github.com/mariyaholic/arkos/releases/download/v0.2.0/arkos-0.2.0-windows-x64-setup.exe">arkos-0.2.0-windows-x64-setup.exe</a><span>3,109,648 B</span><code>c2fa36886f594b667e7a47a2809fbbf4a7ec1125fdc299d42d092e6e03577dcb</code></div>
+        <div class="artifact"><a href="https://github.com/mariyaholic/arkos/releases/download/v0.2.0/arkos-0.2.0-windows-x64.zip">arkos-0.2.0-windows-x64.zip</a><span>1,342,137 B</span><code>1c333fb62b65a7bcead2ef3e2632f7778e5a4368c2e2527b048cf0e52b30abd3</code></div>
+        <div class="artifact"><a href="https://github.com/mariyaholic/arkos/releases/download/v0.2.0/arkos.exe">arkos.exe</a><span>2,664,448 B</span><code>52db7931a4555587d0d921c7cb6bd0ca5c3db32c1e3f49adee3aa4d9d7460cfb</code></div>
+        <div class="artifact"><a href="https://github.com/mariyaholic/arkos/releases/download/v0.2.0/SHA256SUMS.txt">SHA256SUMS.txt</a><span>273 B</span></div>
+        <!-- end:assets -->
+        <p>Run in PowerShell from your download folder and compare against the hash above.</p>
+        <div class="command"><code id="command">Get-FileHash .\arkos-0.2.0-windows-x64-setup.exe -Algorithm SHA256</code><button class="js-only" id="copy">Copy</button></div>
+        <small id="feedback" role="status"></small>
+      </div>
+    </details>
   </div>
 </section>
 </main>
