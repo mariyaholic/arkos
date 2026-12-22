@@ -106,21 +106,11 @@ function layer(side) {
 
 // Reuse a set of nested contour lines across tiles, clipped by each viewport.
 // One shared compound path keeps the wipe to two clipped layers.
-const contour = [[-94,-32],[-85,-88],[-46,-49],[-13,-86],[20,-123],[37,-99],
-  [50,-64],[63,-29],[114,-65],[98,-9],[82,47],[60,30],[49,61],[38,92],
-  [2,108],[-28,89],[-58,70],[-54,40],[-94,38],[-134,36],[-106,3],[-94,-32]];
-const relief = Array.from({length: 48}, (_, i) => {
-  const angle = i * Math.PI / 90;
-  const c = (i+1) * Math.cos(angle) / 10;
-  const s = (i+1) * Math.sin(angle) / 10;
-  const [start, ...points] = contour.map(([x,y]) =>
-    Math.round(c*x - s*y) + ',' + Math.round(s*x + c*y));
-  return 'M' + start + 'C' + points.join(' ') + 'Z';
-}).join('\n              ');
+const relief = "M0,-120 C52,-120 112,-76 118,-18 C124,42 78,108 16,118 C-48,128 -116,84 -120,22 C-124,-42 -68,-120 0,-120Z M0,-88 C38,-88 82,-56 86,-12 C90,32 58,80 12,86 C-36,92 -84,62 -88,16 C-92,-30 -50,-88 0,-88Z M0,-58 C26,-58 54,-38 56,-8 C58,22 38,54 8,58 C-24,62 -56,42 -58,10 C-60,-20 -34,-58 0,-58Z M0,-30 C14,-30 28,-20 30,-4 C32,12 20,28 4,30 C-12,32 -28,22 -30,6 C-32,-10 -18,-30 0,-30Z";
 const map = `<svg id="map" viewBox="0 0 1200 760" width="1200" height="760" role="img" aria-labelledby="map-title">
           <title id="map-title">Folder sizes for snapshots #${before} and #${after}. The comparison table below lists every folder.</title>
           <defs>
-            <path id="relief" vector-effect="non-scaling-stroke" d="${relief}"/>
+            <path id="relief" d="${relief}"/>
             <g id="pin" fill="none" stroke="currentColor" stroke-width="2">
               <circle r="15"/><circle r="4" fill="currentColor"/><path d="M-23 0h13m20 0h13M0-23v13m0 20v13"/>
             </g>

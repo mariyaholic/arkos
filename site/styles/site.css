@@ -18,7 +18,7 @@ h1,h2,h3,.brand { font:700 1em/1.12 var(--display); text-wrap:balance }
 h1 { font-size:clamp(30px,3.1vw,44px); letter-spacing:-.025em; margin:24px 0 12px }
 h2 { font-size:clamp(28px,3vw,42px); letter-spacing:-.025em }
 h3 { font-size:clamp(21px,2vw,27px); font-weight:600; margin-bottom:16px }
-code,pre,.strip,.marks,.plaque,figcaption,.chapter>span,.artifact span { font:600 16px/1.4 var(--mono); letter-spacing:-.04em }
+code,pre,.strip,.marks,.plaque,figcaption,.chapter>span,.artifact span { font:600 16px/1.4 var(--body); letter-spacing:-.01em; font-variant-numeric:tabular-nums }
 small,details p,.sheet p { font-size:15px; color:var(--muted) }
 .skip { position:fixed; top:-100px; left:10px; padding:10px; background:var(--bg-ground); z-index:20 }
 .skip:focus { top:10px }
@@ -36,11 +36,12 @@ nav a[aria-current] { box-shadow:0 2px var(--gold) }
 .prefs { border-left:1px solid var(--hair); padding-left:20px; gap:14px }
 .prefs button { display:flex; align-items:center; gap:6px; min-height:32px }
 .prefs svg { color:var(--gold-text) }
-footer { border-top:1px solid var(--hair); padding:32px 0 42px }
+footer { border-top:1px solid var(--hair); padding:32px 0 42px; flex-wrap:wrap; gap:10px 22px; font-size:15px }
+footer .credit { margin-right:auto; color:var(--muted) }
 section { --base:var(--bg-ground); --prev:var(--base); --next:var(--base); position:relative; isolation:isolate; padding:54px 0 }
 section::before {
   content:""; position:absolute; z-index:-1; inset-block:0; inset-inline:calc(50% - 50vw);
-  background:radial-gradient(circle,color-mix(in srgb,var(--gold) 15%,transparent) .75px,transparent 1px) center top/17px 17px fixed,
+  background:radial-gradient(circle,color-mix(in srgb,var(--gold) 12%,transparent) .75px,transparent 1px) center top/18px 18px,
     linear-gradient(color-mix(in srgb,var(--base),var(--prev)),var(--base) 30%,var(--base) 70%,color-mix(in srgb,var(--base),var(--next)));
 }
 #survey { --next:var(--plum); padding-top:44px }
@@ -92,13 +93,13 @@ section::before {
 .group { font-size:26px }
 .group .fill { fill:color-mix(in srgb,var(--terrain) 47%,var(--bg-panel)) }
 .tile text { fill:currentColor; pointer-events:none }
-.amount { font:600 27px var(--mono) }
+.amount { font:600 27px var(--body) }
 .group .amount { font-size:24px }
 .large { font-size:46px }
 .large .amount { font-size:36px }
 .small { font-size:26px }
 .small .amount,.pin,.marker { display:none }
-.relief { fill:none; stroke:currentColor; stroke-width:1; opacity:.13; pointer-events:none }
+.relief { fill:none; stroke:currentColor; stroke-width:1.4; opacity:.14; pointer-events:none }
 .underlay,.edge { fill:none }
 .tile .edge { stroke-width:3px; stroke:currentColor; stroke-opacity:.27 }
 :root:not(.explaining) .selected,.explaining .alert { color:var(--inverse) }
@@ -123,7 +124,7 @@ section::before {
 .legend { font-size:15px; margin:14px 0 4px; flex-wrap:wrap; gap:12px }
 #meaning::before,#outline-key::before { display:inline-block; content:""; width:12px; height:12px; background:var(--marigold); margin-right:7px; vertical-align:-1px }
 #outline-key::before { background:none; border:2px solid var(--gold) }
-#denied { margin-left:auto; border:1px dashed var(--lining); color:var(--lining-text); padding:2px 9px; font:600 16px var(--mono); background:var(--bg-ground) }
+#denied { margin-left:auto; border:1px dashed var(--lining); color:var(--lining-text); padding:2px 9px; font:600 16px var(--body); background:var(--bg-ground) }
 #denied::before { content:""; display:inline-block; width:32px; height:12px; border:1px dashed var(--lining); vertical-align:-1px; margin-right:10px }
 #reason { font-size:16px; border-top:1px solid var(--hair); margin-top:13px; padding-top:10px }
 #reason strong { color:var(--gold-text) }
@@ -131,7 +132,7 @@ details { border-block:1px solid var(--hair); margin-top:44px; padding:16px 0 }
 summary { font:600 22px var(--display) }
 summary span { float:right; font:400 16px/1.8 var(--body); color:var(--muted) }
 details p { margin:14px 0 }
-table { width:100%; border-collapse:collapse; text-align:right; font:600 16px var(--mono); margin-bottom:10px }
+table { width:100%; border-collapse:collapse; text-align:right; font:600 16px var(--body); margin-bottom:10px }
 th,td { padding:6px; border-bottom:1px solid var(--line) }
 th { font:500 16px var(--body) }
 th:first-child { text-align:left }
@@ -163,7 +164,7 @@ tr:has([aria-pressed=true]) th { box-shadow:inset 3px 0 var(--gold); color:var(-
 .console p { color:var(--muted) }
 .controls { display:grid; gap:10px }
 .pair { display:inline-grid; grid-template-columns:1fr 1fr; padding:3px; border-radius:6px; border:1px solid var(--hair); background:var(--bg-deepest); gap:3px }
-.pair button { padding:8px 14px; border-radius:4px; font:600 14px/1.2 var(--mono); color:var(--muted); min-height:36px }
+.pair button { padding:8px 14px; border-radius:4px; font:600 14px/1.2 var(--body); color:var(--muted); min-height:36px }
 .pair button[aria-pressed=true] { background:linear-gradient(180deg,color-mix(in srgb,var(--gold) 28%,var(--bg-panel-2)),var(--bg-panel)); color:var(--gold-text); box-shadow:inset 0 1px #fff2,0 0 0 1px var(--hair) }
 .rack { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px; margin-top:4px }
 .rack a { display:grid; gap:6px; padding:7px; border-radius:6px; border:1px solid var(--hair); background:var(--panel); text-decoration:none; color:var(--text); font:500 13px/1.25 var(--body); transition:border-color .18s,background-color .18s }
@@ -176,7 +177,7 @@ tr:has([aria-pressed=true]) th { box-shadow:inset 3px 0 var(--gold); color:var(-
 dialog { width:min(1140px,94vw); max-height:92vh; padding:0; border:1px solid var(--gold); border-radius:10px; background:var(--bg-ground); color:var(--text); box-shadow:0 24px 64px #000a }
 dialog::backdrop { background:rgba(6,5,9,.82) }
 .toolbar { padding:12px 18px; border-bottom:1px solid var(--hair); background:var(--bg-panel); flex-wrap:wrap; gap:10px }
-.toolbar #caption { flex:1; text-align:center; font:600 15px var(--mono); color:var(--gold-text) }
+.toolbar #caption { flex:1; text-align:center; font:600 15px var(--body); color:var(--gold-text) }
 .toolbar button[aria-pressed=true] { border-color:var(--gold); color:var(--gold-text) }
 .viewport { overflow:auto; max-height:calc(92vh - 64px); padding:18px; display:grid; place-items:center; background:var(--bg-deepest) }
 .viewport img { max-width:100%; height:auto; border:1px solid var(--hair); transition:width .2s ease }
@@ -193,7 +194,7 @@ dialog::backdrop { background:rgba(6,5,9,.82) }
 #watch .conditions { display:grid; gap:10px }
 #watch .conditions .pair { display:grid }
 .switch { justify-content:space-between; width:100%; padding:10px 14px; border:1px solid var(--hair); border-radius:6px; background:var(--bg-deepest); text-align:left; font:500 14px/1.25 var(--body); gap:12px }
-.switch::after { content:"OFF"; font:700 12px/1 var(--mono); padding:4px 7px; border-radius:3px; border:1px solid var(--line); color:var(--muted) }
+.switch::after { content:"OFF"; font:700 12px/1 var(--body); padding:4px 7px; border-radius:3px; border:1px solid var(--line); color:var(--muted) }
 .switch[aria-checked=true] { border-color:var(--sage); color:var(--text) }
 .switch[aria-checked=true]::after { content:"ON"; border-color:var(--sage); color:var(--bg-ground); background:var(--sage) }
 #game[aria-checked=true] { border-color:var(--marigold) }
@@ -219,12 +220,12 @@ dialog::backdrop { background:rgba(6,5,9,.82) }
 .modes { display:grid; gap:8px }
 .modes > div { display:flex; justify-content:space-between; align-items:center; gap:12px; padding:10px 14px; border:1px solid var(--line); border-radius:5px; background:var(--bg-deepest); font:500 15px/1.3 var(--body); cursor:pointer; transition:border-color .18s,background .18s }
 .modes > div:hover,.modes > div.active { border-color:var(--gold); background:color-mix(in srgb,var(--gold) 14%,var(--bg-panel)) }
-.modes strong { font:600 15px var(--mono); color:var(--gold-text); white-space:nowrap }
+.modes strong { font:600 15px var(--body); color:var(--gold-text); white-space:nowrap }
 .lookup { display:grid; gap:14px; padding:22px 24px; border:1px solid var(--hair); border-radius:12px; background:var(--panel) }
 .bench-table { width:100%; border-collapse:collapse; margin:0; font:500 15px/1.3 var(--body) }
 .bench-table th,.bench-table td { padding:10px 8px; border-bottom:1px solid var(--line); text-align:left }
-.bench-table thead th { font:600 13px var(--mono); color:var(--muted) }
-.bench-table td { font:600 15px var(--mono); color:var(--gold-text); text-align:right; width:46%; white-space:nowrap }
+.bench-table thead th { font:600 13px var(--body); color:var(--muted) }
+.bench-table td { font:600 15px var(--body); color:var(--gold-text); text-align:right; width:46%; white-space:nowrap }
 .bench-table td::after { content:""; display:block; height:7px; margin-top:6px; border-radius:2px; background:linear-gradient(to right,var(--sage) var(--pct),var(--line) 0) }
 .bench-table tbody tr[data-mode="2"] td::after,.bench-table tbody tr[data-mode="3"] td::after { background:linear-gradient(to right,var(--marigold) var(--pct),var(--line) 0) }
 .bench-table tbody tr { cursor:pointer; transition:background-color .16s }
@@ -246,9 +247,9 @@ dialog::backdrop { background:rgba(6,5,9,.82) }
 .dl-card.primary-card { border-color:var(--gold); background:color-mix(in srgb,var(--gold) 14%,var(--bg-panel)) }
 .dl-card strong { display:block; font:600 16px/1.25 var(--body); color:var(--text) }
 .dl-card small { display:block; font-size:13.5px; color:var(--muted) }
-.dl-card span { font:600 15px var(--mono); color:var(--gold-text); white-space:nowrap }
+.dl-card span { font:600 15px var(--body); color:var(--gold-text); white-space:nowrap }
 .checksums { margin-top:24px; padding:12px 0 0; border-bottom:0 }
-.checksums summary { font:600 16px var(--mono); color:var(--muted) }
+.checksums summary { font:600 16px var(--body); color:var(--muted) }
 .checksums summary:hover { color:var(--gold-text) }
 .checksum-body { margin-top:12px }
 .artifact { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:2px 12px; padding:10px 0; border-bottom:1px solid var(--line) }

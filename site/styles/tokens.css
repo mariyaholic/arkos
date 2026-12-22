@@ -28,12 +28,6 @@
   font-weight: 600;
   font-display: swap;
 }
-@font-face {
-  font-family: "Cutive Mono";
-  src: url("../assets/fonts/cutive-mono-latin-400-normal.woff2") format("woff2");
-  font-weight: 400;
-  font-display: swap;
-}
 :root {
   color-scheme: dark;
   --bg-deepest: #060509;
@@ -53,7 +47,6 @@
   --inverse: #0b0913;
   --display: "Cinzel", "Palatino Linotype", Georgia, serif;
   --body: "Outfit", "Segoe UI", system-ui, sans-serif;
-  --mono: "Cutive Mono", "Courier New", monospace;
   --plum: #1b1428;
   --moss: #12231e;
   --slate: #1e1b24;
