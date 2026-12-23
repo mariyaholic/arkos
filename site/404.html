@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Arkos | Page unavailable</title>
+  <script>
+    const parts = location.pathname.split('/');
+    const depth = parts.length - parts.indexOf('arkos') - 2;
+    if (parts.includes('arkos') && depth > 0) {
+      const base = document.createElement('base');
+      base.href = '../'.repeat(depth);
+      document.head.append(base);
+    }
+  </script>
+  <meta name="description" content="Compare local disk snapshots on Windows, trace folder growth and export a static HTML treemap with Arkos.">
+  <link rel="icon" href="./assets/images/arkos-icon.svg">
+  <link rel="preload" href="./assets/fonts/cinzel-latin-700-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <script src="./scripts/theme.js"></script>
+  <link rel="stylesheet" href="./styles/tokens.css">
+  <link rel="stylesheet" href="./styles/site.css">
+  <script type="module" src="./scripts/site.mjs"></script>
+</head>
+<body>
+<a class="skip" href="./#survey">Return to survey</a>
+<header>
+  <div class="bar">
+    <a class="brand" href="./#survey"><img src="./assets/images/arkos-icon.svg" width="34" height="34" alt="">Arkos</a>
+    <span class="rule"></span>
+    <button id="menu" aria-controls="nav" aria-expanded="false" class="js-only">Menu</button>
+    <nav id="nav" aria-label="Main">
+      <a href="./#survey">Survey</a>
+      <a href="./#reports">Reports</a>
+      <a href="./#schedule">Schedule</a>
+      <a href="./#measurements">Performance</a>
+      <a href="./#download">Download</a>
+      <a href="https://github.com/mariyaholic/arkos/blob/main/docs/user-guide.md">Manual ↗</a>
+    </nav>
+    <div class="prefs js-only">
+      <button id="theme"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 1v4m0 14v4M1 12h4m14 0h4M4 4l3 3m10 10 3 3M4 20l3-3M17 7l3-3M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0"/></svg><span>Light</span></button>
+      <button id="motion"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 4v16M16 4v16"/></svg><span>Pause motion</span></button>
+    </div>
+  </div>
+</header>
+<main id="content" class="missing-page">
+  <h1>Page unavailable</h1>
+  <p>404. This address has no page.</p>
+  <a href="./#survey">Return to the survey</a>
+</main>
+</body>
+</html>

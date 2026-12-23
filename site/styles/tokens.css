@@ -1,0 +1,85 @@
+@font-face {
+  font-family: "Fraunces";
+  src: url("../assets/fonts/fraunces.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Barlow";
+  src: url("../assets/fonts/barlow-400.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Barlow";
+  src: url("../assets/fonts/barlow-500.woff2") format("woff2");
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Barlow";
+  src: url("../assets/fonts/barlow-600.woff2") format("woff2");
+  font-weight: 600;
+  font-style: normal;
+  font-display: swap;
+}
+:root {
+  color-scheme: dark;
+  --bg-deepest: #060509;
+  --bg-ground: #0b0913;
+  --bg-panel: #14101c;
+  --bg-panel-2: #1a1424;
+  --text: #f7f3ea;
+  --muted: #c6bcc6;
+  --gold: #bb9955;
+  --gold-text: #e4c17c;
+  --lavender: #bcafe8;
+  --sage: #91c4a3;
+  --marigold: #e08d3c;
+  --lining: #a2434d;
+  --lining-text: #c7656f;
+  --line: #39313f;
+  --inverse: #0b0913;
+  --display: "Fraunces", Georgia, serif;
+  --body: "Barlow", "Segoe UI", system-ui, sans-serif;
+  --width: min(1480px, 94vw);
+  --plum: #1b1428;
+  --moss: #12231e;
+  --slate: #1e1b24;
+  --elev-top: rgba(255, 240, 204, 0.10);
+  --elev-bottom: rgba(0, 0, 0, 0.44);
+  --elev-lip: rgba(4, 3, 7, 0.78);
+  --elev-drop: rgba(0, 0, 0, 0.36);
+  --bevel: inset 0 1px var(--elev-top), inset 0 -1px var(--elev-bottom), 0 3px var(--elev-lip);
+}
+
+/* AA on paper: gold rules use #a37f2e, gold lettering uses the darker
+   #755616. Muted ink, data colours and alert ink also darken for contrast. */
+[data-face="sumimi"] {
+  color-scheme: light;
+  --bg-deepest: #eee8dc;
+  --bg-ground: #f7f3ea;
+  --bg-panel: #fffdf7;
+  --bg-panel-2: #efe9dc;
+  --text: #231c21;
+  --muted: #5f5650;
+  --gold: #a37f2e;
+  --gold-text: #755616;
+  --lavender: #625080;
+  --sage: #36634a;
+  --marigold: #934600;
+  --lining: #a2434d;
+  --lining-text: #913943;
+  --plum: #ece6f0;
+  --moss: #e0ece6;
+  --slate: #f2eadc;
+  --line: #d5cbb7;
+  --inverse: #fffdf7;
+  --elev-top: rgba(255, 255, 255, 0.92);
+  --elev-bottom: rgba(65, 50, 30, 0.14);
+  --elev-lip: rgba(65, 50, 30, 0.22);
+  --elev-drop: rgba(35, 28, 33, 0.12);
+}
