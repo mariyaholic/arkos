@@ -7,5 +7,10 @@
     saved = localStorage.getItem('arkos-face');
     root.toggleAttribute('data-paused', localStorage.getItem('arkos-pause') === 'true');
   } catch { /* Storage is optional. */ }
-  root.dataset.face = saved === 'sumimi' ? saved : 'dark';
+  if (saved === 'sumimi' || saved === 'dark') {
+    root.dataset.face = saved;
+    root.dataset.manual = '';
+  } else {
+    root.dataset.face = 'dark';
+  }
 })();

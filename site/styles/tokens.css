@@ -1,31 +1,29 @@
 @font-face {
-  font-family: "Cinzel";
-  src: url("../assets/fonts/cinzel-latin-600-normal.woff2") format("woff2");
-  font-weight: 600;
+  font-family: "Fraunces";
+  src: url("../assets/fonts/fraunces.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
   font-display: swap;
 }
 @font-face {
-  font-family: "Cinzel";
-  src: url("../assets/fonts/cinzel-latin-700-normal.woff2") format("woff2");
-  font-weight: 700;
-  font-display: swap;
-}
-@font-face {
-  font-family: "Outfit";
-  src: url("../assets/fonts/outfit-latin-400-normal.woff2") format("woff2");
+  font-family: "Barlow";
+  src: url("../assets/fonts/barlow-400.woff2") format("woff2");
   font-weight: 400;
+  font-style: normal;
   font-display: swap;
 }
 @font-face {
-  font-family: "Outfit";
-  src: url("../assets/fonts/outfit-latin-500-normal.woff2") format("woff2");
+  font-family: "Barlow";
+  src: url("../assets/fonts/barlow-500.woff2") format("woff2");
   font-weight: 500;
+  font-style: normal;
   font-display: swap;
 }
 @font-face {
-  font-family: "Outfit";
-  src: url("../assets/fonts/outfit-latin-600-normal.woff2") format("woff2");
+  font-family: "Barlow";
+  src: url("../assets/fonts/barlow-600.woff2") format("woff2");
   font-weight: 600;
+  font-style: normal;
   font-display: swap;
 }
 :root {
@@ -45,8 +43,8 @@
   --lining-text: #c7656f;
   --line: #39313f;
   --inverse: #0b0913;
-  --display: "Cinzel", serif;
-  --body: "Outfit", sans-serif;
+  --display: "Fraunces", Georgia, serif;
+  --body: "Barlow", "Segoe UI", system-ui, sans-serif;
   --width: min(1480px, 94vw);
   --plum: #1b1428;
   --moss: #12231e;

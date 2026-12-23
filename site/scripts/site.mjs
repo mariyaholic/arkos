@@ -67,7 +67,7 @@ if (menu && nav) {
     if (event.target.closest('a')) setMenu(false);
   });
   document.addEventListener('keydown', event => {
-    if (event.key === 'Escape' && nav.classList.contains('open')) {
+    if (event.key === 'Escape' && nav.classList.contains('open') && !$('#reports dialog')?.open) {
       setMenu(false);
       menu.focus();
     }
@@ -111,7 +111,7 @@ if ($('#map')) {
 
   function readSize(row) {
     if (!row) return;
-    const before = split === 0;
+    const before = split < 600;
     $('#bytes').textContent = before ? row.dataset.before : row.dataset.bytes;
     $('#share').textContent = before ? row.dataset.share : row.cells[4].textContent;
     if ($('#snapshot')) $('#snapshot').textContent = before ? '#10' : '#11';
@@ -160,7 +160,7 @@ if ($('#map')) {
   function wipe(percent) {
     const previous = split;
     split = 12 * percent;
-    if ((previous === 0) !== (split === 0)) readSize(rows.find(row => row.dataset.folder === selected));
+    if ((previous < 600) !== (split < 600)) readSize(rows.find(row => row.dataset.folder === selected));
     slider.value = percent;
     slider.setAttribute('aria-valuetext', Math.round(percent) + '% after, ' + Math.round(100 - percent) + '% before');
     $('#new rect').setAttribute('width', split);
@@ -196,6 +196,12 @@ if ($('#map')) {
   const curve = new KeyframeEffect(null, [], { duration: 360, easing: 'cubic-bezier(0.22, 0.61, 0.36, 1)', fill: 'both' });
   const clock = new Animation(curve);
   function slide(to) {
+    if (Math.abs(split / 12 - to) < 0.01) {
+      cancelAnimationFrame(frame);
+      frame = null;
+      wipe(to);
+      return;
+    }
     if (reduced.matches || paused) return drag(to);
     cancelAnimationFrame(frame);
     target = to;
@@ -222,6 +228,11 @@ if ($('#map')) {
     const { left, width } = map.getBoundingClientRect();
     drag(Math.max(0, Math.min(100, Math.round((event.clientX - left) * 100 / width))));
   };
+  const endDrag = event => {
+    if (map.hasPointerCapture(event.pointerId)) map.releasePointerCapture(event.pointerId);
+  };
+  map.onpointerup = endDrag;
+  map.onpointercancel = endDrag;
   wipe(Number(slider.defaultValue));
 }
 
@@ -302,15 +313,32 @@ if ($('#reports')) {
     provenance.textContent = item.label;
 
     const vals = [state.view, state.theme, state.size];
+    const isStatic = state.view === 'Static HTML';
     groups.forEach((group, i) => {
       for (const btn of group.querySelectorAll('button')) {
-        btn.setAttribute('aria-pressed', String(btn.textContent === vals[i]));
+        if (i === 1) {
+          btn.disabled = isStatic;
+          btn.setAttribute('aria-pressed', isStatic ? 'false' : String(btn.textContent === vals[i]));
+        } else {
+          btn.setAttribute('aria-pressed', String(btn.textContent === vals[i]));
+        }
       }
     });
     rackLinks.forEach((link, i) => {
       link.setAttribute('aria-current', String(i === state.index));
     });
   }
+
+  onMotionChange(() => {
+    if (paused || reduced.matches) {
+      screenAnim?.cancel();
+      screenGhostAnim?.cancel();
+      screenAnim = null;
+      screenGhostAnim = null;
+      screen.querySelectorAll('.screen-ghost').forEach(el => el.remove());
+      screen.classList.remove('retune');
+    }
+  });
 
   groups.forEach((group, groupIndex) => {
     for (const btn of group.querySelectorAll('button')) {
@@ -375,6 +403,10 @@ if ($('#reports')) {
   dialog.onclick = event => {
     if (event.target === dialog) dialog.close();
   };
+  dialog.addEventListener('close', () => {
+    viewport.classList.remove('zoomed');
+    zoom.setAttribute('aria-pressed', 'false');
+  });
 
   renderCapture(0);
 }
@@ -418,31 +450,6 @@ if ($('#watch')) {
     };
   }
   updateSchedule();
-
-  const drawerNotes = [
-    'arkos_snapshots · Scan roots, timestamps and completion status',
-    'arkos_dirs · Folder paths, logical bytes, file counts and parent IDs',
-    'arkos_files · File names, extensions, modified times and sizes',
-  ];
-  const drawers = $$('#vault .drawer');
-  const record = $('#record');
-  drawers.forEach((drawer, i) => {
-    drawer.setAttribute('tabindex', '0');
-    drawer.setAttribute('role', 'button');
-    drawer.setAttribute('aria-label', drawerNotes[i]);
-    const pick = () => {
-      drawers.forEach((d, idx) => d.classList.toggle('active', idx === i));
-      record.textContent = drawerNotes[i];
-    };
-    drawer.onclick = pick;
-    drawer.onkeydown = event => {
-      if (event.key === 'Enter' || event.key === ' ') {
-        event.preventDefault();
-        pick();
-      }
-    };
-  });
-  drawers[0]?.classList.add('active');
 }
 
 // Measurements segmented meter (#measurements)
@@ -494,7 +501,9 @@ const copyBtn = $('#copy');
 const commandEl = $('#command');
 const feedbackEl = $('#feedback');
 if (copyBtn && commandEl) {
+  let copyTimer;
   copyBtn.onclick = async () => {
+    clearTimeout(copyTimer);
     const text = commandEl.textContent.trim();
     try {
       await navigator.clipboard.writeText(text);
@@ -509,7 +518,7 @@ if (copyBtn && commandEl) {
       copyBtn.textContent = 'Selected';
       if (feedbackEl) feedbackEl.textContent = 'Press Ctrl+C to copy.';
     }
-    setTimeout(() => { copyBtn.textContent = 'Copy'; }, 2400);
+    copyTimer = setTimeout(() => { copyBtn.textContent = 'Copy'; }, 2400);
   };
 }
 
@@ -545,6 +554,14 @@ function initReveals() {
       }
     }
   };
+  onMotionChange(() => {
+    if (paused || reduced.matches) {
+      for (const el of targets) {
+        show(el);
+        io.unobserve(el);
+      }
+    }
+  });
   window.addEventListener('scroll', sweep, { passive: true });
 }
 

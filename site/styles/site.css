@@ -14,10 +14,11 @@ button:hover,summary:hover { color:var(--gold-text) }
 figure,p,h1,h2,h3,pre { margin:0 }
 img,svg { display:block; max-width:100%; height:auto }
 button svg,.primary svg { width:1.2em; stroke:currentColor; stroke-width:1.9; fill:none }
-h1,h2,h3,.brand { font:700 1em/1.12 var(--display); text-wrap:balance }
-h1 { font-size:clamp(30px,3.1vw,44px); letter-spacing:-.025em; margin:24px 0 12px }
-h2 { font-size:clamp(28px,3vw,42px); letter-spacing:-.025em }
-h3 { font-size:clamp(21px,2vw,27px); font-weight:600; margin-bottom:16px }
+h1,h2,h3,.brand,summary { font-variation-settings:"SOFT" 45,"WONK" 0 }
+h1,h2,h3,.brand { font:650 1em/1.12 var(--display); text-wrap:balance }
+h1 { font-weight:650; font-size:clamp(36px,3.5vw,52px); line-height:1.05; letter-spacing:-.02em; margin:24px 0 12px }
+h2 { font-weight:600; font-size:clamp(30px,3.1vw,44px); letter-spacing:-.02em }
+h3 { font-weight:600; font-size:clamp(22px,2vw,27px); margin-bottom:16px }
 code,pre,.strip,.marks,.plaque,figcaption,.chapter>span,.artifact span { font:600 16px/1.4 var(--body); letter-spacing:-.01em; font-variant-numeric:tabular-nums }
 small,details p,.sheet p { font-size:15px; color:var(--muted) }
 .skip { position:fixed; top:-100px; left:10px; padding:10px; background:var(--bg-ground); z-index:20 }
@@ -27,7 +28,7 @@ header { position:sticky; top:0; background:var(--bg-ground); border-bottom:1px 
 .bar,main,footer { width:var(--width); margin:auto }
 .bar { min-height:58px; gap:clamp(14px,1.8vw,32px) }
 .bar a,.brand,footer a,.primary { text-decoration:none }
-.brand { gap:9px; font-size:29px; letter-spacing:.025em }
+.brand { gap:9px; font-size:28px; font-weight:650; letter-spacing:-.015em }
 .rule { height:1px; flex:1; background:linear-gradient(90deg,var(--hair),var(--gold),var(--hair)) }
 nav { gap:clamp(14px,1.8vw,30px) }
 nav a,.prefs button { color:var(--text); font-size:15px; font-weight:500 }
@@ -164,6 +165,7 @@ tr:has([aria-pressed=true]) th { box-shadow:inset 3px 0 var(--gold); color:var(-
 .pair { display:inline-grid; grid-template-columns:1fr 1fr; padding:3px; border-radius:6px; border:1px solid var(--hair); background:var(--bg-deepest); gap:3px }
 .pair button { padding:8px 14px; border-radius:4px; font:600 14px/1.2 var(--body); color:var(--muted); min-height:36px; transition:border-color .18s ease,background-color .18s ease,color .18s ease,transform .14s var(--spring) }
 .pair button[aria-pressed=true] { background:linear-gradient(180deg,color-mix(in srgb,var(--gold) 28%,var(--bg-panel-2)),var(--bg-panel)); color:var(--gold-text); box-shadow:inset 0 1px #fff2,0 0 0 1px var(--hair) }
+.pair button:disabled { opacity:.38; cursor:not-allowed }
 .rack { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px; margin-top:4px }
 .rack a { display:grid; gap:6px; padding:7px; border-radius:6px; border:1px solid var(--hair); background:var(--panel); text-decoration:none; color:var(--text); font:500 13px/1.25 var(--body); transition:border-color .18s,background-color .18s }
 .rack a:hover,.rack a[aria-current=true] { border-color:var(--gold); color:var(--gold-text); background:color-mix(in srgb,var(--gold) 10%,var(--panel)) }
