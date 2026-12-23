@@ -45,8 +45,9 @@
   --lining-text: #c7656f;
   --line: #39313f;
   --inverse: #0b0913;
-  --display: "Cinzel", "Palatino Linotype", Georgia, serif;
-  --body: "Outfit", "Segoe UI", system-ui, sans-serif;
+  --display: "Cinzel", serif;
+  --body: "Outfit", sans-serif;
+  --width: min(1480px, 94vw);
   --plum: #1b1428;
   --moss: #12231e;
   --slate: #1e1b24;
@@ -54,6 +55,7 @@
   --elev-bottom: rgba(0, 0, 0, 0.44);
   --elev-lip: rgba(4, 3, 7, 0.78);
   --elev-drop: rgba(0, 0, 0, 0.36);
+  --bevel: inset 0 1px var(--elev-top), inset 0 -1px var(--elev-bottom), 0 3px var(--elev-lip);
 }
 
 /* AA on paper: gold rules use #a37f2e, gold lettering uses the darker

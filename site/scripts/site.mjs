@@ -7,7 +7,7 @@ const nav = $('#nav');
 const motion = $('#motion');
 const system = matchMedia('(prefers-color-scheme: light)');
 const reduced = matchMedia('(prefers-reduced-motion: reduce)');
-const mobile = matchMedia('(max-width: 860px)');
+const mobile = matchMedia('(max-width: 1024px)');
 
 function save(key, value) {
   try { localStorage.setItem(key, value); } catch { /* Storage is optional. */ }
@@ -101,38 +101,13 @@ if ($('#map')) {
   const map = $('#map');
   const slider = $('#wipe');
   const divider = $('#divider');
-  const bracket = $('#bracket');
   const explain = $('#explain');
   const rows = $$('#folders tr[data-folder]');
   const tiles = [...map.querySelectorAll('.tile')];
   let selected = map.querySelector('.selected')?.dataset.folder ?? rows[0]?.dataset.folder;
-  let split = 600;
+  let split = 1200;
   let frame;
   let target;
-
-  const observer = new IntersectionObserver(([entry]) => {
-    root.toggleAttribute('data-visible', entry.isIntersecting);
-  });
-  observer.observe(map);
-
-  function drawBracket(animate) {
-    const pair = tiles.filter(tile => tile.dataset.folder === selected);
-    if (!pair.length) return;
-    const parts = pair.map((tile, i) => {
-      const x = Math.max(tile.x.baseVal.value, i ? split : 0);
-      const right = Math.min(tile.x.baseVal.value + tile.width.baseVal.value, i ? 1200 : split);
-      return { x, width: right - x, y: tile.y.baseVal.value + tile.height.baseVal.value / 2 };
-    });
-    const best = parts[1] && parts[1].width > parts[0].width ? parts[1] : parts[0];
-    bracket.setAttribute('d', best.width <= 0 ? '' : `M-8 ${best.y - 12}v24M-8 ${best.y}H${best.x + 5}m0-12v24`);
-    if (animate && best.width > 0 && !reduced.matches && !paused && bracket.getTotalLength) {
-      const length = bracket.getTotalLength();
-      bracket.animate(
-        [{ strokeDasharray: length, strokeDashoffset: length }, { strokeDasharray: length, strokeDashoffset: 0 }],
-        { duration: 180, easing: 'ease-out' }
-      );
-    }
-  }
 
   function readSize(row) {
     if (!row) return;
@@ -142,7 +117,7 @@ if ($('#map')) {
     if ($('#snapshot')) $('#snapshot').textContent = before ? '#10' : '#11';
   }
 
-  function select(id, animate = true) {
+  function select(id) {
     selected = id;
     const row = rows.find(item => item.dataset.folder === id);
     if (!row) return;
@@ -156,7 +131,6 @@ if ($('#map')) {
     });
     $('#delta').textContent = row.cells[3].textContent;
     readSize(row);
-    drawBracket(animate);
   }
 
   for (const row of rows) {
@@ -171,7 +145,7 @@ if ($('#map')) {
     row.onclick = () => select(row.dataset.folder);
   }
   for (const tile of tiles) tile.onclick = () => select(tile.dataset.folder);
-  select(selected, false);
+  select(selected);
   map.classList.add('interactive');
 
   const setExplain = active => {
@@ -192,11 +166,14 @@ if ($('#map')) {
     $('#new rect').setAttribute('width', split);
     $('#old rect').setAttribute('x', split);
     $('#old rect').setAttribute('width', 1200 - split);
-    divider.setAttribute('transform', 'translate(' + split + ' 0)');
-    divider.style.display = split === 0 || split === 1200 ? 'none' : '';
+    if (percent === 0 || percent === 100) {
+      divider.setAttribute('display', 'none');
+    } else {
+      divider.setAttribute('transform', 'translate(' + split + ' 0)');
+      divider.removeAttribute('display');
+    }
     $('#before').setAttribute('aria-pressed', String(percent === 0));
     $('#after').setAttribute('aria-pressed', String(percent === 100));
-    drawBracket(false);
   }
 
   function finishWipe() {
@@ -237,15 +214,15 @@ if ($('#map')) {
   $('#before').onclick = () => slide(0);
   $('#after').onclick = () => slide(100);
   divider.onpointerdown = event => {
-    divider.setPointerCapture(event.pointerId);
+    map.setPointerCapture(event.pointerId);
     event.preventDefault();
   };
-  divider.onpointermove = event => {
-    if (!divider.hasPointerCapture(event.pointerId)) return;
+  map.onpointermove = event => {
+    if (!map.hasPointerCapture(event.pointerId)) return;
     const { left, width } = map.getBoundingClientRect();
     drag(Math.max(0, Math.min(100, Math.round((event.clientX - left) * 100 / width))));
   };
-  wipe(50);
+  wipe(Number(slider.defaultValue));
 }
 
 // Panel & static reports console + lightbox dialog (#reports)
@@ -409,7 +386,6 @@ if ($('#watch')) {
   const idle = $('#idle');
   const game = $('#game');
   const status = $('#status');
-  const cadence = $('#cadence');
   const plan = $('#plan');
   const watch = $('#watch');
   let every = 'daily';
@@ -420,12 +396,11 @@ if ($('#watch')) {
     const inGame = game.getAttribute('aria-checked') === 'true';
     const ready = onAc && isIdle && !inGame;
     watch.classList.toggle('paused', !ready);
-    cadence.textContent = every;
     plan.textContent = 'arkos schedule install --volume C: --every ' + every;
-    if (inGame) status.textContent = 'Paused: fullscreen game detected (recheck in 10 s)';
-    else if (!onAc) status.textContent = 'Waiting: laptop running on battery power';
-    else if (!isIdle) status.textContent = 'Waiting: workstation is not yet idle for 5 min';
-    else status.textContent = 'Scheduled: ready to scan unelevated';
+    if (inGame) status.textContent = 'Paused · fullscreen app';
+    else if (!onAc) status.textContent = 'Waiting · on battery';
+    else if (!isIdle) status.textContent = 'Waiting · not idle';
+    else status.textContent = 'Ready · 03:00 ' + every;
   }
 
   for (const btn of freqButtons) {
@@ -477,11 +452,12 @@ if ($('#measurements .modes')) {
   const level = $('#level');
   const timeEl = $('#time');
   const metric = $('#metric');
+  const depth = 'Depth reads up to 2,049 folder totals and no file rows.';
   const specs = [
-    { ms: 25, label: '25 ms median', heavy: false, text: 'Depth treemap (Linux) reads only pre-aggregated folder totals (up to 2,049 rows) and zero file rows.' },
-    { ms: 87, label: '87 ms median', heavy: false, text: 'Depth treemap (Windows VHD) reads only pre-aggregated folder totals (up to 2,049 rows) and zero file rows.' },
-    { ms: 1322, label: '1,322 ms median', heavy: true, text: 'Age heat (Windows VHD) reads all 1,000,000 file entries once to bucket files by modified date.' },
-    { ms: 1402, label: '1,402 ms median', heavy: true, text: 'Stats tab (Windows VHD) groups all 1,000,000 file entries by extension and age.' },
+    { ms: 25, label: '25 ms median', heavy: false, text: depth },
+    { ms: 87, label: '87 ms median', heavy: false, text: depth },
+    { ms: 1322, label: '1,322 ms median', heavy: true, text: 'Age heat groups 1,000,000 files by modification date in one pass.' },
+    { ms: 1402, label: '1,402 ms median', heavy: true, text: 'Stats groups 1,000,000 files by extension and age.' },
   ];
 
   function selectMode(idx) {
@@ -523,7 +499,7 @@ if (copyBtn && commandEl) {
     try {
       await navigator.clipboard.writeText(text);
       copyBtn.textContent = 'Copied';
-      if (feedbackEl) feedbackEl.textContent = 'SHA-256 verification command copied to clipboard.';
+      if (feedbackEl) feedbackEl.textContent = 'PowerShell command copied.';
     } catch {
       const range = document.createRange();
       range.selectNodeContents(commandEl);
@@ -531,7 +507,7 @@ if (copyBtn && commandEl) {
       sel.removeAllRanges();
       sel.addRange(range);
       copyBtn.textContent = 'Selected';
-      if (feedbackEl) feedbackEl.textContent = 'Press Ctrl+C to copy the highlighted command.';
+      if (feedbackEl) feedbackEl.textContent = 'Press Ctrl+C to copy.';
     }
     setTimeout(() => { copyBtn.textContent = 'Copy'; }, 2400);
   };
@@ -539,7 +515,7 @@ if (copyBtn && commandEl) {
 
 // Scroll choreography (respects reduced motion and pause toggle)
 function initReveals() {
-  const targets = $$('.chapter, .exhibit > *, .units > .hardware, .bench > *, .bench-table, .limits, .sheet');
+  const targets = $$('.chapter, .bench-table');
   const show = el => { el.classList.remove('waiting'); el.classList.add('in-view'); };
   if (reduced.matches || paused || !('IntersectionObserver' in window)) {
     for (const el of targets) show(el);
