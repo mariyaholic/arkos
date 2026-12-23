@@ -68,6 +68,21 @@ impl VolumeLock {
         }
     }
 
+    /// Confirm that the file this handle locks is still the file at the lock path.
+    /// A wiped locks directory or a replaced lock file means exclusion was lost.
+    pub fn verify(&self) -> Result<()> {
+        let matches = same_file_as_path(&self.file, &self.path)
+            .map_err(Error::io("check volume lock identity"))?;
+        if matches {
+            Ok(())
+        } else {
+            Err(Error::Busy(format!(
+                "volume lock {} was removed or replaced during the scan",
+                self.path.display()
+            )))
+        }
+    }
+
     /// Probe the lock without waiting, creating a file, or writing holder metadata.
     pub fn is_free(locks_dir: &Path, volume: &str) -> Result<bool> {
         let path = lock_path_for(locks_dir, volume);

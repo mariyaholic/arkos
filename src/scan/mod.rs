@@ -7,6 +7,7 @@ pub mod walk;
 
 use crate::alerts;
 use crate::config::Config;
+use crate::db::retention::abandon_running_row;
 use crate::db::{begin_bulk_write, end_bulk_write, map_db_err};
 use crate::exit::{Error, Result};
 use crate::fmt::{format_delta, format_size, unix_now, SIZE_BASIS};
@@ -24,7 +25,58 @@ use rusqlite::{params, CachedStatement, Connection, Params};
 use serde::Serialize;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
+
+#[cfg(unix)]
+mod interrupt {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static CANCELLED: AtomicBool = AtomicBool::new(false);
+
+    // libc's signal handler signature; only the pointer value is passed to `signal`.
+    unsafe extern "C" {
+        fn signal(signum: i32, handler: usize) -> usize;
+    }
+    extern "C" fn on_signal(_: i32) {
+        CANCELLED.store(true, Ordering::SeqCst);
+    }
+    pub fn install() {
+        unsafe {
+            signal(2, on_signal as *const () as usize); // SIGINT
+            signal(15, on_signal as *const () as usize); // SIGTERM
+        }
+    }
+    pub fn requested() -> bool {
+        CANCELLED.load(Ordering::SeqCst)
+    }
+    pub fn reset() {
+        CANCELLED.store(false, Ordering::SeqCst);
+    }
+}
+
+#[cfg(not(unix))]
+mod interrupt {
+    pub fn install() {}
+    pub fn requested() -> bool {
+        false
+    }
+    pub fn reset() {}
+}
+
+/// Install the interrupt handler that lets an active scan roll back and mark its snapshot failed.
+pub fn install_interrupt_handler() {
+    interrupt::install();
+}
+
+/// Clear a pending interrupt request (used by tests that abort a scan in-process).
+pub fn reset_interrupt() {
+    interrupt::reset();
+}
+
+pub(crate) fn interrupted() -> bool {
+    interrupt::requested()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum ScanMode {
@@ -199,9 +251,15 @@ pub(crate) fn scan_with_finish(
     progress: &mut Reporter,
     before_complete: impl FnOnce(),
 ) -> Result<ScanReport> {
+    install_interrupt_handler();
     let target = resolve_target(volume_arg, subpath)?;
-    let lock = VolumeLock::acquire(&paths.locks, &target.volume, config.busy_timeout_ms)?;
+    let lock = Arc::new(VolumeLock::acquire(
+        &paths.locks,
+        &target.volume,
+        config.busy_timeout_ms,
+    )?);
     progress.set_heartbeat(lock.heartbeat());
+    progress.set_lock(Arc::clone(&lock));
 
     // The volume lock lets us reclaim rows from scans that died after the sweep at open.
     let dead: Vec<i64> = collect_rows(
@@ -210,20 +268,22 @@ pub(crate) fn scan_with_finish(
         [&target.volume],
         |r| r.get(0),
     )?;
-    for id in dead {
-        conn.execute(
-            "UPDATE arkos_snapshots SET state = 'abandoned', finished_at = ?1
-             WHERE id = ?2 AND state = 'running'",
-            params![unix_now(), id],
-        )
-        .map_err(map_db_err)?;
-        logger.event(
-            "abandoned_dead_scan",
-            &format!(
-                "snapshot={id} volume={} found running under the volume lock",
-                target.volume
-            ),
-        );
+    if !dead.is_empty() {
+        let now = unix_now();
+        let tx = conn.transaction().map_err(map_db_err)?;
+        for &id in &dead {
+            abandon_running_row(&tx, id, now)?;
+        }
+        tx.commit().map_err(map_db_err)?;
+        for id in dead {
+            logger.event(
+                "abandoned_dead_scan",
+                &format!(
+                    "snapshot={id} volume={} found running under the volume lock",
+                    target.volume
+                ),
+            );
+        }
     }
 
     let elevated = is_elevated();
@@ -277,6 +337,7 @@ pub(crate) fn scan_with_finish(
     end_bulk_write(conn);
     progress.finish();
     progress.clear_heartbeat();
+    progress.clear_lock();
     let scan_ms = scan_t0.elapsed().as_millis() as u64;
 
     let log_failure = |err: &Error| {
@@ -295,6 +356,7 @@ pub(crate) fn scan_with_finish(
         mode: ran_mode,
         note,
     } = scan_res.map_err(|err| fail(conn, err))?;
+    lock.verify().map_err(|err| fail(conn, err))?;
     let WalkStats {
         dirs,
         files,
@@ -330,6 +392,7 @@ pub(crate) fn scan_with_finish(
     let rollup_t0 = Instant::now();
     rollup_snapshot(conn, snapshot_id).map_err(|err| fail(conn, err))?;
     let rollup_ms = rollup_t0.elapsed().as_millis() as u64;
+    lock.verify().map_err(|err| fail(conn, err))?;
 
     before_complete();
     let completed = conn
@@ -358,7 +421,7 @@ pub(crate) fn scan_with_finish(
         log_failure(&err);
         return Err(err);
     }
-    let warning = (denied > 0).then(|| format!("{denied} directories were not readable"));
+    let warning = (denied > 0).then(|| format!("{denied} entries could not be read"));
 
     logger.event(
         "scan_complete",
