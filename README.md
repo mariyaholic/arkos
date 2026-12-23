@@ -127,7 +127,10 @@ Arkos keeps the ledger safe when a scan stops early or a state file is damaged.
   it, and syncs the folder entry.
 
 See the [CLI hardening audit](docs/hardening-audit.md) for the state machines,
-remaining gaps and measured results.
+remaining gaps and measured results. A Wine 9.0 run of the Windows build passed
+long paths, verbatim paths, symlinks, locked files, a denied child folder and the
+elevated-write checks. Mapped network drives, NTFS junctions, the MFT reader and
+Task Scheduler still need a real Windows machine.
 
 ## Build from source
 

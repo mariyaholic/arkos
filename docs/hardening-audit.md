@@ -89,12 +89,12 @@ on Unix. The low-level `db::open` keeps its pre-test behaviour; CLI paths use `o
 | Gap | Current behaviour | Needed next |
 |---|---|---|
 | Windows Ctrl-C | process termination; next open sweeps `running` and cleans partial rows | `SetConsoleCtrlHandler` for graceful abort |
-| Real Windows runs | `x86_64-pc-windows-gnu` check and Clippy pass with Zig cc; no Wine on this host | run on NTFS: mapped network drive refusal (`GetDriveTypeW`), long paths, UNC, junctions/reparse points, locked files, elevated NTFS guard, MFT reader, Task Scheduler |
+| Real Windows runs | Wine 9.0 on Linux ran the Windows release build: long/verbatim paths, symlinks, locked files, denied child and elevated guard passed; NTFS junctions, mapped drives, MFT reader and Task Scheduler were not exercised | run on real NTFS with Task Scheduler: mapped network drive refusal (`GetDriveTypeW`), junctions/reparse points, MFT reader, scheduled task execution |
 | Scan resume | interrupted/crashed scan restarts from zero; abandoned partial rows are deleted | out of scope for 0001 |
 | Corrupt ledger repair | clear refusal; no automatic rebuild or backup | restore from backup; schema 0002 backup plan is not implemented |
 | Lock loss window | verified at commit boundaries (<= 2 s or batch), not on every stat | acceptable race; detected before a complete snapshot commits |
 | Schema 0002 layout marker | not implemented; merge gate in `schema-0002-plan.md` still open | follow plan when DupliCut is ready |
-| Windows memory measurements | peak RSS measured on Linux only | measure on Windows hardware |
+| Windows memory measurements | peak RSS measured on Linux and under Wine only; Wine numbers include the Wine runtime | measure on Windows hardware |
 
 ## Measured stress results
 
@@ -138,7 +138,30 @@ write without corruption; 12-case deterministic random corruption matrix each ei
 JSON or fails with a clear `arkos: ...` error (exit 4) and the read-only case leaves the file
 untouched. The 15 adverse tests run in under 5 s in the default debug suite.
 
+## Wine check (2026-12-23)
+
+Wine 9.0 (Ubuntu 24.04 packages, unpacked without root) ran the release `x86_64-pc-windows-gnu`
+build linked with MinGW-w64 GCC 13 on Linux (ext4, gVisor). These are Wine results, not real
+Windows results.
+
+| Case | Result |
+|---|---|
+| `--help`, `--version`, `probe`, `paths` | exit 0; features report `walk` and `mft` |
+| Small folder scan | complete snapshot, 3 dirs, 3 files, 18 bytes |
+| Long paths | root scan 9 dirs/1 file and a 351-character root path both complete; stored path 351 chars, no `\\?\` prefix; `long_paths_windows` test passes |
+| UNC and verbatim paths | `\\localhost\share\dir` refused exit 5 (`lock.unsupported_fs`); `\\?\C:\...` scans exit 0 |
+| Symlinks | Linux-created directory symlinks are walked as size-0 link entries, not followed (loop to parent stays `(0)`); `cmd mklink /J` and `CreateSymbolicLinkW` are Wine stubs that return success without creating a link, so a real NTFS junction was not tested |
+| Locked file | another process held `held.txt` with share mode 0 (a second open failed with error 32); scan exit 0, file counted (12 B), mtime unchanged |
+| Denied child | `chmod 000` child counted `denied=1`, scan complete, exit 0 with warning |
+| Elevated guard | Wine token reports elevated=1 and `C:` reports NTFS; symlinked `logs` folder and hardlinked `arkos.log` are refused with exit 4, a clean chain is pinned and scanned exit 0 |
+| MFT reader | `--mode mft --experimental` on `C:\` reaches `DeviceIoControl` and fails with os error 50 (Wine does not support `FSCTL_ENUM_USN_DATA`); no volume can be enumerated under Wine |
+| Task Scheduler | Wine's `schtasks.exe` returns exit 0 for every action (`/Bogus` too) and has no task store; `schedule install/status/remove` exit 0, but registration and execution are not verified |
+| Mapped network drive | not set up: port 445 is closed, `net use` is a stub and `GetDriveTypeW("C:\\")` returns 3 (fixed) |
+| Windows-only tests | `long_paths_windows`: 1 passed. `elevated_windows`: 5 passed (including the pinned-folder rename), 1 ignored; `junctions_at_logs_or_home_are_refused_and_named` fails because Wine's `CreateSymbolicLinkW` creates no link, so the guard sees a plain folder (not an Arkoz bug) |
+| Wine memory (Wine numbers) | 5,000 files, 201 dirs, 5.12 MB fixture: scan 714 ms, peak RSS 109,116 KiB (~106.6 MiB) against a 94,364 KiB (`--version`) Wine baseline; DB 692,224 bytes, integrity_check ok |
+
 Toolchain checks (2026-12-20): `cargo fmt --check`; Linux `cargo clippy --locked --all-targets -- -D
 warnings`; `cargo test --locked --all-targets` (28 suites); `cargo clippy --locked --no-default-features
 --all-targets -- -D warnings`; `cargo test --locked --no-default-features --all-targets`; Windows target
-`x86_64-pc-windows-gnu` check and Clippy with Zig 0.15.2 as C/link driver. Wine is not installed.
+`x86_64-pc-windows-gnu` check and Clippy with Zig 0.15.2 as C/link driver. The Wine run on
+2026-12-23 used a release Windows exe built with MinGW-w64 GCC 13; no source code changed.
